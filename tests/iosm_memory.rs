@@ -468,3 +468,173 @@ assert.equal(gTurn2.length, 0, "mid-session before_agent_start must remain stric
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn test_v293_pi_accelerator_read_streak_short_aliases_and_rate_limit_hud() {
+    let check_node = Command::new("node")
+        .args(["--experimental-strip-types", "--no-warnings", "-e", "1"])
+        .output();
+    let Ok(probe) = check_node else {
+        return;
+    };
+    if !probe.status.success() {
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let accel_src = fs::read_to_string(repo_root().join("assets/zz-ap-accelerator.ts"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    let patched = accel_src.replace(
+        "__AP_BIN_POSIX__",
+        &ap_bin().to_string_lossy().replace('\\', "/"),
+    );
+    let ts_path = root.join("zz-ap-accelerator.ts");
+    fs::write(&ts_path, patched).unwrap();
+
+    let script = r#"
+import assert from "node:assert/strict";
+import { pathToFileURL } from "node:url";
+
+const mod = await import(pathToFileURL(process.env.ACCEL_TS).href);
+
+// 1. Turn-0 compact codemode short-alias batch idiom
+const guidelinesText = mod.AP_DEEPSEEK_GUIDELINES.join("\n");
+assert.ok(guidelinesText.includes("In codemode (QuickJS sandbox"));
+assert.ok(guidelinesText.includes("tools.ap_orient({path})"));
+assert.ok(guidelinesText.includes("tools.ap_search("));
+assert.ok(guidelinesText.includes("tools.ap_read({targets:"));
+
+// 2. trackReadOnlyToolStreak: serial distinct files trigger tip; same-turn parallel resets; cooldown suppresses spam
+let st = { streak: 0, lastPath: "", lastTurn: -1, lastTipTurn: -mod.READ_STREAK_TIP_COOLDOWN_TURNS };
+let r = mod.trackReadOnlyToolStreak(st, "read", "src/a.rs", 0);
+assert.equal(r.shouldTip, false);
+assert.equal(r.nextState.streak, 1);
+
+// Parallel second read in same turn -> resets streak (never nag parallel reads)
+const rPar = mod.trackReadOnlyToolStreak(r.nextState, "read", "src/b.rs", 0);
+assert.equal(rPar.shouldTip, false);
+assert.equal(rPar.nextState.streak, 0);
+
+// 3 serial distinct-file read turns -> fires tip on 3rd turn
+r = mod.trackReadOnlyToolStreak(st, "read", "src/a.rs", 1);
+r = mod.trackReadOnlyToolStreak(r.nextState, "read", "src/b.rs", 2);
+r = mod.trackReadOnlyToolStreak(r.nextState, "read", "src/c.rs", 3);
+assert.equal(r.shouldTip, true);
+assert.equal(r.nextState.lastTipTurn, 3);
+
+// 4th serial read within 8-turn cooldown -> suppressed
+r = mod.trackReadOnlyToolStreak(r.nextState, "read", "src/d.rs", 4);
+assert.equal(r.shouldTip, false);
+
+// Non-read tool resets streak while keeping cooldown anchor
+r = mod.trackReadOnlyToolStreak(r.nextState, "edit", "src/a.rs", 5);
+assert.equal(r.nextState.streak, 0);
+assert.equal(r.nextState.lastTipTurn, 3);
+
+// After 8-turn cooldown -> fires again after 3 serial reads
+r = mod.trackReadOnlyToolStreak(r.nextState, "read", "src/e.rs", 11);
+r = mod.trackReadOnlyToolStreak(r.nextState, "read", "src/f.rs", 12);
+r = mod.trackReadOnlyToolStreak(r.nextState, "read", "src/g.rs", 13);
+assert.equal(r.shouldTip, true);
+
+// 3. parseProviderRateLimitResponse: Web Headers + plain objects + healthy 200
+const s429 = mod.parseProviderRateLimitResponse({
+  status: 429,
+  headers: new Headers({ "Retry-After": "9", "x-ratelimit-remaining-requests": "0" }),
+});
+assert.equal(s429.isThrottled, true);
+assert.equal(s429.retryAfterSec, 9);
+assert.equal(s429.hudBadge, "429(retry 9s)");
+
+const sLow = mod.parseProviderRateLimitResponse({
+  status: 200,
+  headers: { "X-RateLimit-Remaining-Requests": "2" },
+});
+assert.equal(sLow.isThrottled, false);
+assert.equal(sLow.hudBadge, "rl:2");
+
+const sOk = mod.parseProviderRateLimitResponse({ status: 200, headers: {} });
+assert.equal(sOk.isThrottled, false);
+assert.equal(sOk.hudBadge, undefined);
+
+// 4. End-to-end mock Pi lifecycle: read streak append-only tip + after_provider_response HUD + /ap status
+const handlers = new Map();
+const commands = new Map();
+const statuses = [];
+const notices = [];
+const mockPi = {
+  on: (name, fn) => handlers.set(name, fn),
+  registerTool: () => {},
+  registerCommand: (name, spec) => commands.set(name, spec),
+  registerProvider: () => {},
+  getActiveTools: () => ["read", "edit", "bash", "codemode"],
+};
+const mockCtx = {
+  hasUI: true,
+  cwd: process.env.TEST_CWD,
+  model: { provider: "deepseek", id: "deepseek-chat" },
+  getContextUsage: () => ({ tokens: 24000, percent: 18 }),
+  sessionManager: { getBranch: () => [] },
+  ui: {
+    setStatus: (_k, v) => statuses.push(v),
+    notify: (msg) => notices.push(msg),
+  },
+};
+mod.default(mockPi);
+
+// Simulate 3 serial single-file reads across 3 turns
+for (const [idx, rel] of ["src/one.rs", "src/two.rs", "src/three.rs"].entries()) {
+  const res = handlers.get("tool_result")(
+    {
+      toolName: "read",
+      isError: false,
+      input: { path: rel },
+      content: [{ type: "text", text: "fn main() {}\n" }],
+    },
+    mockCtx,
+  );
+  const txt = res?.content?.map((c) => c.text).join("\n") ?? "";
+  if (idx < 2) {
+    assert.ok(!txt.includes("[ap batch-tip]"), `unexpected early batch-tip on turn ${idx}`);
+  } else {
+    assert.ok(txt.includes("[ap batch-tip]") && txt.includes("tools.ap_read"), `expected read batch-tip on 3rd serial read, got: ${txt}`);
+  }
+  handlers.get("turn_end")({ message: { role: "assistant", content: [] }, toolResults: [] }, mockCtx);
+}
+
+// Simulate 429 rate-limit response -> HUD shows badge -> 200 clears badge -> /ap shows throttles=1
+assert.ok(handlers.has("after_provider_response"));
+handlers.get("after_provider_response")({ status: 429, headers: { "retry-after": "5" } }, mockCtx);
+assert.ok(statuses.at(-1)?.includes("429(retry 5s)"), `expected 429 HUD badge, got: ${statuses.at(-1)}`);
+handlers.get("after_provider_response")({ status: 200, headers: {} }, mockCtx);
+assert.ok(!statuses.at(-1)?.includes("429"), `expected 429 badge cleared on 200, got: ${statuses.at(-1)}`);
+await commands.get("ap").handler("", mockCtx);
+assert.ok(notices.at(-1)?.includes("throttles=1"), `expected throttles=1 in /ap output, got: ${notices.at(-1)}`);
+"#;
+
+    let iso = root.join(".node_home");
+    let _ = fs::create_dir_all(&iso);
+    let out = Command::new("node")
+        .args([
+            "--experimental-strip-types",
+            "--no-warnings",
+            "--input-type=module",
+            "-e",
+            script,
+        ])
+        .env("ACCEL_TS", &ts_path)
+        .env("TEST_CWD", root)
+        .env("HOME", &iso)
+        .env("USERPROFILE", &iso)
+        .env("AP_HOME", &iso)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "v2.93 accelerator test failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

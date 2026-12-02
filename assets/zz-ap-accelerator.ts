@@ -2021,7 +2021,7 @@ export function classifyCodemodeFailureTip(outText: string): string {
  */
 export const AP_DEEPSEEK_GUIDELINES: readonly string[] = [
 	"Parallel-first execution: batch 2+ independent reads/searches/checks in parallel tool calls OR one codemode script via `const res = await Promise.allSettled([tools.read({path}), tools.bash({command})]);` (cuts latency & thinking tokens ~40%); persist cross-turn state via `store(key, val)`/`load(key)`.",
-	"In codemode (QuickJS sandbox — NO Node fs/path/require/process/fetch; `await sleep(ms)` is available): prefer typed MCP primitives `tools.mcp__agent_primitives__ap_search({pattern, path, only_matching: true, unique: true, json: true})`, `ap_read({target, routes: true, section, json: true})`, `ap_http`, `ap_cdp` over bash python/grep one-liners; `tools.bash({command})` returns `{ output, exit_code }`.",
+	"In codemode (QuickJS sandbox — NO Node fs/path/require/process/fetch; `await sleep(ms)` is available): prefer typed MCP short aliases `tools.ap_orient({path})`, `tools.ap_search({pattern, path, only_matching: true, unique: true, json: true})`, `tools.ap_read({targets: [f1, f2], outline: true})` (or `ap_read({target, routes: true, section, json: true})`, `ap_http`, `ap_cdp`) over bash python/grep one-liners; `tools.bash({command})` returns `{ output, exit_code }`.",
 	'Fast local CLI & exact edits: `read` on code/config shows `L:HH|` anchors (pass `L:HH|` in `edit` `oldText`). In bash, prefer zero-dep `ap` over grep/python/PS: `ap ls <d>`, `ap search -o -u --around 160 --pretty "<re>" [d]`, `ap read <file> --outline|--symbol <S>|--lines 1-80|--json-path <P>|--hex|--surface|--asar-surface|--ipc-graph|--fw-surface|--rpc-com-alpc|--routes --mutating-only|--ioctl --pipes|--xref`, `ap diff <old> <new> --semantic --json`, `ap sieve peek <id> --lines A-B --raw --max-chars 8000`, `ap ps|ports`, `ap win --pipes|--acl|--reg|--services|--sig <f>|--weak-acl|--unquoted|--com|--rpc --non-ms`, `ap cdp --export-role <port>`, `ap http --roles-matrix|--from-har <f> --fuzz-schema`, `ap ws --replay-har <f>`, `ap atlas map .`.',
 ];
 
@@ -3912,6 +3912,160 @@ export function trackReadOnlyBashStreak(
 		return { nextStreak, shouldTip: true };
 	}
 	return { nextStreak, shouldTip: false };
+}
+
+export interface ReadStreakState {
+	streak: number;
+	lastPath: string;
+	lastTurn: number;
+	lastTipTurn: number;
+}
+
+export const READ_STREAK_TIP_THRESHOLD = 3;
+export const READ_STREAK_TIP_COOLDOWN_TURNS = 8;
+
+/**
+ * Track consecutive serial single-file `read` turns across distinct paths and fire a
+ * cooldown-gated, append-only batching tip toward `tools.ap_read({ targets: [...] })` / `codemode`.
+ * Multiple `read` calls in the same turn (already parallel) or any non-`read` tool reset `streak` to 0.
+ */
+export function trackReadOnlyToolStreak(
+	state: ReadStreakState,
+	toolName: string,
+	path: string | undefined,
+	turn: number,
+): { nextState: ReadStreakState; shouldTip: boolean } {
+	const normTool = String(toolName || "").trim().toLowerCase();
+	if (normTool !== "read") {
+		return {
+			nextState: { streak: 0, lastPath: "", lastTurn: state.lastTurn, lastTipTurn: state.lastTipTurn },
+			shouldTip: false,
+		};
+	}
+	const normPath = String(path || "").trim().replace(/\\/g, "/").toLowerCase();
+	if (!normPath) {
+		return { nextState: { ...state }, shouldTip: false };
+	}
+	// Multiple `read` calls within the same turn are already parallelized — never nag parallel reads.
+	if (turn === state.lastTurn) {
+		return {
+			nextState: { streak: 0, lastPath: normPath, lastTurn: turn, lastTipTurn: state.lastTipTurn },
+			shouldTip: false,
+		};
+	}
+	// Same-file repeated slices are handled by reread-guard / read-outline; only count distinct-file streaks.
+	if (normPath === state.lastPath) {
+		return {
+			nextState: { ...state, lastTurn: turn },
+			shouldTip: false,
+		};
+	}
+	const nextStreak = state.streak + 1;
+	const cooledDown = turn - state.lastTipTurn >= READ_STREAK_TIP_COOLDOWN_TURNS;
+	if (nextStreak >= READ_STREAK_TIP_THRESHOLD && cooledDown) {
+		return {
+			nextState: { streak: nextStreak, lastPath: normPath, lastTurn: turn, lastTipTurn: turn },
+			shouldTip: true,
+		};
+	}
+	return {
+		nextState: { streak: nextStreak, lastPath: normPath, lastTurn: turn, lastTipTurn: state.lastTipTurn },
+		shouldTip: false,
+	};
+}
+
+export interface ProviderRateLimitSnapshot {
+	status: number;
+	isThrottled: boolean;
+	retryAfterSec?: number;
+	remainingReqs?: number;
+	remainingTokens?: number;
+	hudBadge?: string;
+}
+
+function readHeaderInsensitive(headers: unknown, names: readonly string[]): string | undefined {
+	if (!headers || typeof headers !== "object") return undefined;
+	const maybeGet = (headers as { get?: unknown }).get;
+	if (typeof maybeGet === "function") {
+		for (const name of names) {
+			const v = (headers as { get: (k: string) => string | null }).get(name);
+			if (typeof v === "string" && v.trim()) return v.trim();
+		}
+		return undefined;
+	}
+	const rec = headers as Record<string, unknown>;
+	for (const [k, raw] of Object.entries(rec)) {
+		const lk = k.toLowerCase();
+		if (names.includes(lk)) {
+			const val = Array.isArray(raw) ? raw[0] : raw;
+			if (typeof val === "string" && val.trim()) return val.trim();
+			if (typeof val === "number" && Number.isFinite(val)) return String(val);
+		}
+	}
+	return undefined;
+}
+
+function parseNonNegIntHeader(raw: string | undefined): number | undefined {
+	if (!raw) return undefined;
+	const trimmed = raw.trim();
+	if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+		const n = Math.ceil(Number(trimmed));
+		return Number.isFinite(n) && n >= 0 ? n : undefined;
+	}
+	const ts = Date.parse(trimmed);
+	if (Number.isFinite(ts)) {
+		const deltaSec = Math.ceil((ts - Date.now()) / 1000);
+		return deltaSec > 0 ? deltaSec : 0;
+	}
+	return undefined;
+}
+
+/**
+ * Parse Pi v1.6.1+ `after_provider_response` HTTP status and rate-limit headers into a compact
+ * HUD badge and throttle flag. Pure, fail-open, zero prompt mutation, zero I/O.
+ */
+export function parseProviderRateLimitResponse(
+	input: { status?: unknown; headers?: unknown } | null | undefined,
+): ProviderRateLimitSnapshot | undefined {
+	if (!input || typeof input !== "object") return undefined;
+	const status = typeof input.status === "number" && Number.isFinite(input.status) ? Math.trunc(input.status) : 0;
+	if (status <= 0) return undefined;
+
+	const retryAfterSec = parseNonNegIntHeader(
+		readHeaderInsensitive(input.headers, ["retry-after", "x-ratelimit-reset-requests", "ratelimit-reset"]),
+	);
+	const remainingReqs = parseNonNegIntHeader(
+		readHeaderInsensitive(input.headers, [
+			"x-ratelimit-remaining-requests",
+			"ratelimit-remaining",
+			"anthropic-ratelimit-requests-remaining",
+		]),
+	);
+	const remainingTokens = parseNonNegIntHeader(
+		readHeaderInsensitive(input.headers, [
+			"x-ratelimit-remaining-tokens",
+			"anthropic-ratelimit-tokens-remaining",
+		]),
+	);
+
+	const isThrottled = status === 429 || status === 502 || status === 503 || status === 529;
+	let hudBadge: string | undefined;
+	if (isThrottled) {
+		hudBadge = retryAfterSec !== undefined ? `${status}(retry ${retryAfterSec}s)` : `HTTP ${status}`;
+	} else if (remainingReqs !== undefined && remainingReqs <= 5) {
+		hudBadge = `rl:${remainingReqs}`;
+	} else if (remainingTokens !== undefined && remainingTokens <= 10_000) {
+		hudBadge = `rl:${Math.max(0, Math.round(remainingTokens / 1000))}k tok`;
+	}
+
+	return {
+		status,
+		isThrottled,
+		...(retryAfterSec !== undefined ? { retryAfterSec } : {}),
+		...(remainingReqs !== undefined ? { remainingReqs } : {}),
+		...(remainingTokens !== undefined ? { remainingTokens } : {}),
+		...(hudBadge ? { hudBadge } : {}),
+	};
 }
 
 export function healBashPowerShellCommand(cmd: string): string | undefined {
@@ -6899,6 +7053,12 @@ export default function (pi: ExtensionAPI) {
 	let largeReadTipShown = false;
 	let codemodeParallelTipsShown = 0;
 	let readOnlyBashStreak = 0;
+	let readOnlyToolStreak: ReadStreakState = {
+		streak: 0,
+		lastPath: "",
+		lastTurn: -1,
+		lastTipTurn: -READ_STREAK_TIP_COOLDOWN_TURNS,
+	};
 	let lastCodemodeParallelTipTurn = -CODEMODE_PARALLEL_COOLDOWN_TURNS;
 	let sessionTurnCount = 0;
 	let lastMaskTurn = -MASK_COOLDOWN_TURNS;
@@ -6917,6 +7077,8 @@ export default function (pi: ExtensionAPI) {
 	let healedEditsCount = 0;
 	let extCompactionsCount = 0;
 	let cacheWarmsCount = 0;
+	let providerThrottleCount = 0;
+	let lastRateLimitBadge = "";
 	let totalToolTurns = 0;
 	let serialSingleTotalTurns = 0;
 
@@ -6977,6 +7139,13 @@ export default function (pi: ExtensionAPI) {
 		serialSingleToolTurns = 0;
 		lastBatchTipTurn = -BATCH_TIP_COOLDOWN_TURNS;
 		lastWriteTipTurn = -WRITE_TIP_COOLDOWN_TURNS;
+		readOnlyToolStreak = {
+			streak: 0,
+			lastPath: "",
+			lastTurn: -1,
+			lastTipTurn: -READ_STREAK_TIP_COOLDOWN_TURNS,
+		};
+		lastRateLimitBadge = "";
 		pendingBatchNudge = false;
 		sessionTurnCount = 0;
 		lastMaskTurn = -MASK_COOLDOWN_TURNS;
@@ -7077,6 +7246,7 @@ export default function (pi: ExtensionAPI) {
 		if (sievedCount > 0) parts.push(`${sievedCount} sieved`);
 		if (maskedCount > 0) parts.push(`${maskedCount} masked`);
 		if (guardsTriggered > 0) parts.push(`${guardsTriggered} guarded`);
+		if (lastRateLimitBadge) parts.push(lastRateLimitBadge);
 		const effMaskHighWater = getEffectiveMaskHighWaterTokens(
 			ctx.model as { provider?: string; id?: string; contextWindow?: number; cost?: { input?: number; cacheRead?: number } } | undefined,
 		);
@@ -7114,6 +7284,8 @@ export default function (pi: ExtensionAPI) {
 		healedEditsCount = 0;
 		extCompactionsCount = 0;
 		cacheWarmsCount = 0;
+		providerThrottleCount = 0;
+		lastRateLimitBadge = "";
 		totalToolTurns = 0;
 		serialSingleTotalTurns = 0;
 		updateHud(ctx);
@@ -7197,6 +7369,34 @@ export default function (pi: ExtensionAPI) {
 		return nextPayload;
 	});
 
+	// Pi v1.6.1+ native `after_provider_response`: fail-open rate-limit / HTTP throttle HUD telemetry (zero prompt mutation).
+	try {
+		(
+			pi as unknown as {
+				on: (
+					event: string,
+					handler: (event: { status?: unknown; headers?: unknown } | undefined, ctx: ExtensionContext) => void,
+				) => void;
+			}
+		).on("after_provider_response", (event, ctx) => {
+			const snap = parseProviderRateLimitResponse(event);
+			if (!snap) return;
+			if (snap.isThrottled) {
+				providerThrottleCount += 1;
+				lastRateLimitBadge = snap.hudBadge ?? `HTTP ${snap.status}`;
+				updateHud(ctx);
+			} else if (snap.hudBadge) {
+				lastRateLimitBadge = snap.hudBadge;
+				updateHud(ctx);
+			} else if (lastRateLimitBadge && snap.status >= 200 && snap.status < 300) {
+				lastRateLimitBadge = "";
+				updateHud(ctx);
+			}
+		});
+	} catch {
+		// Fail-open on Pi versions that do not register `after_provider_response`.
+	}
+
 	pi.on("agent_start", () => {
 		resetRunState();
 	});
@@ -7208,6 +7408,8 @@ export default function (pi: ExtensionAPI) {
 		lastCodemodeParallelTipTurn = -CODEMODE_PARALLEL_COOLDOWN_TURNS;
 		sessionInputTokens = 0;
 		sessionCacheReadTokens = 0;
+		providerThrottleCount = 0;
+		lastRateLimitBadge = "";
 		expectedCacheReset = false;
 	});
 
@@ -7788,11 +7990,12 @@ export default function (pi: ExtensionAPI) {
 				const storeKeys = countCodemodeStoreKeys(branch as unknown as Array<Record<string, unknown>>);
 				const compactSuffix = extCompactionsCount > 0 ? ` extCompacts=${extCompactionsCount}` : "";
 				const warmSuffix = cacheWarmsCount > 0 ? ` cacheWarms=${cacheWarmsCount}` : "";
+				const throttleSuffix = providerThrottleCount > 0 ? ` throttles=${providerThrottleCount}` : "";
 				const effMaskTok = getEffectiveMaskHighWaterTokens(
 					ctx.model as { provider?: string; id?: string; contextWindow?: number; cost?: { input?: number; cacheRead?: number } } | undefined,
 				);
 				ctx.ui.notify(
-					`[ap telemetry] model=${modelStr} | ctx=${ctxStr} (mask@${Math.round(effMaskTok / 1000)}k) | cache=${hitPct}% (saved ~$${estUsdSaved}) | sieved=${sievedCount} masked=${maskedCount} healedEdits=${healedEditsCount} guarded=${guardsTriggered}${compactSuffix}${warmSuffix} | serial1=${serialPct} storeKeys=${storeKeys}`,
+					`[ap telemetry] model=${modelStr} | ctx=${ctxStr} (mask@${Math.round(effMaskTok / 1000)}k) | cache=${hitPct}% (saved ~$${estUsdSaved}) | sieved=${sievedCount} masked=${maskedCount} healedEdits=${healedEditsCount} guarded=${guardsTriggered}${compactSuffix}${warmSuffix}${throttleSuffix} | serial1=${serialPct} storeKeys=${storeKeys}`,
 					"info",
 				);
 			},
@@ -8219,6 +8422,9 @@ export default function (pi: ExtensionAPI) {
 			if (normFP) piInp.file_path = normFP;
 		}
 		const baseTool = event.toolName.replace(/^mcp__agent_primitives__/, "");
+		if (event.toolName !== "read") {
+			readOnlyToolStreak = trackReadOnlyToolStreak(readOnlyToolStreak, event.toolName, undefined, sessionTurnCount).nextState;
+		}
 		if (EDIT_TOOLS.has(baseTool)) {
 			recentShellFps.length = 0;
 			unchangedReads.clear();
@@ -8517,6 +8723,13 @@ export default function (pi: ExtensionAPI) {
 					if (docTip) {
 						readAdvisory += `\n${docTip}`;
 					}
+				}
+				const readSt = trackReadOnlyToolStreak(readOnlyToolStreak, "read", p, sessionTurnCount);
+				readOnlyToolStreak = readSt.nextState;
+				if (readSt.shouldTip && (pi.getActiveTools?.() ?? []).includes("codemode")) {
+					readAdvisory += `\n[ap batch-tip] ${readOnlyToolStreak.streak} consecutive single-file reads; batch up to 12 files or symbols in ONE codemode call: await tools.ap_read({ targets: ["a", "b"], outline: true }) or Promise.allSettled([...]).`;
+					pendingBatchNudge = false;
+					serialSingleToolTurns = 0;
 				}
 			}
 			if (!didAutoSieveRead) {

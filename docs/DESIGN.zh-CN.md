@@ -1,4 +1,4 @@
-# 反淘汰架构深潜：瞄准思考链与物理边界的纯 Rust 原语设计（`ap` v2.92）
+# 反淘汰架构深潜：瞄准思考链与物理边界的纯 Rust 原语设计（`ap` v2.93）
 
 [English](./DESIGN.md) | [简体中文](./DESIGN.zh-CN.md) · [演进总手册](./HANDBOOK.zh-CN.md) · [实战手册](./PLAYBOOK.zh-CN.md) · [共同维护](../CONTRIBUTING.zh-CN.md) · [PR 模板](../.github/PULL_REQUEST_TEMPLATE.md)
 
@@ -12,9 +12,9 @@
 
 ---
 
-## 2. 大模型不可逾越的四道认知与物理边界（`v2.92`）
+## 2. 大模型不可逾越的四道认知与物理边界（`v2.93`）
 
-| `<thinking>` 思考链与系统边界 | 本机 `11.3 万+` 次调用与真实推理流实测损耗 | 纯 Rust 确定性器官与开源顶尖算法融合（`v2.92`） |
+| `<thinking>` 思考链与系统边界 | 本机 `11.3 万+` 次调用与真实推理流实测损耗 | 纯 Rust 确定性器官与开源顶尖算法融合（`v2.93`） |
 | :--- | :--- | :--- |
 | **1. 冷启动高熵盲猜、二进制盲区与旧屎山污染** | `3 万+` 次超 `8 KB` 输出刷屏；`650+` 次裸 `ls` 刷屏；反复手写脆弱 `node -e`/`python -c` 解析 Office/PDF/SQLite/`.asar`/PE/ELF/Java/.NET/Protobuf/SourceMap/Markdown 章节或缺少结构化 AST 搜索、语义 Diff、IPC 图与符号时间共变历史。 | **`ap ls`**（限深列目录 + MSYS2 路径规范化）+ **`ap-atlas`**（Aider **Personalized PageRank**、`<60ms` 守卫感知 9 轴 `surface --include-binaries`、`variants` 守卫不对称扫描、`<25ms` `locate`、并行 `trace`/`changes`/`history` 符号提交/Blame/共变耦合、DOM `#id`/路由与 Slop 雷达）+ **`ap read` / `ap diff`**（`--section`/`--around`/`--surface`/`--ipc-graph`/AST-CFG 语义 Diff/C++ `--outline`）/ **`ap search`**（`--ast` 元变量与节点结构化匹配、`-F`/`-i`/`--max`/`--include`/`--code-only --no-tests`）/ **`ap query`** + **`ap-sieve`**（`-98.8%` 日志、FTS5 `search`/`peek`、300 行错误洪流封顶）+ **`ap-probe slice`** |
 | **2. 跨文件记忆漂移、补丁失配与 Shell 转义崩溃** | 跨文件写串 `#id`/路由；`735+` 次缩进/空行漂移补丁失配；`528+` 次 Windows PowerShell `$_` 变量剥离、`rg` 正则报错、GBK 编码与超长 `PATH` 截断崩溃。 | **`ap-splice`**（`view`、避开注释字符串的 `rename`、Aider 三级 + 四级空行容错与 Hashline `L:HH\|` `apply`、BOM/CRLF/文件权限保留、`<5ms` 跨文件静态链接与 `PostToolUse` `check --hook`、`ap undo`）+ **`ap exec`**（UTF-8 锁死、`cd &&` 前缀加速、PS 单引号自愈、慢 `grep -rl`/`rg -F` 自愈、Win32 Job Object）+ **`ap mcp`**（**MCP `2025-11-25`/`2025-06-18`**、`37` 个强类型 `outputSchema` 工具 + 11 宿主 TOML/JSON 无损接线） |
@@ -23,7 +23,7 @@
 
 ---
 
-## 3. 为什么选择纯 Rust（`v2.92`）+ 原生内置 `ap mcp`？
+## 3. 为什么选择纯 Rust（`v2.93`）+ 原生内置 `ap mcp`？
 
 1. **编译期零开销安全与微秒启动（`Rust > C & Python`）**：所有权安全、`OnceLock` 全局单次编译自动机（热循环零正则重编译）、零 GC 停顿、零外部运行时依赖，内置 Windows 长 `PATH` 裁剪、UTF-8 锁定与 Win32 Job Object 进程树回收。
 2. **渐进式 MCP 按需发现（`ap mcp --profile full|core|deferred`）**：完整支持 **MCP 2025-06-18** stdio JSON-RPC：默认 `full` 暴露全量 **37 个带强类型 `outputSchema` 工具**；也可选 `core`（8 常用工具 + `ap_discover`/`ap_call`）或 `deferred`（仅 2 个元工具，削减约 **94%** 前置 Schema Token 税），全面淘汰脆弱命令行转义。
