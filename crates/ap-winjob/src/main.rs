@@ -2209,8 +2209,8 @@ mod win_impl {
             let ok = unsafe { GetExitCodeProcess(proc_handle.raw(), &mut raw_code) };
             exit_code = if ok != 0 { raw_code } else { 1 };
             // Allow transient kernel job-accounting teardown (e.g., exiting root or conhost.exe)
-            // up to 30ms to settle to 0 active processes before treating descendants as lingering.
-            let settle_deadline = Instant::now() + Duration::from_millis(30);
+            // up to 150ms to settle to 0 active processes before treating descendants as lingering.
+            let settle_deadline = Instant::now() + Duration::from_millis(150);
             let mut active_left = job.active_processes().unwrap_or(0);
             while active_left > 0 && Instant::now() < settle_deadline {
                 thread::sleep(Duration::from_millis(2));
@@ -3686,7 +3686,7 @@ mod win_impl {
             assert!(curl_path.is_file(), "expected Windows inbox curl.exe");
             let mut cfg = default_test_cfg(
                 "curl.exe",
-                vec!["-sS", "--max-time", "2", "http://example.com"],
+                vec!["-v", "-sS", "--max-time", "3", "http://example.com"],
             );
             cfg.no_net = true;
             let out = run_in_job(&cfg).expect("curl --no-net run failed");
