@@ -1,6 +1,16 @@
+pub mod camel_ipi;
+pub mod command_healer;
+pub mod error_classifier;
 pub mod file_lease;
 pub mod policy_loader;
 
+pub use camel_ipi::{detect_camel_ipi, quarantine_advisory, SCAN_MAX_BYTES};
+pub use command_healer::{
+    encode_base64, heal_command, heal_curl_local_noproxy, heal_pwsh_python_c_b64, heal_python_utf8,
+};
+pub use error_classifier::{
+    classify_post_tool_error, is_benign_search_no_match, is_quoting_error_text,
+};
 pub use file_lease::{
     check_and_acquire_file_lease, extract_swarm_root_for_subworker, is_file_lease_exempt_path,
     lease_file_path, load_lease_map, normalize_lease_path, prune_expired_leases,

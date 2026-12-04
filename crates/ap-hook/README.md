@@ -1,8 +1,10 @@
-# `ap-hook` — Engine-vs-Policy Loader, Validator & Intra-Swarm File-Lease Guard
+# `ap-hook` — Engine-vs-Policy Loader, Swarm File-Lease Guard, CaMeL IPI/BiDi Scanner & Error Classifier
 
 A lightweight, cross-platform Rust crate and CLI enforcing:
 1. Strict separation between **generic public hook Engine logic** and **user-local runtime Policy** (`schema_version: 1`).
 2. **Intra-swarm same-file collision leases** (`leases_<root8>.json`) with atomic lockfile coordination, TTL expiration, stale-lock recovery, policy-driven path exemptions, and clean `Stop` release.
+3. **Sub-millisecond, zero-regex CaMeL IPI & BiDi Trojan Source (`CVE-2021-42574`) detection** (`--scan-ipi`), catching Unicode BiDi overrides, invisible Unicode Tag smuggling (`U+E0000..=U+E007F`), excessive zero-width smuggling (Emoji ZWJ safe), role-delimiter spoofs, instruction overrides, exfil lures, and tool-hijack directives.
+4. **Deterministic 16-class `PostToolUse` error taxonomy & benign search exit-1 filter** (`--classify-error`), plus **safe shell command normalizers** (`--heal-command`: quoting-proof `pwsh_python_c_b64` RFC 4648 Base64 exec rewrite for nested-quote/multiline `python -c`, `python -X utf8 -c`, loopback `curl --noproxy '*'`).
 
 ## Key Guarantees
 
@@ -12,6 +14,9 @@ A lightweight, cross-platform Rust crate and CLI enforcing:
   - `--validate-policy [path]` performs strict schema validation (`schema_version: 1`, range checks) and exits `0` on valid config or `2` on invalid/missing config.
 - **Zero-Collision Swarm File Leases**:
   - Concurrent sub-workers editing the same normalized path under a shared swarm root (`rootConversationId != conv_id`) are blocked with exit code `2` and peer attribution (`holder_label`, `age_secs`), while the owning worker refreshes freely and releases all leases atomically on `Stop`.
+- **Zero-Regex Security & Classification Primitives**:
+  - Bounded 32 KiB char-boundary-safe CaMeL IPI + BiDi Trojan Source scanning runs in `<0.05 ms` with zero backtracking risk (`--strict` returns exit `2` for CI gates; default exits `0` with CaMeL quarantine advisory for fail-open PostToolUse hooks).
+  - Quote-aware shell pipeline parsing prevents empty `rg`/`grep`/`findstr`/`Select-String` exit-1 results from inflating error telemetry while classifying genuine failures into 16 deterministic classes (`hook_denied`, `timeout`, `rate_limit_quota`, `import`, `json_parse`, `quoting`, `patch`, `git_conflict`, `auth_401_403`, `network_tls`, `permission`, `file_not_found`, `oom`, `syntax`, `exit_nonzero`, `other`).
 - **Zero Sibling Dependencies**: Uses only `serde`, `serde_json`, and `sha2` from the workspace lockfile.
 
 ## Usage
@@ -31,6 +36,15 @@ ap-hook --lease-list --state-dir /tmp/hook-state --root swarm-1
 
 # Release all leases held by a finishing worker on Stop
 ap-hook --lease-release --state-dir /tmp/hook-state --root swarm-1 --cid worker-a
+
+# Scan untrusted tool output or a file for BiDi Trojan Source / Indirect Prompt Injection
+ap-hook --scan-ipi --tool read_file --file untrusted.txt --strict
+
+# Classify PostToolUse failure text into 16 deterministic err_class buckets
+ap-hook --classify-error --tool run_command --text "HTTP/2 429 Too Many Requests"
+
+# Normalize bare `python -c` or loopback `curl http://127.0.0.1...` commands
+ap-hook --heal-command --cmd "curl -s http://127.0.0.1:8080/health"
 ```
 
 See [`examples/policy.example.json`](../../examples/policy.example.json) for the canonical `schema_version: 1` reference policy template.

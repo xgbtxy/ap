@@ -305,6 +305,103 @@ fn find_c_ident<'a>(node: Node<'a>, src: &'a [u8]) -> Option<&'a str> {
     }
 }
 
+fn scan_rust_items(
+    parent: Node,
+    src: &[u8],
+    lines: &[&str],
+    prefix: &str,
+    depth: usize,
+    items: &mut Vec<SymbolSpan>,
+) {
+    if depth > 16 {
+        return;
+    }
+    let qual_for = |name: &str| -> String {
+        if prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{prefix}::{name}")
+        }
+    };
+    let mut cur = parent.walk();
+    for child in parent.children(&mut cur) {
+        let s0 = expand_leading_attrs(lines, child.start_position().row);
+        let indent = line_indent(lines, s0);
+        match child.kind() {
+            "function_item" | "struct_item" | "enum_item" | "trait_item" | "type_item" => {
+                if let Some(nn) = child.child_by_field_name("name") {
+                    let nm = node_text(nn, src).to_string();
+                    let kind = child.kind().trim_end_matches("_item").to_string();
+                    items.push(SymbolSpan {
+                        qual: qual_for(&nm),
+                        short: nm,
+                        kind,
+                        start_line: s0 + 1,
+                        end_line: end_line_1idx(child),
+                        indent_col: indent,
+                    });
+                }
+            }
+            "impl_item" => {
+                let Some(tn) = child.child_by_field_name("type") else {
+                    continue;
+                };
+                let raw_t = node_text(tn, src);
+                let owner = raw_t
+                    .split('<')
+                    .next()
+                    .unwrap_or(raw_t)
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or(raw_t)
+                    .trim()
+                    .to_string();
+                if let Some(body) = child.child_by_field_name("body") {
+                    let mut bc = body.walk();
+                    for sub in body.children(&mut bc) {
+                        if sub.kind() == "function_item" {
+                            if let Some(mn) = sub.child_by_field_name("name") {
+                                let mname = node_text(mn, src).to_string();
+                                let ms0 = expand_leading_attrs(lines, sub.start_position().row);
+                                let method_qual = format!("{owner}.{mname}");
+                                items.push(SymbolSpan {
+                                    qual: qual_for(&method_qual),
+                                    short: mname,
+                                    kind: "fn".to_string(),
+                                    start_line: ms0 + 1,
+                                    end_line: end_line_1idx(sub),
+                                    indent_col: line_indent(lines, ms0),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            "mod_item" => {
+                // Only inline `mod foo { ... }` blocks have a declaration_list body;
+                // external `mod foo;` declarations are skipped to avoid outline noise.
+                if let (Some(nn), Some(body)) = (
+                    child.child_by_field_name("name"),
+                    child.child_by_field_name("body"),
+                ) {
+                    let mname = node_text(nn, src).to_string();
+                    let mod_qual = qual_for(&mname);
+                    items.push(SymbolSpan {
+                        qual: mod_qual.clone(),
+                        short: mname,
+                        kind: "mod".to_string(),
+                        start_line: s0 + 1,
+                        end_line: end_line_1idx(child),
+                        indent_col: indent,
+                    });
+                    scan_rust_items(body, src, lines, &mod_qual, depth + 1, items);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 pub fn scan_symbols(source: &str, ext: &str) -> Vec<SymbolSpan> {
     let ext_l = ext.trim_start_matches('.').to_ascii_lowercase();
     let Some(lang) = language_for_ext(&ext_l) else {
@@ -558,63 +655,7 @@ pub fn scan_symbols(source: &str, ext: &str) -> Vec<SymbolSpan> {
             }
         }
         "rs" => {
-            let mut cur = root.walk();
-            for child in root.children(&mut cur) {
-                let s0 = expand_leading_attrs(&lines, child.start_position().row);
-                let indent = line_indent(&lines, s0);
-                match child.kind() {
-                    "function_item" | "struct_item" | "enum_item" | "trait_item" | "type_item" => {
-                        if let Some(nn) = child.child_by_field_name("name") {
-                            let nm = node_text(nn, src).to_string();
-                            let kind = child.kind().trim_end_matches("_item").to_string();
-                            items.push(SymbolSpan {
-                                qual: nm.clone(),
-                                short: nm,
-                                kind,
-                                start_line: s0 + 1,
-                                end_line: end_line_1idx(child),
-                                indent_col: indent,
-                            });
-                        }
-                    }
-                    "impl_item" => {
-                        let Some(tn) = child.child_by_field_name("type") else {
-                            continue;
-                        };
-                        let raw_t = node_text(tn, src);
-                        let owner = raw_t
-                            .split('<')
-                            .next()
-                            .unwrap_or(raw_t)
-                            .rsplit("::")
-                            .next()
-                            .unwrap_or(raw_t)
-                            .trim()
-                            .to_string();
-                        if let Some(body) = child.child_by_field_name("body") {
-                            let mut bc = body.walk();
-                            for sub in body.children(&mut bc) {
-                                if sub.kind() == "function_item" {
-                                    if let Some(mn) = sub.child_by_field_name("name") {
-                                        let mname = node_text(mn, src).to_string();
-                                        let ms0 =
-                                            expand_leading_attrs(&lines, sub.start_position().row);
-                                        items.push(SymbolSpan {
-                                            qual: format!("{owner}.{mname}"),
-                                            short: mname,
-                                            kind: "fn".to_string(),
-                                            start_line: ms0 + 1,
-                                            end_line: end_line_1idx(sub),
-                                            indent_col: line_indent(&lines, ms0),
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            scan_rust_items(root, src, &lines, "", 0, &mut items);
         }
         "c" | "h" => {
             let mut cur = root.walk();
@@ -677,6 +718,14 @@ pub fn find_symbol_span(source: &str, ext: &str, symbol: &str) -> Option<SymbolS
     let items = scan_symbols(source, ext);
     if let Some(exact) = items.iter().find(|it| it.qual == symbol) {
         return Some(exact.clone());
+    }
+    let suffix = format!("::{symbol}");
+    let suffix_hits: Vec<&SymbolSpan> = items
+        .iter()
+        .filter(|it| it.qual.ends_with(&suffix))
+        .collect();
+    if suffix_hits.len() == 1 {
+        return Some(suffix_hits[0].clone());
     }
     let short_hits: Vec<&SymbolSpan> = items.iter().filter(|it| it.short == symbol).collect();
     if short_hits.len() == 1 {
@@ -861,4 +910,66 @@ pub fn range_is_covered(ranges: &[(usize, usize)], start: usize, end: usize) -> 
     }
     let (s, e) = ranges[idx - 1];
     s <= start && end <= e
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scans_inline_rust_modules_recursively_and_skips_external_mod_decls() {
+        let src = r#"pub mod external_only;
+
+#[cfg(windows)]
+pub mod engine {
+    pub struct Runner;
+
+    impl Runner {
+        pub fn run(&self) -> i32 {
+            1
+        }
+    }
+
+    pub mod nested {
+        pub fn helper() -> bool {
+            true
+        }
+    }
+}
+"#;
+        let syms = scan_symbols(src, "rs");
+        let quals: Vec<(&str, &str)> = syms
+            .iter()
+            .map(|s| (s.kind.as_str(), s.qual.as_str()))
+            .collect();
+        assert!(
+            !quals.iter().any(|(_, q)| *q == "external_only"),
+            "external mod decl should not pollute outline: {quals:?}"
+        );
+        assert!(quals.contains(&("mod", "engine")), "{quals:?}");
+        assert!(quals.contains(&("struct", "engine::Runner")), "{quals:?}");
+        assert!(quals.contains(&("fn", "engine::Runner.run")), "{quals:?}");
+        assert!(quals.contains(&("mod", "engine::nested")), "{quals:?}");
+        assert!(
+            quals.contains(&("function", "engine::nested::helper")),
+            "{quals:?}"
+        );
+
+        // Exact qualified, suffix-qualified, and unique short lookups all resolve
+        assert_eq!(
+            find_symbol_span(src, "rs", "engine::Runner.run")
+                .unwrap()
+                .short,
+            "run"
+        );
+        assert_eq!(
+            find_symbol_span(src, "rs", "Runner.run").unwrap().qual,
+            "engine::Runner.run"
+        );
+        assert_eq!(
+            find_symbol_span(src, "rs", "helper").unwrap().qual,
+            "engine::nested::helper"
+        );
+        assert_eq!(find_symbol_span(src, "rs", "engine").unwrap().kind, "mod");
+    }
 }

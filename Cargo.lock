@@ -10,7 +10,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "agent-primitives"
-version = "2.93.0"
+version = "2.94.0"
 dependencies = [
  "ap-atlas",
  "ap-baton",
@@ -98,7 +98,7 @@ dependencies = [
 
 [[package]]
 name = "ap-atlas"
-version = "2.93.0"
+version = "2.94.0"
 dependencies = [
  "clap",
  "encoding_rs",
@@ -118,7 +118,7 @@ dependencies = [
 
 [[package]]
 name = "ap-baton"
-version = "2.93.0"
+version = "2.94.0"
 dependencies = [
  "clap",
  "regex",
@@ -128,7 +128,7 @@ dependencies = [
 
 [[package]]
 name = "ap-guard"
-version = "2.93.0"
+version = "2.94.0"
 dependencies = [
  "base64",
  "clap",
@@ -140,7 +140,7 @@ dependencies = [
 
 [[package]]
 name = "ap-hook"
-version = "2.93.0"
+version = "2.94.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -149,7 +149,7 @@ dependencies = [
 
 [[package]]
 name = "ap-probe"
-version = "2.93.0"
+version = "2.94.0"
 dependencies = [
  "base64",
  "clap",
@@ -168,7 +168,7 @@ dependencies = [
 
 [[package]]
 name = "ap-recall"
-version = "2.93.0"
+version = "2.94.0"
 dependencies = [
  "clap",
  "encoding_rs",
@@ -180,7 +180,7 @@ dependencies = [
 
 [[package]]
 name = "ap-sieve"
-version = "2.93.0"
+version = "2.94.0"
 dependencies = [
  "clap",
  "csv",
@@ -193,7 +193,7 @@ dependencies = [
 
 [[package]]
 name = "ap-splice"
-version = "2.93.0"
+version = "2.94.0"
 dependencies = [
  "base64",
  "clap",
@@ -212,7 +212,7 @@ dependencies = [
 
 [[package]]
 name = "ap-winjob"
-version = "2.93.0"
+version = "2.94.0"
 
 [[package]]
 name = "arbitrary"

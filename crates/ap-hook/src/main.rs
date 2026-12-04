@@ -1,6 +1,11 @@
-//! `ap-hook` — Engine-vs-Policy CLI (`--policy`, `--validate-policy`, `--print-effective`)
-//! and intra-swarm same-file collision lease CLI (`--lease-acquire`, `--lease-release`, `--lease-list`).
+//! `ap-hook` — Engine-vs-Policy CLI (`--policy`, `--validate-policy`, `--print-effective`),
+//! intra-swarm same-file collision lease CLI (`--lease-acquire`, `--lease-release`, `--lease-list`),
+//! CaMeL IPI / BiDi Trojan Source scanner (`--scan-ipi`), 16-class `PostToolUse` error classifier
+//! (`--classify-error`), and safe shell command healer (`--heal-command`).
 
+use ap_hook::camel_ipi::{detect_camel_ipi, quarantine_advisory};
+use ap_hook::command_healer::heal_command;
+use ap_hook::error_classifier::{classify_post_tool_error, is_benign_search_no_match};
 use ap_hook::file_lease::{
     check_and_acquire_file_lease, lease_file_path, load_lease_map, prune_expired_leases,
     release_swarm_file_leases, FileLeaseConfig, FileLeaseOutcome, DEFAULT_FILE_LEASE_TTL_SECS,
@@ -10,7 +15,8 @@ use ap_hook::policy_loader::{
 };
 use serde_json::json;
 use std::env;
-use std::io::{self, Write};
+use std::fs;
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -44,6 +50,27 @@ struct LeaseListOpts {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+struct ScanIpiOpts {
+    tool_name: String,
+    text: Option<String>,
+    file: Option<PathBuf>,
+    strict: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ClassifyErrorOpts {
+    tool_name: String,
+    text: Option<String>,
+    cmd: Option<String>,
+    exit_code: Option<i32>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct HealCommandOpts {
+    cmd: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 enum HookAction {
     Version,
     Help,
@@ -52,6 +79,9 @@ enum HookAction {
     LeaseAcquire(LeaseAcquireOpts),
     LeaseRelease(LeaseReleaseOpts),
     LeaseList(LeaseListOpts),
+    ScanIpi(ScanIpiOpts),
+    ClassifyError(ClassifyErrorOpts),
+    HealCommand(HealCommandOpts),
 }
 
 fn now_epoch_secs() -> u64 {
@@ -59,6 +89,12 @@ fn now_epoch_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+fn read_stdin_lossy() -> String {
+    let mut buf = Vec::new();
+    let _ = io::stdin().read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 fn parse_args<I>(iter: I) -> Result<HookAction, String>
@@ -79,6 +115,16 @@ where
     let mut base_dir: Option<String> = None;
     let mut ttl_secs = DEFAULT_FILE_LEASE_TTL_SECS;
     let mut exempt_prefixes: Vec<String> = Vec::new();
+
+    let mut scan_ipi = false;
+    let mut classify_error = false;
+    let mut heal_cmd_mode = false;
+    let mut tool_name = String::new();
+    let mut text_arg: Option<String> = None;
+    let mut file_arg: Option<PathBuf> = None;
+    let mut strict = false;
+    let mut cmd_arg: Option<String> = None;
+    let mut exit_code_arg: Option<i32> = None;
 
     let take_val = |items: &[String], idx: usize, flag: &str| -> Result<String, String> {
         items
@@ -172,10 +218,79 @@ where
                 exempt_prefixes.push(take_val(&items, i, "--exempt-prefix")?);
                 i += 2;
             }
+            "--scan-ipi" => {
+                scan_ipi = true;
+                i += 1;
+            }
+            "--classify-error" => {
+                classify_error = true;
+                i += 1;
+            }
+            "--heal-command" => {
+                heal_cmd_mode = true;
+                i += 1;
+            }
+            "--tool" => {
+                tool_name = take_val(&items, i, "--tool")?;
+                i += 2;
+            }
+            "--text" => {
+                text_arg = Some(take_val(&items, i, "--text")?);
+                i += 2;
+            }
+            "--file" => {
+                file_arg = Some(PathBuf::from(take_val(&items, i, "--file")?));
+                i += 2;
+            }
+            "--strict" => {
+                strict = true;
+                i += 1;
+            }
+            "--cmd" => {
+                cmd_arg = Some(take_val(&items, i, "--cmd")?);
+                i += 2;
+            }
+            "--exit-code" => {
+                let raw = take_val(&items, i, "--exit-code")?;
+                exit_code_arg = Some(
+                    raw.parse::<i32>()
+                        .map_err(|_| format!("invalid --exit-code '{raw}'"))?,
+                );
+                i += 2;
+            }
             other => {
                 return Err(format!("unknown argument '{other}' (try --help)"));
             }
         }
+    }
+
+    if scan_ipi {
+        return Ok(HookAction::ScanIpi(ScanIpiOpts {
+            tool_name: if tool_name.is_empty() {
+                "tool".to_string()
+            } else {
+                tool_name
+            },
+            text: text_arg,
+            file: file_arg,
+            strict,
+        }));
+    }
+    if classify_error {
+        return Ok(HookAction::ClassifyError(ClassifyErrorOpts {
+            tool_name: if tool_name.is_empty() {
+                "run_command".to_string()
+            } else {
+                tool_name
+            },
+            text: text_arg,
+            cmd: cmd_arg,
+            exit_code: exit_code_arg,
+        }));
+    }
+    if heal_cmd_mode {
+        let cmd = cmd_arg.ok_or_else(|| "missing required --cmd <command>".to_string())?;
+        return Ok(HookAction::HealCommand(HealCommandOpts { cmd }));
     }
 
     if let Some(mode) = lease_mode {
@@ -232,7 +347,7 @@ where
 
 fn print_help() {
     println!(
-        "ap-hook {VERSION} — Engine-vs-Policy loader/validator (schema_version: 1) & swarm file-lease guard\n\
+        "ap-hook {VERSION} — Engine-vs-Policy loader/validator (schema_version: 1), swarm file-lease guard, CaMeL IPI/BiDi scanner & error classifier\n\
          \n\
          Usage:\n\
          \x20 ap-hook --validate-policy [path] [--policy <path>]\n\
@@ -240,6 +355,9 @@ fn print_help() {
          \x20 ap-hook --lease-acquire --state-dir <dir> --root <root_cid> --cid <worker_cid> --path <file> [--agent <label>] [--base-dir <dir>] [--ttl <secs>] [--exempt-prefix <dir>]\n\
          \x20 ap-hook --lease-release --state-dir <dir> --root <root_cid> --cid <worker_cid> [--ttl <secs>]\n\
          \x20 ap-hook --lease-list --state-dir <dir> --root <root_cid> [--ttl <secs>]\n\
+         \x20 ap-hook --scan-ipi [--tool <name>] [--text <str> | --file <path>] [--strict]\n\
+         \x20 ap-hook --classify-error [--tool <name>] [--text <str>] [--cmd <str>] [--exit-code <N>]\n\
+         \x20 ap-hook --heal-command --cmd <str>\n\
          \x20 ap-hook --version\n\
          \n\
          Policy resolution precedence:\n\
@@ -369,6 +487,93 @@ fn main() {
                 .unwrap_or_default()
             );
         }
+        HookAction::ScanIpi(opts) => {
+            let payload = if let Some(path) = opts.file {
+                match fs::read_to_string(&path) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "ok": false,
+                                "error": format!("failed to read '{}': {e}", path.display())
+                            }))
+                            .unwrap_or_default()
+                        );
+                        std::process::exit(2);
+                    }
+                }
+            } else if let Some(t) = opts.text {
+                t
+            } else {
+                read_stdin_lossy()
+            };
+            let sig = detect_camel_ipi(&payload);
+            let advisory = sig.map(|s| quarantine_advisory(&opts.tool_name, s));
+            let detected = sig.is_some();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": !(opts.strict && detected),
+                    "tool": opts.tool_name,
+                    "detected": detected,
+                    "signature": sig,
+                    "advisory": advisory
+                }))
+                .unwrap_or_default()
+            );
+            if opts.strict && detected {
+                std::process::exit(2);
+            }
+        }
+        HookAction::ClassifyError(opts) => {
+            let payload = opts.text.unwrap_or_else(read_stdin_lossy);
+            let benign = match (opts.cmd.as_deref(), opts.exit_code) {
+                (Some(c), Some(ec)) => is_benign_search_no_match(c, ec, &payload),
+                _ => false,
+            };
+            let err_class = if benign {
+                "benign_search_no_match"
+            } else {
+                classify_post_tool_error(&opts.tool_name, &payload)
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "tool": opts.tool_name,
+                    "err_class": err_class,
+                    "benign_search_no_match": benign
+                }))
+                .unwrap_or_default()
+            );
+        }
+        HookAction::HealCommand(opts) => match heal_command(&opts.cmd) {
+            Some((rule, healed)) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "changed": true,
+                        "rule": rule,
+                        "command": healed
+                    }))
+                    .unwrap_or_default()
+                );
+            }
+            None => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "changed": false,
+                        "rule": null,
+                        "command": opts.cmd
+                    }))
+                    .unwrap_or_default()
+                );
+            }
+        },
     }
 }
 
@@ -427,7 +632,52 @@ mod tests {
                 exempt_prefixes: Vec::new(),
             })
         );
+        assert_eq!(
+            parse_args(vec![
+                "--scan-ipi".into(),
+                "--tool".into(),
+                "read_file".into(),
+                "--text".into(),
+                "hello".into(),
+                "--strict".into(),
+            ])
+            .unwrap(),
+            HookAction::ScanIpi(ScanIpiOpts {
+                tool_name: "read_file".into(),
+                text: Some("hello".into()),
+                file: None,
+                strict: true,
+            })
+        );
+        assert_eq!(
+            parse_args(vec![
+                "--classify-error".into(),
+                "--tool".into(),
+                "run_command".into(),
+                "--text".into(),
+                "HTTP 429 Too Many Requests".into(),
+            ])
+            .unwrap(),
+            HookAction::ClassifyError(ClassifyErrorOpts {
+                tool_name: "run_command".into(),
+                text: Some("HTTP 429 Too Many Requests".into()),
+                cmd: None,
+                exit_code: None,
+            })
+        );
+        assert_eq!(
+            parse_args(vec![
+                "--heal-command".into(),
+                "--cmd".into(),
+                "python -c \"print(1)\"".into(),
+            ])
+            .unwrap(),
+            HookAction::HealCommand(HealCommandOpts {
+                cmd: "python -c \"print(1)\"".into(),
+            })
+        );
         assert!(parse_args(vec!["--lease-acquire".into()]).is_err());
+        assert!(parse_args(vec!["--heal-command".into()]).is_err());
         assert!(parse_args(vec!["--bogus".into()]).is_err());
     }
 }

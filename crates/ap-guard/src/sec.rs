@@ -252,11 +252,43 @@ pub fn scan_security_issues(root: &Path) -> Vec<SecFinding> {
         let lines: Vec<&str> = txt.lines().collect();
         let mut flagged_trav = false;
         for (idx, ln) in lines.iter().copied().enumerate() {
+            let lineno = idx + 1;
+            // Scan BEFORE skipping comments because Trojan Source (CVE-2021-42574) and
+            // Unicode Tag smuggling intentionally hide inside comments and string literals.
+            if let Some(bidi_ch) = ln
+                .chars()
+                .find(|c| matches!(*c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
+            {
+                findings.push(SecFinding {
+                    cwe: "CWE-1007 / CVE-2021-42574 BiDi Trojan Source".to_string(),
+                    file: rel.clone(),
+                    line: lineno,
+                    snippet: format!(
+                        "contains invisible Unicode BiDi control U+{:04X}",
+                        bidi_ch as u32
+                    ),
+                    fix: "Remove raw Unicode BiDi override/isolate control characters or replace them with explicit source-language escape sequences (e.g. `\\u{202E}`).".to_string(),
+                });
+            }
+            let tag_count = ln
+                .chars()
+                .filter(|c| matches!(*c, '\u{E0000}'..='\u{E007F}'))
+                .count();
+            if tag_count >= 3 {
+                findings.push(SecFinding {
+                    cwe: "CWE-1007 Invisible Unicode Tag Smuggling".to_string(),
+                    file: rel.clone(),
+                    line: lineno,
+                    snippet: format!(
+                        "contains {tag_count} invisible Unicode Tag characters (U+E0000..=U+E007F)"
+                    ),
+                    fix: "Strip invisible Unicode Tag characters (U+E0000..=U+E007F) from source files and comments to prevent hidden prompt/code smuggling.".to_string(),
+                });
+            }
             let trim = ln.trim();
             if trim.starts_with("//") || trim.starts_with('#') || trim.starts_with('*') {
                 continue;
             }
-            let lineno = idx + 1;
 
             if re.js_sqli.is_match(ln) || re.py_sqli.is_match(ln) {
                 findings.push(SecFinding {
@@ -678,5 +710,41 @@ void Service::OnReq(uint32_t total, uint32_t hdr, int uid) {
             "expected 0 findings on guarded v3 code, got: {safe_findings:?}"
         );
         let _ = fs::remove_dir_all(&safe_dir);
+    }
+
+    #[test]
+    fn detects_bidi_trojan_source_and_unicode_tag_smuggling_in_comments_and_code() {
+        let dir = make_tmp_dir("trojan_source");
+        fs::write(
+            dir.join("auth.rs"),
+            "// check admin \u{202E} } if is_admin { \u{2066} ok\n\
+             pub fn check() -> bool { /* \u{E0061}\u{E0062}\u{E0063} */ true }\n",
+        )
+        .unwrap();
+        let findings = scan_security_issues(&dir);
+        let cwes: Vec<&str> = findings.iter().map(|f| f.cwe.as_str()).collect();
+        assert!(
+            cwes.iter().any(|c| c.contains("CVE-2021-42574")),
+            "missing BiDi Trojan Source finding: {cwes:?}"
+        );
+        assert!(
+            cwes.iter().any(|c| c.contains("Unicode Tag Smuggling")),
+            "missing Unicode Tag Smuggling finding: {cwes:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        let clean_dir = make_tmp_dir("trojan_clean");
+        fs::write(
+            clean_dir.join("clean.rs"),
+            "// Escaped literal \\u{202E} and Emoji ZWJ \u{1F468}\u{200D}\u{1F4BB} are clean\n\
+             pub fn ok() -> &'static str { \"\\u{202E}\" }\n",
+        )
+        .unwrap();
+        let clean_findings = scan_security_issues(&clean_dir);
+        assert!(
+            clean_findings.is_empty(),
+            "expected 0 findings on clean UTF-8/escaped source, got: {clean_findings:?}"
+        );
+        let _ = fs::remove_dir_all(&clean_dir);
     }
 }

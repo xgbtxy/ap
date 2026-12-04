@@ -1,4 +1,4 @@
-# Anti-Obsolescence Design Architecture: Cognitive & Physical Boundaries (`ap` v2.93)
+# Anti-Obsolescence Design Architecture: Cognitive & Physical Boundaries (`ap` v2.94)
 
 [English](./DESIGN.md) | [简体中文](./DESIGN.zh-CN.md) · [Handbook](./HANDBOOK.md) · [Playbook](./PLAYBOOK.md) · [Contributing](../CONTRIBUTING.md) · [PR Template](../.github/PULL_REQUEST_TEMPLATE.md)
 
@@ -12,9 +12,9 @@
 
 ---
 
-## 2. The Four Irreducible Cognitive & Physical Boundaries (`v2.93`)
+## 2. The Four Irreducible Cognitive & Physical Boundaries (`v2.94`)
 
-| Boundary in `<thinking>` & OS Reality | Observed Waste Across `113k+` Local Calls & Live `<thinking>` Streams | Our Pure-Rust Organ & Open-Source Best-of-Breed Synthesis (`v2.93`) |
+| Boundary in `<thinking>` & OS Reality | Observed Waste Across `113k+` Local Calls & Live `<thinking>` Streams | Our Pure-Rust Organ & Open-Source Best-of-Breed Synthesis (`v2.94`) |
 | :--- | :--- | :--- |
 | **1. Cold-Start Entropy, Binary Blindness & Dead-Slop Contamination** | `30k+` outputs `>8 KB`; `10k–35k` thinking chars guessing host runtimes; `650+` raw `ls` dumps; writing brittle `node -e`/`python -c` scripts for Office/PDF/SQLite/`.asar`/PE/ELF/Java/.NET/Protobuf/SourceMaps/JWT/Markdown sections or missing structural AST search, semantic diff, IPC graphs & temporal co-change history. | **`ap ls`** (bounded depth/MSYS2 path fix) + **`ap-atlas`** (Aider **Personalized PageRank**, `<60ms` guard-aware 9-axis `surface --include-binaries`, `variants` guard-asymmetry sweeper, `<25ms` `locate`, parallel `trace`/`changes`/`history` w/ symbol blame & co-change coupling, `product` `#id`/API contract & slop radar) + **`ap read` / `ap diff`** (`--section`/`--around`/`--surface`/`--ipc-graph`/AST-CFG semantic diff/C++ `--outline`) / **`ap search`** (`--ast` structural metavar/kind patterns, `-F`/`-i`/`--max`/`--include`/`--code-only --no-tests`) / **`ap query`** + **`ap-sieve`** (`-98.8%` logs, FTS5 `search`/`peek`, 300-line error storm cap) + **`ap-probe slice`** |
 | **2. Cross-File Working-Memory Drift, Edit Mismatches & Shell Quoting** | Dropping HTML `#id` ↔ JS selectors across files; `735+` patch mismatches on indent/blank-line drift; `528+` Windows PowerShell `$_` stripping/`rg` regex/UTF-8/long-`PATH` crashes. | **`ap-splice`** (`view`, `rename` ignoring comments/strings, Aider 3-tier + Tier-4 blank-line-resilient & Hashline `L:HH\|` `apply`, BOM/CRLF/mode preservation, `<5ms` cross-file linker & `PostToolUse` `check --hook`, `ap undo`) + **`ap exec`** (UTF-8 lock, `cd &&` prefix accel, PS single-quote auto-heal, slow `grep -rl`/`rg -F` auto-heal, Win32 Job Objects) + **`ap mcp`** (**MCP `2025-11-25`/`2025-06-18`**, `37` typed `outputSchema` tools + 11-harness TOML/JSON wiring) |
@@ -23,7 +23,7 @@
 
 ---
 
-## 3. Why Pure Rust (`v2.93`) + Native `ap mcp`?
+## 3. Why Pure Rust (`v2.94`) + Native `ap mcp`?
 
 1. **Compile-Time Safety & Sub-2ms Startup (`Rust > C & Python`)**: Strict ownership, zero `Regex::new` inside inner loops (`OnceLock` DFAs), zero GC pauses, zero external runtime dependencies, and Windows long-`PATH` / UTF-8 / Job-Object hardening built in.
 2. **Progressive MCP Discovery & Zero-Brain Access (`ap mcp --profile full|core|deferred`)**: Full **MCP 2025-06-18** stdio JSON-RPC server exposing **37 strongly-typed `outputSchema` tools** by default, OR **`--profile core`** (`8` everyday tools + `ap_discover`/`ap_call`) / **`--profile deferred`** (`2` meta-tools only, eliminating **~94%** of upfront schema token bloat!).

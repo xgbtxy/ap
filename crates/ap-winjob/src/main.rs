@@ -1,24 +1,44 @@
-//! `ap-winjob` — Zero-race, zero-dependency native Win32 Job Object process-tree runner.
+//! Zero-race, zero-dependency native Win32 Job Object sandbox & process-tree runner.
 //!
 //! Launches a child process with `CREATE_SUSPENDED`, attaches it to an unnamed Win32 Job Object
-//! configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (no breakaway), and only then calls
-//! `ResumeThread` — eliminating any spawn-to-assign race window. On timeout, parent crash, or
-//! lingering background descendants after root exit, `TerminateJobObject` + `CloseHandle`
-//! atomically reaps the entire process tree with zero orphan leaks.
+//! configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (no breakaway), optional RAM/CPU kernel
+//! caps, pre-spawn NTFS reparse-point traversal guards (`--no-reparse-cwd`, `--check-dir`),
+//! ephemeral injection/secret environment scrubbing (`--clean-env`, `--keep-env`, `--sanitize-env`),
+//! atomic process-tree timeout reaping (`--timeout-sec`), and compact JSON receipts
+//! (`--json-receipt`).
+//!
+//! v0.4.0 adds Windows-sandbox hardening primitives (0 external crates, pure Win32 FFI):
+//! `--restricted-token` (`CreateRestrictedToken(DISABLE_MAX_PRIVILEGE)` + `CreateProcessAsUserW`,
+//! fail-closed, still `CREATE_SUSPENDED` -> Job assign -> `ResumeThread`), `--ui-restrictions`
+//! (`JobObjectBasicUIRestrictions`: desktop/clipboard/sysparams/exitwindows/atoms/handles) and
+//! `--max-processes <N>` (`JOB_OBJECT_LIMIT_ACTIVE_PROCESS` fork-bomb ceiling).
+//!
+//! v0.5.0 adds fail-closed unprivileged offline blackholing: `--no-net` (with loopback allowed by
+//! default or `--allow-loopback`, or fully blackholed via `--no-net --no-loopback`), injecting
+//! RFC 863 discard proxy env vars (`127.0.0.1:9`) and offline package-manager flags inside the
+//! child environment block without requiring elevated WFP admin.
+//!
+//! v2.94.0 adds Windows kernel Mandatory Integrity Control (`--low-integrity`, lowering the child
+//! primary token to Low Mandatory Level `S-1-16-4096` fail-closed via pure Win32 FFI), an
+//! output-bomb DoS cage (`--max-output-bytes <N>`, capping forwarded/captured stdout and stderr
+//! per stream via concurrently drained pipes without deadlocking), and anti-lag scheduling controls
+//! (`--priority <idle|below-normal|normal>` job-wide priority class + `--eco-qos` Efficiency Mode).
 
 #[cfg(windows)]
 mod win_impl {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::env;
-    use std::ffi::{c_void, OsStr};
+    use std::ffi::{c_void, OsStr, OsString};
+    use std::fs;
     use std::io::{self, Write};
     use std::mem::size_of;
-    use std::os::windows::ffi::OsStrExt;
-    use std::path::{Path, PathBuf};
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Component, Path, PathBuf};
     use std::ptr::{null, null_mut};
     use std::thread;
     use std::time::{Duration, Instant};
 
+    const BIN_NAME: &str = env!("CARGO_PKG_NAME");
     const VERSION: &str = env!("CARGO_PKG_VERSION");
 
     type Handle = *mut c_void;
@@ -33,17 +53,83 @@ mod win_impl {
     const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION: i32 = 1;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
     const JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION: i32 = 15;
+    const JOB_OBJECT_BASIC_UI_RESTRICTIONS: i32 = 4;
+    const JOB_OBJECT_LIMIT_ACTIVE_PROCESS: u32 = 0x0000_0008;
+    const JOB_OBJECT_LIMIT_PRIORITY_CLASS: u32 = 0x0000_0020;
     const JOB_OBJECT_LIMIT_JOB_MEMORY: u32 = 0x0000_0200;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
     const JOB_OBJECT_CPU_RATE_CONTROL_ENABLE: u32 = 0x0000_0001;
     const JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP: u32 = 0x0000_0004;
 
+    const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
+    const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
+    const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+
+    const PROCESS_POWER_THROTTLING: i32 = 4;
+    const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+    const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x0000_0001;
+
+    /// UI restriction mask applied by `--ui-restrictions`: HANDLES | READCLIPBOARD | WRITECLIPBOARD |
+    /// SYSTEMPARAMETERS | GLOBALATOMS | DESKTOP | EXITWINDOWS.
+    const JOB_OBJECT_UILIMIT_HANDLES: u32 = 0x0000_0001;
+    const JOB_OBJECT_UILIMIT_READCLIPBOARD: u32 = 0x0000_0002;
+    const JOB_OBJECT_UILIMIT_WRITECLIPBOARD: u32 = 0x0000_0004;
+    const JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS: u32 = 0x0000_0008;
+    const JOB_OBJECT_UILIMIT_GLOBALATOMS: u32 = 0x0000_0020;
+    const JOB_OBJECT_UILIMIT_DESKTOP: u32 = 0x0000_0040;
+    const JOB_OBJECT_UILIMIT_EXITWINDOWS: u32 = 0x0000_0080;
+    const UI_RESTRICTIONS_MASK: u32 = JOB_OBJECT_UILIMIT_HANDLES
+        | JOB_OBJECT_UILIMIT_READCLIPBOARD
+        | JOB_OBJECT_UILIMIT_WRITECLIPBOARD
+        | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+        | JOB_OBJECT_UILIMIT_GLOBALATOMS
+        | JOB_OBJECT_UILIMIT_DESKTOP
+        | JOB_OBJECT_UILIMIT_EXITWINDOWS;
+
+    const TOKEN_ASSIGN_PRIMARY: u32 = 0x0001;
+    const TOKEN_DUPLICATE: u32 = 0x0002;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_ADJUST_DEFAULT: u32 = 0x0080;
+    const DISABLE_MAX_PRIVILEGE: u32 = 0x0000_0001;
+    const TOKEN_INTEGRITY_LEVEL: u32 = 25;
+    const SE_GROUP_INTEGRITY: u32 = 0x0000_0020;
+    const SECURITY_IMPERSONATION: u32 = 2;
+    const TOKEN_PRIMARY: u32 = 1;
+    const LOW_INTEGRITY_SID_STR: &str = "S-1-16-4096";
+
     const WAIT_OBJECT_0: u32 = 0x0000_0000;
     const WAIT_TIMEOUT: u32 = 0x0000_0102;
     const INFINITE: u32 = 0xFFFF_FFFF;
 
+    const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
     const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
     const TIMEOUT_EXIT_CODE: u32 = 124;
+    const REPARSE_BLOCKED_EXIT_CODE: u32 = 126;
+
+    /// RFC 863 discard-port loopback blackhole values injected by `--no-net`.
+    const NO_NET_HTTP_PROXY: &str = "http://127.0.0.1:9";
+    const NO_NET_ALL_PROXY: &str = "socks5://127.0.0.1:9";
+    const NO_NET_LOOPBACK_NO_PROXY: &str = "127.0.0.1,localhost";
+
+    /// Injection vectors and credential environment variables scrubbed by `--clean-env`.
+    const CLEAN_ENV_SCRUB_KEYS: &[&str] = &[
+        "NODE_OPTIONS",
+        "ELECTRON_RUN_AS_NODE",
+        "PYTHONSTARTUP",
+        "PYTHONPATH",
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "DEEPSEEK_API_KEY",
+    ];
 
     #[repr(C)]
     #[derive(Default)]
@@ -102,10 +188,60 @@ mod win_impl {
     }
 
     #[repr(C)]
+    #[derive(Default)]
+    struct ProcessPowerThrottlingState {
+        version: u32,
+        control_mask: u32,
+        state_mask: u32,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum PriorityClass {
+        Idle,
+        BelowNormal,
+        Normal,
+    }
+
+    impl PriorityClass {
+        fn win32_flag(self) -> u32 {
+            match self {
+                Self::Idle => IDLE_PRIORITY_CLASS,
+                Self::BelowNormal => BELOW_NORMAL_PRIORITY_CLASS,
+                Self::Normal => NORMAL_PRIORITY_CLASS,
+            }
+        }
+
+        fn as_str(self) -> &'static str {
+            match self {
+                Self::Idle => "idle",
+                Self::BelowNormal => "below-normal",
+                Self::Normal => "normal",
+            }
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicUiRestrictions {
+        ui_restrictions_class: u32,
+    }
+
+    #[repr(C)]
     struct SecurityAttributes {
         n_length: u32,
         lp_security_descriptor: *mut c_void,
         b_inherit_handle: Bool,
+    }
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        attributes: u32,
+    }
+
+    #[repr(C)]
+    struct TokenMandatoryLabel {
+        label: SidAndAttributes,
     }
 
     #[repr(C)]
@@ -204,6 +340,13 @@ mod win_impl {
             lp_startup_info: *const StartupInfoW,
             lp_process_information: *mut ProcessInformation,
         ) -> Bool;
+        fn GetCurrentProcess() -> Handle;
+        fn SetProcessInformation(
+            h_process: Handle,
+            process_information_class: i32,
+            process_information: *const c_void,
+            process_information_size: u32,
+        ) -> Bool;
         fn ResumeThread(h_thread: Handle) -> u32;
         fn TerminateProcess(h_process: Handle, u_exit_code: u32) -> Bool;
         fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: u32) -> u32;
@@ -223,8 +366,65 @@ mod win_impl {
             lp_overlapped: *mut c_void,
         ) -> Bool;
         fn GetStdHandle(n_std_handle: u32) -> Handle;
+        fn GetFileAttributesW(lp_file_name: *const u16) -> u32;
+        fn GetFullPathNameW(
+            lp_file_name: *const u16,
+            n_buffer_length: u32,
+            lp_buffer: *mut u16,
+            lp_file_part: *mut *mut u16,
+        ) -> u32;
         fn CloseHandle(h_object: Handle) -> Bool;
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
         fn GetLastError() -> u32;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(
+            process_handle: Handle,
+            desired_access: u32,
+            token_handle: *mut Handle,
+        ) -> Bool;
+        fn DuplicateTokenEx(
+            h_existing_token: Handle,
+            dw_desired_access: u32,
+            lp_token_attributes: *const c_void,
+            impersonation_level: u32,
+            token_type: u32,
+            ph_new_token: *mut Handle,
+        ) -> Bool;
+        fn CreateRestrictedToken(
+            existing_token_handle: Handle,
+            flags: u32,
+            disable_sid_count: u32,
+            sids_to_disable: *const c_void,
+            delete_privilege_count: u32,
+            privileges_to_delete: *const c_void,
+            restricted_sid_count: u32,
+            sids_to_restrict: *const c_void,
+            new_token_handle: *mut Handle,
+        ) -> Bool;
+        fn ConvertStringSidToSidW(string_sid: *const u16, sid: *mut *mut c_void) -> Bool;
+        fn GetLengthSid(p_sid: *mut c_void) -> u32;
+        fn SetTokenInformation(
+            token_handle: Handle,
+            token_information_class: u32,
+            token_information: *const c_void,
+            token_information_length: u32,
+        ) -> Bool;
+        fn CreateProcessAsUserW(
+            h_token: Handle,
+            lp_application_name: *const u16,
+            lp_command_line: *mut u16,
+            lp_process_attributes: *const c_void,
+            lp_thread_attributes: *const c_void,
+            b_inherit_handles: Bool,
+            dw_creation_flags: u32,
+            lp_environment: *const c_void,
+            lp_current_directory: *const u16,
+            lp_startup_info: *const StartupInfoW,
+            lp_process_information: *mut ProcessInformation,
+        ) -> Bool;
     }
 
     struct OwnedHandle(Handle);
@@ -261,6 +461,16 @@ mod win_impl {
         handle: OwnedHandle,
     }
 
+    /// Kernel limits applied to the job object at creation time.
+    #[derive(Debug, Clone, Copy, Default)]
+    struct JobOptions {
+        memory_limit_mb: Option<u64>,
+        cpu_rate_pct: Option<u32>,
+        max_processes: Option<u32>,
+        ui_restrictions: bool,
+        priority_class: Option<PriorityClass>,
+    }
+
     struct JobStats {
         total_processes: u32,
         active_processes: u32,
@@ -268,7 +478,14 @@ mod win_impl {
     }
 
     impl WinJob {
-        fn create(memory_limit_mb: Option<u64>, cpu_rate_pct: Option<u32>) -> Result<Self, String> {
+        fn create(opts: &JobOptions) -> Result<Self, String> {
+            let JobOptions {
+                memory_limit_mb,
+                cpu_rate_pct,
+                max_processes,
+                ui_restrictions,
+                priority_class,
+            } = *opts;
             let raw = unsafe { CreateJobObjectW(null(), null()) };
             let handle = OwnedHandle::new(raw)
                 .ok_or_else(|| format!("CreateJobObjectW failed (win32={})", last_error()))?;
@@ -281,6 +498,14 @@ mod win_impl {
                     .ok_or_else(|| format!("--memory-limit-mb {mb} overflows address space"))?;
                 limits.basic_limit_information.limit_flags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
                 limits.job_memory_limit = bytes;
+            }
+            if let Some(n) = max_processes {
+                limits.basic_limit_information.limit_flags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+                limits.basic_limit_information.active_process_limit = n;
+            }
+            if let Some(prio) = priority_class {
+                limits.basic_limit_information.limit_flags |= JOB_OBJECT_LIMIT_PRIORITY_CLASS;
+                limits.basic_limit_information.priority_class = prio.win32_flag();
             }
             let ok = unsafe {
                 SetInformationJobObject(
@@ -319,7 +544,74 @@ mod win_impl {
                 }
             }
 
+            if ui_restrictions {
+                let ui = JobObjectBasicUiRestrictions {
+                    ui_restrictions_class: UI_RESTRICTIONS_MASK,
+                };
+                let ok_ui = unsafe {
+                    SetInformationJobObject(
+                        handle.raw(),
+                        JOB_OBJECT_BASIC_UI_RESTRICTIONS,
+                        (&ui as *const JobObjectBasicUiRestrictions).cast::<c_void>(),
+                        size_of::<JobObjectBasicUiRestrictions>() as u32,
+                    )
+                };
+                if ok_ui == 0 {
+                    return Err(format!(
+                        "SetInformationJobObject(BasicUIRestrictions) failed (win32={})",
+                        last_error()
+                    ));
+                }
+            }
+
             Ok(Self { handle })
+        }
+
+        /// Read back the live `JobObjectBasicUIRestrictions` class mask.
+        #[cfg(test)]
+        fn query_ui_restrictions(&self) -> Result<u32, String> {
+            let mut ui = JobObjectBasicUiRestrictions::default();
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.handle.raw(),
+                    JOB_OBJECT_BASIC_UI_RESTRICTIONS,
+                    (&mut ui as *mut JobObjectBasicUiRestrictions).cast::<c_void>(),
+                    size_of::<JobObjectBasicUiRestrictions>() as u32,
+                    null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(format!(
+                    "QueryInformationJobObject(BasicUIRestrictions) failed (win32={})",
+                    last_error()
+                ));
+            }
+            Ok(ui.ui_restrictions_class)
+        }
+
+        /// Read back live `(limit_flags, active_process_limit)` from the job.
+        #[cfg(test)]
+        fn query_basic_limits(&self) -> Result<(u32, u32), String> {
+            let mut ext = JobObjectExtendedLimitInformation::default();
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.handle.raw(),
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    (&mut ext as *mut JobObjectExtendedLimitInformation).cast::<c_void>(),
+                    size_of::<JobObjectExtendedLimitInformation>() as u32,
+                    null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(format!(
+                    "QueryInformationJobObject(ExtendedLimit) failed (win32={})",
+                    last_error()
+                ));
+            }
+            Ok((
+                ext.basic_limit_information.limit_flags,
+                ext.basic_limit_information.active_process_limit,
+            ))
         }
 
         fn assign(&self, process_handle: Handle) -> Result<(), String> {
@@ -369,14 +661,15 @@ mod win_impl {
                     null_mut(),
                 )
             };
+            let peak_bytes = if ok_ext != 0 {
+                ext.peak_job_memory_used.max(ext.peak_process_memory_used)
+            } else {
+                0
+            };
             JobStats {
                 total_processes: acct.total_processes,
                 active_processes: acct.active_processes,
-                peak_job_memory_bytes: if ok_ext != 0 {
-                    ext.peak_job_memory_used
-                } else {
-                    0
-                },
+                peak_job_memory_bytes: peak_bytes,
             }
         }
 
@@ -406,8 +699,274 @@ mod win_impl {
         unsafe { GetLastError() }
     }
 
+    /// Duplicate `source` into a primary token with every privilege except `SeChangeNotifyPrivilege`
+    /// removed (`DISABLE_MAX_PRIVILEGE`). Fail-closed: any error is returned, never downgraded.
+    fn restricted_token_from(source: Handle) -> Result<OwnedHandle, String> {
+        let mut restricted: Handle = null_mut();
+        let ok = unsafe {
+            CreateRestrictedToken(
+                source,
+                DISABLE_MAX_PRIVILEGE,
+                0,
+                null(),
+                0,
+                null(),
+                0,
+                null(),
+                &mut restricted,
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "--restricted-token fail-closed: CreateRestrictedToken failed (win32={})",
+                last_error()
+            ));
+        }
+        OwnedHandle::new(restricted).ok_or_else(|| {
+            "--restricted-token fail-closed: CreateRestrictedToken returned null token".to_string()
+        })
+    }
+
+    /// Duplicate `source` into a fresh primary token preserving `source` access rights.
+    /// Fail-closed: any error is returned, never downgraded.
+    fn duplicate_primary_token(source: Handle) -> Result<OwnedHandle, String> {
+        let mut dup: Handle = null_mut();
+        let ok = unsafe {
+            DuplicateTokenEx(
+                source,
+                0, // preserve existing token access (includes TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT)
+                null(),
+                SECURITY_IMPERSONATION,
+                TOKEN_PRIMARY,
+                &mut dup,
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "--low-integrity fail-closed: DuplicateTokenEx failed (win32={})",
+                last_error()
+            ));
+        }
+        OwnedHandle::new(dup).ok_or_else(|| {
+            "--low-integrity fail-closed: DuplicateTokenEx returned null token".to_string()
+        })
+    }
+
+    struct LocalSid(*mut c_void);
+
+    impl Drop for LocalSid {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    LocalFree(self.0);
+                }
+                self.0 = null_mut();
+            }
+        }
+    }
+
+    /// Lower a primary token's Mandatory Integrity Level to Low (`S-1-16-4096`).
+    /// Fail-closed: any error aborts process creation; never silently downgrades to Medium.
+    fn set_token_low_integrity(token: Handle) -> Result<(), String> {
+        let sid_wide = to_wide_nul(OsStr::new(LOW_INTEGRITY_SID_STR));
+        let mut sid_raw: *mut c_void = null_mut();
+        let ok_sid = unsafe { ConvertStringSidToSidW(sid_wide.as_ptr(), &mut sid_raw) };
+        if ok_sid == 0 || sid_raw.is_null() {
+            return Err(format!(
+                "--low-integrity fail-closed: ConvertStringSidToSidW({LOW_INTEGRITY_SID_STR}) failed (win32={})",
+                last_error()
+            ));
+        }
+        let sid = LocalSid(sid_raw);
+        let sid_len = unsafe { GetLengthSid(sid.0) };
+        let label = TokenMandatoryLabel {
+            label: SidAndAttributes {
+                sid: sid.0,
+                attributes: SE_GROUP_INTEGRITY,
+            },
+        };
+        let info_len = (size_of::<TokenMandatoryLabel>() as u32).saturating_add(sid_len);
+        let ok_set = unsafe {
+            SetTokenInformation(
+                token,
+                TOKEN_INTEGRITY_LEVEL,
+                (&label as *const TokenMandatoryLabel).cast::<c_void>(),
+                info_len,
+            )
+        };
+        if ok_set == 0 {
+            return Err(format!(
+                "--low-integrity fail-closed: SetTokenInformation(TokenIntegrityLevel) failed (win32={})",
+                last_error()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Build a primary token for `CreateProcessAsUserW` when `--restricted-token` and/or
+    /// `--low-integrity` is requested. Fail-closed: never silently downgrades to an unrestricted or
+    /// Medium-Integrity spawn.
+    fn build_spawn_token(
+        restricted_token: bool,
+        low_integrity: bool,
+    ) -> Result<Option<OwnedHandle>, String> {
+        if !restricted_token && !low_integrity {
+            return Ok(None);
+        }
+        let mut cur: Handle = null_mut();
+        let access = TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT;
+        let ok = unsafe { OpenProcessToken(GetCurrentProcess(), access, &mut cur) };
+        if ok == 0 {
+            let flag = if low_integrity && !restricted_token {
+                "--low-integrity"
+            } else {
+                "--restricted-token"
+            };
+            return Err(format!(
+                "{flag} fail-closed: OpenProcessToken failed (win32={})",
+                last_error()
+            ));
+        }
+        let cur_owned = OwnedHandle::new(cur).ok_or_else(|| {
+            "token isolation fail-closed: OpenProcessToken returned null token".to_string()
+        })?;
+
+        let token = if restricted_token {
+            restricted_token_from(cur_owned.raw())?
+        } else {
+            duplicate_primary_token(cur_owned.raw())?
+        };
+
+        if low_integrity {
+            set_token_low_integrity(token.raw())?;
+        }
+        Ok(Some(token))
+    }
+
     fn to_wide_nul(s: &OsStr) -> Vec<u16> {
         s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    /// Lexically resolve a Windows path using `GetFullPathNameW` (does NOT follow reparse points).
+    fn win32_full_path_lexical(path: &Path) -> Result<PathBuf, String> {
+        let wide = to_wide_nul(path.as_os_str());
+        let required = unsafe { GetFullPathNameW(wide.as_ptr(), 0, null_mut(), null_mut()) };
+        if required == 0 {
+            return Err(format!(
+                "GetFullPathNameW('{}') failed (win32={})",
+                path.display(),
+                last_error()
+            ));
+        }
+        let mut buf = vec![0u16; required as usize];
+        let written = unsafe {
+            GetFullPathNameW(
+                wide.as_ptr(),
+                buf.len() as u32,
+                buf.as_mut_ptr(),
+                null_mut(),
+            )
+        };
+        if written == 0 || written as usize >= buf.len() {
+            return Err(format!(
+                "GetFullPathNameW('{}') failed (win32={})",
+                path.display(),
+                last_error()
+            ));
+        }
+        Ok(PathBuf::from(OsString::from_wide(&buf[..written as usize])))
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum ReparseCheckError {
+        ReparseDetected(PathBuf),
+        AttributesFailed { path: PathBuf, win32_err: u32 },
+    }
+
+    impl ReparseCheckError {
+        fn message(&self) -> String {
+            match self {
+                Self::ReparseDetected(p) => format!(
+                    "reparse point blocked (junction/symlink escape detected): {}",
+                    p.display()
+                ),
+                Self::AttributesFailed { path, win32_err } => format!(
+                    "reparse guard fail-closed: GetFileAttributesW('{}') failed (win32={win32_err})",
+                    path.display()
+                ),
+            }
+        }
+    }
+
+    fn check_single_path_attrs(p: &Path) -> Result<(), ReparseCheckError> {
+        let wide = to_wide_nul(p.as_os_str());
+        let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+        if attrs == INVALID_FILE_ATTRIBUTES {
+            return Err(ReparseCheckError::AttributesFailed {
+                path: p.to_path_buf(),
+                win32_err: last_error(),
+            });
+        }
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(ReparseCheckError::ReparseDetected(p.to_path_buf()));
+        }
+        Ok(())
+    }
+
+    fn expand_path_for_reparse_walk(target: &Path, base_cwd: &Path) -> Result<PathBuf, String> {
+        if target.is_absolute() {
+            return Ok(target.to_path_buf());
+        }
+        match target.components().next() {
+            Some(Component::Prefix(_)) | Some(Component::RootDir) => {
+                win32_full_path_lexical(target)
+            }
+            _ => Ok(base_cwd.join(target)),
+        }
+    }
+
+    /// Walk every component of `target` from root down using `GetFileAttributesW`, rejecting any
+    /// component carrying `FILE_ATTRIBUTE_REPARSE_POINT` (0x0400) or failing attribute inspection.
+    /// Does NOT call `fs::canonicalize`, ensuring intermediate junctions/symlinks and `junction\..`
+    /// traversals are caught fail-closed before spawning any child process.
+    fn check_path_no_reparse(target: &Path, base_cwd: &Path) -> Result<(), ReparseCheckError> {
+        let full = expand_path_for_reparse_walk(target, base_cwd).map_err(|_| {
+            ReparseCheckError::AttributesFailed {
+                path: target.to_path_buf(),
+                win32_err: last_error(),
+            }
+        })?;
+        let mut acc = PathBuf::new();
+        let mut checked_any = false;
+
+        for comp in full.components() {
+            match comp {
+                Component::Prefix(prefix) => {
+                    acc.push(prefix.as_os_str());
+                }
+                Component::RootDir => {
+                    acc.push(Component::RootDir.as_os_str());
+                    check_single_path_attrs(&acc)?;
+                    checked_any = true;
+                }
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    acc.push("..");
+                    check_single_path_attrs(&acc)?;
+                    checked_any = true;
+                }
+                Component::Normal(seg) => {
+                    acc.push(seg);
+                    check_single_path_attrs(&acc)?;
+                    checked_any = true;
+                }
+            }
+        }
+
+        if !checked_any {
+            check_single_path_attrs(&full)?;
+        }
+        Ok(())
     }
 
     fn create_inheritable_pipe() -> Result<(OwnedHandle, OwnedHandle), String> {
@@ -435,31 +994,144 @@ mod win_impl {
         Ok((read_owned, write_owned))
     }
 
-    fn spawn_pipe_reader(read_handle: OwnedHandle) -> thread::JoinHandle<Vec<u8>> {
+    #[derive(Debug, Default)]
+    struct PipeDrainResult {
+        captured: Vec<u8>,
+        total_bytes: u64,
+        truncated: bool,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum PipeMode {
+        /// Capture child output into memory (for `--json`), optionally capped at `max_bytes` per stream.
+        Capture { max_bytes: Option<usize> },
+        /// Forward up to `max_bytes` bytes directly to parent stdout/stderr and discard excess cleanly.
+        Forward { is_stderr: bool, max_bytes: usize },
+    }
+
+    /// Drain chunks from `read_chunk` until EOF (0 bytes), optionally forwarding up to `max_bytes`
+    /// to `write_sink` or capturing into `capture_into`, and discarding any excess bytes so a noisy
+    /// child can never deadlock on a full Win32 pipe buffer. Returns `(total_bytes_read, truncated)`.
+    fn drain_stream<R, W>(
+        mut read_chunk: R,
+        mut write_sink: Option<W>,
+        mut capture_into: Option<&mut Vec<u8>>,
+        max_bytes: Option<usize>,
+    ) -> (u64, bool)
+    where
+        R: FnMut(&mut [u8]) -> usize,
+        W: Write,
+    {
+        let mut buf = [0u8; 8192];
+        let mut total_bytes: u64 = 0;
+        let mut kept: usize = 0;
+        let mut truncated = false;
+        loop {
+            let n = read_chunk(&mut buf);
+            if n == 0 {
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(n as u64);
+            let take = match max_bytes {
+                None => n,
+                Some(cap) => {
+                    let rem = cap.saturating_sub(kept);
+                    if rem < n {
+                        truncated = true;
+                    }
+                    rem.min(n)
+                }
+            };
+            if take > 0 {
+                if let Some(ref mut vec) = capture_into {
+                    vec.extend_from_slice(&buf[..take]);
+                }
+                if let Some(ref mut sink) = write_sink {
+                    let _ = sink.write_all(&buf[..take]);
+                }
+                kept = kept.saturating_add(take);
+            }
+        }
+        if let Some(ref mut sink) = write_sink {
+            let _ = sink.flush();
+        }
+        (total_bytes, truncated)
+    }
+
+    fn spawn_pipe_drainer(
+        read_handle: OwnedHandle,
+        mode: PipeMode,
+    ) -> thread::JoinHandle<PipeDrainResult> {
         thread::spawn(move || {
-            let mut out = Vec::new();
-            let mut buf = [0u8; 8192];
-            loop {
+            let raw = read_handle.raw();
+            let read_chunk = move |buf: &mut [u8]| -> usize {
                 let mut n_read: u32 = 0;
                 let ok = unsafe {
                     ReadFile(
-                        read_handle.raw(),
+                        raw,
                         buf.as_mut_ptr(),
                         buf.len() as u32,
                         &mut n_read,
                         null_mut(),
                     )
                 };
-                if ok == 0 || n_read == 0 {
-                    break;
+                if ok == 0 {
+                    0
+                } else {
+                    n_read as usize
                 }
-                out.extend_from_slice(&buf[..n_read as usize]);
+            };
+            match mode {
+                PipeMode::Capture { max_bytes } => {
+                    let mut captured = Vec::new();
+                    let (total_bytes, truncated) = drain_stream::<_, io::Sink>(
+                        read_chunk,
+                        None,
+                        Some(&mut captured),
+                        max_bytes,
+                    );
+                    PipeDrainResult {
+                        captured,
+                        total_bytes,
+                        truncated,
+                    }
+                }
+                PipeMode::Forward {
+                    is_stderr: false,
+                    max_bytes,
+                } => {
+                    let (total_bytes, truncated) =
+                        drain_stream(read_chunk, Some(io::stdout()), None, Some(max_bytes));
+                    PipeDrainResult {
+                        captured: Vec::new(),
+                        total_bytes,
+                        truncated,
+                    }
+                }
+                PipeMode::Forward {
+                    is_stderr: true,
+                    max_bytes,
+                } => {
+                    let (total_bytes, truncated) =
+                        drain_stream(read_chunk, Some(io::stderr()), None, Some(max_bytes));
+                    PipeDrainResult {
+                        captured: Vec::new(),
+                        total_bytes,
+                        truncated,
+                    }
+                }
             }
-            out
         })
     }
 
+    #[derive(Debug, Clone, PartialEq)]
+    enum ReceiptTarget {
+        Stderr,
+        File(PathBuf),
+    }
+
     #[derive(Debug, PartialEq)]
+    #[allow(clippy::large_enum_variant)] // short-lived, constructed once per process
     enum CliAction {
         Version,
         Help,
@@ -472,10 +1144,39 @@ mod win_impl {
         memory_limit_mb: Option<u64>,
         cpu_rate_pct: Option<u32>,
         cwd: Option<PathBuf>,
+        no_reparse_cwd: bool,
+        check_dirs: Vec<PathBuf>,
         sanitize_env: bool,
+        clean_env: bool,
+        keep_env: BTreeSet<String>,
+        restricted_token: bool,
+        low_integrity: bool,
+        ui_restrictions: bool,
+        max_processes: Option<u32>,
+        max_output_bytes: Option<usize>,
+        priority_class: Option<PriorityClass>,
+        eco_qos: bool,
+        no_net: bool,
+        no_loopback: bool,
         json: bool,
+        json_receipt: Option<ReceiptTarget>,
         command: String,
         args: Vec<String>,
+    }
+
+    fn parse_timeout_ms(flag: &str, raw: &str) -> Result<Option<u32>, String> {
+        let secs: f64 = raw
+            .parse()
+            .map_err(|_| format!("invalid {flag} value '{raw}'"))?;
+        if !secs.is_finite() || secs < 0.0 {
+            return Err(format!("{flag} must be >= 0, got '{raw}'"));
+        }
+        if secs > 0.0 {
+            let ms = (secs * 1000.0).round();
+            Ok(Some(ms.min((u32::MAX - 1) as f64) as u32))
+        } else {
+            Ok(None)
+        }
     }
 
     fn parse_memory_limit_mb(raw: &str) -> Result<u64, String> {
@@ -498,6 +1199,64 @@ mod win_impl {
         Ok(pct)
     }
 
+    fn parse_max_processes(raw: &str) -> Result<u32, String> {
+        let n: u32 = raw
+            .parse()
+            .map_err(|_| format!("invalid --max-processes value '{raw}'"))?;
+        if n == 0 {
+            return Err("--max-processes must be >= 1".into());
+        }
+        Ok(n)
+    }
+
+    fn parse_max_output_bytes(raw: &str) -> Result<usize, String> {
+        let n: usize = raw
+            .parse()
+            .map_err(|_| format!("invalid --max-output-bytes value '{raw}'"))?;
+        if n == 0 {
+            return Err("--max-output-bytes must be >= 1".into());
+        }
+        Ok(n)
+    }
+
+    fn parse_priority_class(raw: &str) -> Result<PriorityClass, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "idle" => Ok(PriorityClass::Idle),
+            "below-normal" | "below_normal" | "belownormal" => Ok(PriorityClass::BelowNormal),
+            "normal" => Ok(PriorityClass::Normal),
+            _ => Err(format!(
+                "invalid --priority value '{raw}' (expected: idle, below-normal, normal)"
+            )),
+        }
+    }
+
+    fn parse_keep_env_into(raw: &str, out: &mut BTreeSet<String>) -> Result<(), String> {
+        let mut added = 0usize;
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                out.insert(trimmed.to_ascii_uppercase());
+                added += 1;
+            }
+        }
+        if added == 0 {
+            return Err("--keep-env requires a non-empty environment variable name".into());
+        }
+        Ok(())
+    }
+
+    fn parse_receipt_target(raw: &str) -> Result<ReceiptTarget, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("--json-receipt requires 'stderr' or a non-empty file path".into());
+        }
+        if trimmed.eq_ignore_ascii_case("stderr") {
+            Ok(ReceiptTarget::Stderr)
+        } else {
+            Ok(ReceiptTarget::File(PathBuf::from(trimmed)))
+        }
+    }
+
     fn parse_args<I>(iter: I) -> Result<CliAction, String>
     where
         I: IntoIterator<Item = String>,
@@ -507,8 +1266,22 @@ mod win_impl {
         let mut memory_limit_mb: Option<u64> = None;
         let mut cpu_rate_pct: Option<u32> = None;
         let mut cwd: Option<PathBuf> = None;
+        let mut no_reparse_cwd = false;
+        let mut check_dirs: Vec<PathBuf> = Vec::new();
         let mut sanitize_env = false;
+        let mut clean_env = false;
+        let mut keep_env: BTreeSet<String> = BTreeSet::new();
+        let mut restricted_token = false;
+        let mut low_integrity = false;
+        let mut ui_restrictions = false;
+        let mut max_processes: Option<u32> = None;
+        let mut max_output_bytes: Option<usize> = None;
+        let mut priority_class: Option<PriorityClass> = None;
+        let mut eco_qos = false;
+        let mut no_net = false;
+        let mut no_loopback = false;
         let mut json = false;
+        let mut json_receipt: Option<ReceiptTarget> = None;
         let mut cmd_parts: Vec<String> = Vec::new();
 
         let mut i = 0usize;
@@ -526,30 +1299,65 @@ mod win_impl {
             match tok.as_str() {
                 "--version" | "-V" => return Ok(CliAction::Version),
                 "--help" | "-h" => return Ok(CliAction::Help),
+                "--no-reparse-cwd" => {
+                    no_reparse_cwd = true;
+                    i += 1;
+                }
                 "--sanitize-env" => {
                     sanitize_env = true;
+                    i += 1;
+                }
+                "--clean-env" => {
+                    clean_env = true;
                     i += 1;
                 }
                 "--json" => {
                     json = true;
                     i += 1;
                 }
-                "--timeout" => {
+                "--restricted-token" => {
+                    restricted_token = true;
+                    i += 1;
+                }
+                "--low-integrity" => {
+                    low_integrity = true;
+                    i += 1;
+                }
+                "--ui-restrictions" => {
+                    ui_restrictions = true;
+                    i += 1;
+                }
+                "--no-net" => {
+                    no_net = true;
+                    i += 1;
+                }
+                "--allow-loopback" => {
+                    no_loopback = false;
+                    i += 1;
+                }
+                "--no-loopback" => {
+                    no_loopback = true;
+                    i += 1;
+                }
+                "--max-processes" => {
                     let raw = items
                         .get(i + 1)
-                        .ok_or_else(|| "missing value for --timeout".to_string())?;
-                    let secs: f64 = raw
-                        .parse()
-                        .map_err(|_| format!("invalid --timeout value '{raw}'"))?;
-                    if !secs.is_finite() || secs < 0.0 {
-                        return Err(format!("--timeout must be >= 0, got '{raw}'"));
-                    }
-                    if secs > 0.0 {
-                        let ms = (secs * 1000.0).round();
-                        timeout_ms = Some(ms.min((u32::MAX - 1) as f64) as u32);
-                    } else {
-                        timeout_ms = None;
-                    }
+                        .ok_or_else(|| "missing value for --max-processes".to_string())?;
+                    max_processes = Some(parse_max_processes(raw)?);
+                    i += 2;
+                }
+                "--max-output-bytes" => {
+                    let raw = items
+                        .get(i + 1)
+                        .ok_or_else(|| "missing value for --max-output-bytes".to_string())?;
+                    max_output_bytes = Some(parse_max_output_bytes(raw)?);
+                    i += 2;
+                }
+                "--timeout" | "--timeout-sec" => {
+                    let raw = items
+                        .get(i + 1)
+                        .ok_or_else(|| format!("missing value for {tok}"))?;
+                    timeout_ms = parse_timeout_ms(tok, raw)?;
                     i += 2;
                 }
                 "--memory-limit-mb" => {
@@ -573,24 +1381,67 @@ mod win_impl {
                     cwd = Some(PathBuf::from(raw));
                     i += 2;
                 }
-                other if other.starts_with("--timeout=") => {
-                    let raw = &other["--timeout=".len()..];
-                    let secs: f64 = raw
-                        .parse()
-                        .map_err(|_| format!("invalid --timeout value '{raw}'"))?;
-                    if !secs.is_finite() || secs < 0.0 {
-                        return Err(format!("--timeout must be >= 0, got '{raw}'"));
+                "--check-dir" => {
+                    let raw = items
+                        .get(i + 1)
+                        .ok_or_else(|| "missing value for --check-dir".to_string())?;
+                    if raw.trim().is_empty() {
+                        return Err("--check-dir requires a non-empty path".into());
                     }
-                    timeout_ms = if secs > 0.0 {
-                        Some((secs * 1000.0).round().min((u32::MAX - 1) as f64) as u32)
-                    } else {
-                        None
-                    };
+                    check_dirs.push(PathBuf::from(raw));
+                    i += 2;
+                }
+                "--keep-env" => {
+                    let raw = items
+                        .get(i + 1)
+                        .ok_or_else(|| "missing value for --keep-env".to_string())?;
+                    parse_keep_env_into(raw, &mut keep_env)?;
+                    i += 2;
+                }
+                "--json-receipt" => {
+                    let raw = items
+                        .get(i + 1)
+                        .ok_or_else(|| "missing value for --json-receipt".to_string())?;
+                    json_receipt = Some(parse_receipt_target(raw)?);
+                    i += 2;
+                }
+                "--priority" => {
+                    let raw = items
+                        .get(i + 1)
+                        .ok_or_else(|| "missing value for --priority".to_string())?;
+                    priority_class = Some(parse_priority_class(raw)?);
+                    i += 2;
+                }
+                "--eco-qos" => {
+                    eco_qos = true;
+                    i += 1;
+                }
+                other if other.starts_with("--priority=") => {
+                    priority_class = Some(parse_priority_class(&other["--priority=".len()..])?);
+                    i += 1;
+                }
+                other if other.starts_with("--timeout=") => {
+                    timeout_ms = parse_timeout_ms("--timeout", &other["--timeout=".len()..])?;
+                    i += 1;
+                }
+                other if other.starts_with("--timeout-sec=") => {
+                    timeout_ms =
+                        parse_timeout_ms("--timeout-sec", &other["--timeout-sec=".len()..])?;
                     i += 1;
                 }
                 other if other.starts_with("--memory-limit-mb=") => {
                     memory_limit_mb =
                         Some(parse_memory_limit_mb(&other["--memory-limit-mb=".len()..])?);
+                    i += 1;
+                }
+                other if other.starts_with("--max-processes=") => {
+                    max_processes = Some(parse_max_processes(&other["--max-processes=".len()..])?);
+                    i += 1;
+                }
+                other if other.starts_with("--max-output-bytes=") => {
+                    max_output_bytes = Some(parse_max_output_bytes(
+                        &other["--max-output-bytes=".len()..],
+                    )?);
                     i += 1;
                 }
                 other if other.starts_with("--cpu-rate=") => {
@@ -599,6 +1450,22 @@ mod win_impl {
                 }
                 other if other.starts_with("--cwd=") => {
                     cwd = Some(PathBuf::from(&other["--cwd=".len()..]));
+                    i += 1;
+                }
+                other if other.starts_with("--check-dir=") => {
+                    let raw = &other["--check-dir=".len()..];
+                    if raw.trim().is_empty() {
+                        return Err("--check-dir requires a non-empty path".into());
+                    }
+                    check_dirs.push(PathBuf::from(raw));
+                    i += 1;
+                }
+                other if other.starts_with("--keep-env=") => {
+                    parse_keep_env_into(&other["--keep-env=".len()..], &mut keep_env)?;
+                    i += 1;
+                }
+                other if other.starts_with("--json-receipt=") => {
+                    json_receipt = Some(parse_receipt_target(&other["--json-receipt=".len()..])?);
                     i += 1;
                 }
                 other if other.starts_with('-') => {
@@ -613,10 +1480,13 @@ mod win_impl {
             }
         }
 
+        if no_loopback && !no_net {
+            return Err("--no-loopback requires --no-net".into());
+        }
         if cmd_parts.is_empty() {
-            return Err(
-                "missing command to execute (usage: ap-winjob [options] -- <cmd> [args...])".into(),
-            );
+            return Err(format!(
+                "missing command to execute (usage: {BIN_NAME} [options] -- <cmd> [args...])"
+            ));
         }
         let command = cmd_parts.remove(0);
         Ok(CliAction::Run(RunConfig {
@@ -624,8 +1494,22 @@ mod win_impl {
             memory_limit_mb,
             cpu_rate_pct,
             cwd,
+            no_reparse_cwd,
+            check_dirs,
             sanitize_env,
+            clean_env,
+            keep_env,
+            restricted_token,
+            low_integrity,
+            ui_restrictions,
+            max_processes,
+            max_output_bytes,
+            priority_class,
+            eco_qos,
+            no_net,
+            no_loopback,
             json,
+            json_receipt,
             command,
             args: cmd_parts,
         }))
@@ -728,19 +1612,42 @@ mod win_impl {
             .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
     }
 
-    /// Apply ephemeral child environment sanitization (never mutating the parent process environment).
+    struct ChildEnvResult {
+        map: BTreeMap<String, (String, String)>,
+        scrubbed_env_count: usize,
+    }
+
+    /// Apply ephemeral child environment scrubbing, sanitization, and optional offline blackhole
+    /// without mutating parent env.
     fn build_child_env_map(
         base: impl IntoIterator<Item = (String, String)>,
         sanitize: bool,
-    ) -> BTreeMap<String, (String, String)> {
+        clean_env: bool,
+        keep_env: &BTreeSet<String>,
+        no_net: bool,
+        no_loopback: bool,
+    ) -> ChildEnvResult {
         let mut map: BTreeMap<String, (String, String)> = BTreeMap::new();
         for (k, v) in base {
             map.insert(k.to_ascii_uppercase(), (k, v));
         }
 
+        let mut scrubbed_env_count = 0usize;
+
+        if clean_env {
+            for &key in CLEAN_ENV_SCRUB_KEYS {
+                if !keep_env.contains(key) && map.remove(key).is_some() {
+                    scrubbed_env_count += 1;
+                }
+            }
+        }
+
         if sanitize {
-            map.remove("NODE_OPTIONS");
-            map.remove("ELECTRON_RUN_AS_NODE");
+            for key in ["NODE_OPTIONS", "ELECTRON_RUN_AS_NODE"] {
+                if !keep_env.contains(key) && map.remove(key).is_some() {
+                    scrubbed_env_count += 1;
+                }
+            }
             map.insert("PYTHONUTF8".into(), ("PYTHONUTF8".into(), "1".into()));
             map.insert(
                 "PYTHONIOENCODING".into(),
@@ -772,7 +1679,50 @@ mod win_impl {
                 map.insert("NO_PROXY".into(), ("NO_PROXY".into(), entries.join(",")));
             }
         }
-        map
+
+        if no_net {
+            // Applied AFTER `--clean-env` and `--sanitize-env` so neither `--keep-env` nor
+            // `--sanitize-env` can defeat the fail-closed offline proxy blackhole. Because `map`
+            // is keyed by uppercase name (matching Windows case-insensitive Win32 env lookup),
+            // inserting `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` overwrites any inherited
+            // `http_proxy`/`https_proxy`/`all_proxy`/`no_proxy` without duplicate block keys.
+            map.insert(
+                "HTTP_PROXY".into(),
+                ("HTTP_PROXY".into(), NO_NET_HTTP_PROXY.into()),
+            );
+            map.insert(
+                "HTTPS_PROXY".into(),
+                ("HTTPS_PROXY".into(), NO_NET_HTTP_PROXY.into()),
+            );
+            map.insert(
+                "ALL_PROXY".into(),
+                ("ALL_PROXY".into(), NO_NET_ALL_PROXY.into()),
+            );
+            let no_proxy_val = if no_loopback {
+                String::new()
+            } else {
+                NO_NET_LOOPBACK_NO_PROXY.into()
+            };
+            map.insert("NO_PROXY".into(), ("NO_PROXY".into(), no_proxy_val));
+            map.insert(
+                "AGENT_OS_NO_NET".into(),
+                ("AGENT_OS_NO_NET".into(), "1".into()),
+            );
+            map.insert("PIP_NO_INDEX".into(), ("PIP_NO_INDEX".into(), "1".into()));
+            map.insert(
+                "NPM_CONFIG_OFFLINE".into(),
+                ("NPM_CONFIG_OFFLINE".into(), "true".into()),
+            );
+            map.insert(
+                "CARGO_NET_OFFLINE".into(),
+                ("CARGO_NET_OFFLINE".into(), "true".into()),
+            );
+        }
+
+        ChildEnvResult {
+            map,
+            scrubbed_env_count,
+        }
     }
 
     fn encode_unicode_env_block(env_map: &BTreeMap<String, (String, String)>) -> Vec<u16> {
@@ -795,38 +1745,235 @@ mod win_impl {
         exit_code: u32,
         timed_out: bool,
         reaped: bool,
+        job_terminated: bool,
+        reparse_blocked: bool,
         remaining_active: u32,
         total_processes: u32,
         peak_job_memory_mb: f64,
         memory_limit_mb: Option<u64>,
         cpu_rate_pct: Option<u32>,
         sanitized_env: bool,
+        clean_env: bool,
+        no_reparse_cwd: bool,
+        restricted_token: bool,
+        low_integrity: bool,
+        ui_restrictions: bool,
+        max_processes: Option<u32>,
+        max_output_bytes: Option<usize>,
+        priority_class: Option<PriorityClass>,
+        eco_qos: bool,
+        no_net: bool,
+        no_loopback: bool,
+        scrubbed_env_count: usize,
         elapsed_ms: f64,
         reap_ms: f64,
+        stdout_bytes: u64,
+        stderr_bytes: u64,
+        output_truncated: bool,
         stdout: String,
         stderr: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    struct JsonReceipt {
+        version: &'static str,
+        exit_code: u32,
+        elapsed_ms: f64,
+        timed_out: bool,
+        peak_memory_mb: f64,
+        reparse_blocked: bool,
+        scrubbed_env_count: usize,
+        job_terminated: bool,
+        restricted_token: bool,
+        low_integrity: bool,
+        ui_restrictions: bool,
+        max_processes: Option<u32>,
+        max_output_bytes: Option<usize>,
+        priority_class: Option<PriorityClass>,
+        eco_qos: bool,
+        no_net: bool,
+        no_loopback: bool,
+        stdout_bytes: u64,
+        stderr_bytes: u64,
+        output_truncated: bool,
+    }
+
+    impl JsonReceipt {
+        fn with_cfg(mut self, cfg: &RunConfig) -> Self {
+            self.restricted_token = cfg.restricted_token;
+            self.low_integrity = cfg.low_integrity;
+            self.ui_restrictions = cfg.ui_restrictions;
+            self.max_processes = cfg.max_processes;
+            self.max_output_bytes = cfg.max_output_bytes;
+            self.priority_class = cfg.priority_class;
+            self.eco_qos = cfg.eco_qos;
+            self.no_net = cfg.no_net;
+            self.no_loopback = cfg.no_loopback;
+            self
+        }
+    }
+
+    impl RunOutcome {
+        fn to_receipt(&self) -> JsonReceipt {
+            JsonReceipt {
+                version: VERSION,
+                exit_code: self.exit_code,
+                elapsed_ms: self.elapsed_ms,
+                timed_out: self.timed_out,
+                peak_memory_mb: self.peak_job_memory_mb,
+                reparse_blocked: self.reparse_blocked,
+                scrubbed_env_count: self.scrubbed_env_count,
+                job_terminated: self.job_terminated,
+                restricted_token: self.restricted_token,
+                low_integrity: self.low_integrity,
+                ui_restrictions: self.ui_restrictions,
+                max_processes: self.max_processes,
+                max_output_bytes: self.max_output_bytes,
+                priority_class: self.priority_class,
+                eco_qos: self.eco_qos,
+                no_net: self.no_net,
+                no_loopback: self.no_loopback,
+                stdout_bytes: self.stdout_bytes,
+                stderr_bytes: self.stderr_bytes,
+                output_truncated: self.output_truncated,
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    enum RunError {
+        ReparseBlocked {
+            message: String,
+            elapsed_ms: f64,
+        },
+        Failed {
+            message: String,
+            elapsed_ms: f64,
+            scrubbed_env_count: usize,
+        },
+    }
+
+    impl RunError {
+        fn exit_code(&self) -> u32 {
+            match self {
+                Self::ReparseBlocked { .. } => REPARSE_BLOCKED_EXIT_CODE,
+                Self::Failed { .. } => 1,
+            }
+        }
+
+        fn message(&self) -> &str {
+            match self {
+                Self::ReparseBlocked { message, .. } | Self::Failed { message, .. } => message,
+            }
+        }
+
+        fn to_receipt(&self) -> JsonReceipt {
+            match self {
+                Self::ReparseBlocked { elapsed_ms, .. } => JsonReceipt {
+                    version: VERSION,
+                    exit_code: REPARSE_BLOCKED_EXIT_CODE,
+                    elapsed_ms: *elapsed_ms,
+                    timed_out: false,
+                    peak_memory_mb: 0.0,
+                    reparse_blocked: true,
+                    scrubbed_env_count: 0,
+                    job_terminated: false,
+                    restricted_token: false,
+                    low_integrity: false,
+                    ui_restrictions: false,
+                    max_processes: None,
+                    max_output_bytes: None,
+                    priority_class: None,
+                    eco_qos: false,
+                    no_net: false,
+                    no_loopback: false,
+                    stdout_bytes: 0,
+                    stderr_bytes: 0,
+                    output_truncated: false,
+                },
+                Self::Failed {
+                    elapsed_ms,
+                    scrubbed_env_count,
+                    ..
+                } => JsonReceipt {
+                    version: VERSION,
+                    exit_code: 1,
+                    elapsed_ms: *elapsed_ms,
+                    timed_out: false,
+                    peak_memory_mb: 0.0,
+                    reparse_blocked: false,
+                    scrubbed_env_count: *scrubbed_env_count,
+                    job_terminated: false,
+                    restricted_token: false,
+                    low_integrity: false,
+                    ui_restrictions: false,
+                    max_processes: None,
+                    max_output_bytes: None,
+                    priority_class: None,
+                    eco_qos: false,
+                    no_net: false,
+                    no_loopback: false,
+                    stdout_bytes: 0,
+                    stderr_bytes: 0,
+                    output_truncated: false,
+                },
+            }
+        }
     }
 
     fn round2(ms: f64) -> f64 {
         (ms * 100.0).round() / 100.0
     }
 
-    fn run_in_job(cfg: &RunConfig) -> Result<RunOutcome, String> {
-        let resolved_path = resolve_executable(&cfg.command);
-        let resolved_str = resolved_path.to_string_lossy().into_owned();
+    fn run_in_job(cfg: &RunConfig) -> Result<RunOutcome, RunError> {
+        run_in_job_with_env(cfg, env::vars())
+    }
+
+    fn run_in_job_with_env<E>(cfg: &RunConfig, base_env: E) -> Result<RunOutcome, RunError>
+    where
+        E: IntoIterator<Item = (String, String)>,
+    {
+        let total_sw = Instant::now();
+        let proc_cwd = env::current_dir().map_err(|e| RunError::Failed {
+            message: format!("failed to get cwd: {e}"),
+            elapsed_ms: round2(total_sw.elapsed().as_secs_f64() * 1000.0),
+            scrubbed_env_count: 0,
+        })?;
 
         let cwd_path = match &cfg.cwd {
-            Some(dir) => {
-                if !dir.is_dir() {
-                    return Err(format!(
-                        "working directory does not exist: {}",
-                        dir.display()
-                    ));
-                }
-                dir.clone()
-            }
-            None => env::current_dir().map_err(|e| format!("failed to get cwd: {e}"))?,
+            Some(dir) => dir.clone(),
+            None => proc_cwd.clone(),
         };
+
+        // Pre-spawn reparse-point guard runs BEFORE `is_dir()` so even dangling junctions/symlinks
+        // fail closed with exit code 126.
+        if cfg.no_reparse_cwd {
+            if let Err(err) = check_path_no_reparse(&cwd_path, &proc_cwd) {
+                return Err(RunError::ReparseBlocked {
+                    message: err.message(),
+                    elapsed_ms: round2(total_sw.elapsed().as_secs_f64() * 1000.0),
+                });
+            }
+        }
+        for check_dir in &cfg.check_dirs {
+            if let Err(err) = check_path_no_reparse(check_dir, &proc_cwd) {
+                return Err(RunError::ReparseBlocked {
+                    message: err.message(),
+                    elapsed_ms: round2(total_sw.elapsed().as_secs_f64() * 1000.0),
+                });
+            }
+        }
+
+        if cfg.cwd.is_some() && !cwd_path.is_dir() {
+            return Err(RunError::Failed {
+                message: format!("working directory does not exist: {}", cwd_path.display()),
+                elapsed_ms: round2(total_sw.elapsed().as_secs_f64() * 1000.0),
+                scrubbed_env_count: 0,
+            });
+        }
+
+        let resolved_path = resolve_executable(&cfg.command);
+        let resolved_str = resolved_path.to_string_lossy().into_owned();
         let cwd_str = cwd_path.to_string_lossy().into_owned();
         let cwd_wide = to_wide_nul(cwd_path.as_os_str());
 
@@ -850,30 +1997,56 @@ mod win_impl {
         };
         let mut cmd_wide = to_wide_nul(OsStr::new(&cmd_line_str));
 
-        let env_map = build_child_env_map(env::vars(), cfg.sanitize_env);
-        let env_block = encode_unicode_env_block(&env_map);
+        let env_res = build_child_env_map(
+            base_env,
+            cfg.sanitize_env,
+            cfg.clean_env,
+            &cfg.keep_env,
+            cfg.no_net,
+            cfg.no_loopback,
+        );
+        let scrubbed_env_count = env_res.scrubbed_env_count;
+        let env_block = encode_unicode_env_block(&env_res.map);
 
-        let total_sw = Instant::now();
-        let job = WinJob::create(cfg.memory_limit_mb, cfg.cpu_rate_pct)?;
+        let fail = |message: String| RunError::Failed {
+            message,
+            elapsed_ms: round2(total_sw.elapsed().as_secs_f64() * 1000.0),
+            scrubbed_env_count,
+        };
+
+        // Fail-closed: build the restricted and/or Low-Integrity primary token BEFORE any process
+        // exists; never fall back to an unrestricted or Medium-Integrity spawn.
+        let spawn_token =
+            build_spawn_token(cfg.restricted_token, cfg.low_integrity).map_err(fail)?;
+
+        let job = WinJob::create(&JobOptions {
+            memory_limit_mb: cfg.memory_limit_mb,
+            cpu_rate_pct: cfg.cpu_rate_pct,
+            max_processes: cfg.max_processes,
+            ui_restrictions: cfg.ui_restrictions,
+            priority_class: cfg.priority_class,
+        })
+        .map_err(fail)?;
 
         let mut si = StartupInfoW::default();
-        let mut stdout_reader: Option<thread::JoinHandle<Vec<u8>>> = None;
-        let mut stderr_reader: Option<thread::JoinHandle<Vec<u8>>> = None;
+        let mut stdout_read_pipe: Option<OwnedHandle> = None;
+        let mut stderr_read_pipe: Option<OwnedHandle> = None;
         let mut child_stdout_write: Option<OwnedHandle> = None;
         let mut child_stderr_write: Option<OwnedHandle> = None;
 
         let mut creation_flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
-        if cfg.json {
-            let (out_r, out_w) = create_inheritable_pipe()?;
-            let (err_r, err_w) = create_inheritable_pipe()?;
+        let use_pipes = cfg.json || cfg.max_output_bytes.is_some();
+        if use_pipes {
+            let (out_r, out_w) = create_inheritable_pipe().map_err(fail)?;
+            let (err_r, err_w) = create_inheritable_pipe().map_err(fail)?;
             si.dw_flags = STARTF_USESTDHANDLES;
             si.h_std_input = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
             si.h_std_output = out_w.raw();
             si.h_std_error = err_w.raw();
+            stdout_read_pipe = Some(out_r);
+            stderr_read_pipe = Some(err_r);
             child_stdout_write = Some(out_w);
             child_stderr_write = Some(err_w);
-            stdout_reader = Some(spawn_pipe_reader(out_r));
-            stderr_reader = Some(spawn_pipe_reader(err_r));
             creation_flags |= CREATE_NO_WINDOW;
         }
 
@@ -885,35 +2058,55 @@ mod win_impl {
         };
 
         let started = unsafe {
-            CreateProcessW(
-                app_ptr,
-                cmd_wide.as_mut_ptr(),
-                null(),
-                null(),
-                1, // inherit handles
-                creation_flags,
-                env_block.as_ptr().cast::<c_void>(),
-                cwd_wide.as_ptr(),
-                &si,
-                &mut pi,
-            )
+            match &spawn_token {
+                Some(tok) => CreateProcessAsUserW(
+                    tok.raw(),
+                    app_ptr,
+                    cmd_wide.as_mut_ptr(),
+                    null(),
+                    null(),
+                    1, // inherit handles
+                    creation_flags,
+                    env_block.as_ptr().cast::<c_void>(),
+                    cwd_wide.as_ptr(),
+                    &si,
+                    &mut pi,
+                ),
+                None => CreateProcessW(
+                    app_ptr,
+                    cmd_wide.as_mut_ptr(),
+                    null(),
+                    null(),
+                    1, // inherit handles
+                    creation_flags,
+                    env_block.as_ptr().cast::<c_void>(),
+                    cwd_wide.as_ptr(),
+                    &si,
+                    &mut pi,
+                ),
+            }
         };
         // Close parent's write ends immediately after CreateProcessW so readers observe EOF when children exit.
         drop(child_stdout_write);
         drop(child_stderr_write);
 
         if started == 0 {
-            return Err(format!(
-                "CreateProcessW('{}') failed (win32={})",
+            let api = if spawn_token.is_some() {
+                "CreateProcessAsUserW"
+            } else {
+                "CreateProcessW"
+            };
+            return Err(fail(format!(
+                "{api}('{}') failed (win32={})",
                 resolved_str,
                 last_error()
-            ));
+            )));
         }
 
-        let proc_handle =
-            OwnedHandle::new(pi.h_process).ok_or("CreateProcessW returned null process handle")?;
-        let thread_handle =
-            OwnedHandle::new(pi.h_thread).ok_or("CreateProcessW returned null thread handle")?;
+        let proc_handle = OwnedHandle::new(pi.h_process)
+            .ok_or_else(|| fail("CreateProcessW returned null process handle".into()))?;
+        let thread_handle = OwnedHandle::new(pi.h_thread)
+            .ok_or_else(|| fail("CreateProcessW returned null thread handle".into()))?;
         let root_pid = pi.dw_process_id;
 
         // ZERO-RACE ASSIGNMENT: child primary thread is suspended (0 instructions executed).
@@ -921,15 +2114,73 @@ mod win_impl {
             unsafe {
                 TerminateProcess(proc_handle.raw(), 1);
             }
-            return Err(e);
+            return Err(fail(e));
         }
+
+        // Fail-soft Windows 10/11 EcoQoS: if the host SKU/VM does not support ProcessPowerThrottling,
+        // continue running under the Job Object and record the actual boolean applied in receipts.
+        let eco_qos_applied = if cfg.eco_qos {
+            let throttle = ProcessPowerThrottlingState {
+                version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                state_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            };
+            let ok = unsafe {
+                SetProcessInformation(
+                    proc_handle.raw(),
+                    PROCESS_POWER_THROTTLING,
+                    (&throttle as *const ProcessPowerThrottlingState).cast::<c_void>(),
+                    size_of::<ProcessPowerThrottlingState>() as u32,
+                )
+            };
+            ok != 0
+        } else {
+            false
+        };
+
+        // Start pipe drainers BEFORE resuming child so readers are ready from instruction 0.
+        let (out_mode, err_mode) = if cfg.json {
+            (
+                PipeMode::Capture {
+                    max_bytes: cfg.max_output_bytes,
+                },
+                PipeMode::Capture {
+                    max_bytes: cfg.max_output_bytes,
+                },
+            )
+        } else {
+            let cap = cfg.max_output_bytes.unwrap_or(usize::MAX);
+            (
+                PipeMode::Forward {
+                    is_stderr: false,
+                    max_bytes: cap,
+                },
+                PipeMode::Forward {
+                    is_stderr: true,
+                    max_bytes: cap,
+                },
+            )
+        };
+        let stdout_reader = stdout_read_pipe.map(|h| spawn_pipe_drainer(h, out_mode));
+        let stderr_reader = stderr_read_pipe.map(|h| spawn_pipe_drainer(h, err_mode));
 
         let prev_suspend = unsafe { ResumeThread(thread_handle.raw()) };
         if prev_suspend == u32::MAX {
             unsafe {
                 TerminateProcess(proc_handle.raw(), 1);
             }
-            return Err(format!("ResumeThread failed (win32={})", last_error()));
+            drop(proc_handle);
+            drop(job);
+            if let Some(h) = stdout_reader {
+                let _ = h.join();
+            }
+            if let Some(h) = stderr_reader {
+                let _ = h.join();
+            }
+            return Err(fail(format!(
+                "ResumeThread failed (win32={})",
+                last_error()
+            )));
         }
         drop(thread_handle);
 
@@ -938,6 +2189,7 @@ mod win_impl {
 
         let mut timed_out = false;
         let mut reaped = false;
+        let mut job_terminated = false;
         let mut remaining_active = 0u32;
         let mut reap_ms = 0.0f64;
         let exit_code: u32;
@@ -945,27 +2197,40 @@ mod win_impl {
         if wait_res == WAIT_TIMEOUT {
             timed_out = true;
             reaped = true;
+            job_terminated = true;
             exit_code = TIMEOUT_EXIT_CODE;
             let reap_sw = Instant::now();
-            remaining_active = job.terminate_and_wait(TIMEOUT_EXIT_CODE, Duration::from_secs(3))?;
+            remaining_active = job
+                .terminate_and_wait(TIMEOUT_EXIT_CODE, Duration::from_secs(3))
+                .map_err(fail)?;
             reap_ms = round2(reap_sw.elapsed().as_secs_f64() * 1000.0);
         } else if wait_res == WAIT_OBJECT_0 {
             let mut raw_code: u32 = 0;
             let ok = unsafe { GetExitCodeProcess(proc_handle.raw(), &mut raw_code) };
             exit_code = if ok != 0 { raw_code } else { 1 };
-            let active_left = job.active_processes().unwrap_or(0);
+            // Allow transient kernel job-accounting teardown (e.g., exiting root or conhost.exe)
+            // up to 30ms to settle to 0 active processes before treating descendants as lingering.
+            let settle_deadline = Instant::now() + Duration::from_millis(30);
+            let mut active_left = job.active_processes().unwrap_or(0);
+            while active_left > 0 && Instant::now() < settle_deadline {
+                thread::sleep(Duration::from_millis(2));
+                active_left = job.active_processes().unwrap_or(0);
+            }
             if active_left > 0 {
                 reaped = true;
+                job_terminated = true;
                 let reap_sw = Instant::now();
-                remaining_active = job.terminate_and_wait(exit_code, Duration::from_secs(2))?;
+                remaining_active = job
+                    .terminate_and_wait(exit_code, Duration::from_secs(2))
+                    .map_err(fail)?;
                 reap_ms = round2(reap_sw.elapsed().as_secs_f64() * 1000.0);
             }
         } else {
             let _ = job.terminate_and_wait(1, Duration::from_secs(2));
-            return Err(format!(
+            return Err(fail(format!(
                 "WaitForSingleObject returned 0x{wait_res:08x} (win32={})",
                 last_error()
-            ));
+            )));
         }
 
         // Capture lifetime job accounting + peak tree RAM strictly BEFORE closing job handle.
@@ -978,10 +2243,10 @@ mod win_impl {
         drop(proc_handle);
         drop(job);
 
-        let stdout_bytes = stdout_reader
+        let stdout_drain = stdout_reader
             .and_then(|h| h.join().ok())
             .unwrap_or_default();
-        let stderr_bytes = stderr_reader
+        let stderr_drain = stderr_reader
             .and_then(|h| h.join().ok())
             .unwrap_or_default();
 
@@ -992,16 +2257,33 @@ mod win_impl {
             exit_code,
             timed_out,
             reaped,
+            job_terminated,
+            reparse_blocked: false,
             remaining_active,
             total_processes: stats.total_processes,
             peak_job_memory_mb,
             memory_limit_mb: cfg.memory_limit_mb,
             cpu_rate_pct: cfg.cpu_rate_pct,
             sanitized_env: cfg.sanitize_env,
+            clean_env: cfg.clean_env,
+            no_reparse_cwd: cfg.no_reparse_cwd,
+            restricted_token: cfg.restricted_token,
+            low_integrity: cfg.low_integrity,
+            ui_restrictions: cfg.ui_restrictions,
+            max_processes: cfg.max_processes,
+            max_output_bytes: cfg.max_output_bytes,
+            priority_class: cfg.priority_class,
+            eco_qos: eco_qos_applied,
+            no_net: cfg.no_net,
+            no_loopback: cfg.no_loopback,
+            scrubbed_env_count,
             elapsed_ms: round2(total_sw.elapsed().as_secs_f64() * 1000.0),
             reap_ms,
-            stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
-            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+            stdout_bytes: stdout_drain.total_bytes,
+            stderr_bytes: stderr_drain.total_bytes,
+            output_truncated: stdout_drain.truncated || stderr_drain.truncated,
+            stdout: String::from_utf8_lossy(&stdout_drain.captured).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr_drain.captured).into_owned(),
         })
     }
 
@@ -1013,6 +2295,13 @@ mod win_impl {
     }
 
     fn json_opt_u32(v: Option<u32>) -> String {
+        match v {
+            Some(n) => n.to_string(),
+            None => "null".into(),
+        }
+    }
+
+    fn json_opt_usize(v: Option<usize>) -> String {
         match v {
             Some(n) => n.to_string(),
             None => "null".into(),
@@ -1041,25 +2330,106 @@ mod win_impl {
         out
     }
 
-    fn format_outcome_json(o: &RunOutcome) -> String {
-        let ok = !o.timed_out && o.exit_code == 0 && o.remaining_active == 0;
+    fn json_opt_priority(v: Option<PriorityClass>) -> String {
+        match v {
+            Some(p) => json_escape(p.as_str()),
+            None => "null".into(),
+        }
+    }
+
+    fn format_receipt_json(r: &JsonReceipt) -> String {
         format!(
-            "{{\"ok\":{},\"file_path\":{},\"working_directory\":{},\"root_pid\":{},\"exit_code\":{},\"timed_out\":{},\"reaped\":{},\"remaining_active\":{},\"total_processes\":{},\"peak_job_memory_mb\":{:.2},\"memory_limit_mb\":{},\"cpu_rate_pct\":{},\"sanitized_env\":{},\"elapsed_ms\":{:.2},\"reap_ms\":{:.2},\"stdout\":{},\"stderr\":{}}}",
+            "{{\"version\":{},\"exit_code\":{},\"elapsed_ms\":{:.2},\"timed_out\":{},\"peak_memory_mb\":{:.2},\"reparse_blocked\":{},\"scrubbed_env_count\":{},\"job_terminated\":{},\"restricted_token\":{},\"ui_restrictions\":{},\"max_processes\":{},\"no_net\":{},\"no_loopback\":{},\"priority\":{},\"eco_qos\":{},\"low_integrity\":{},\"max_output_bytes\":{},\"stdout_bytes\":{},\"stderr_bytes\":{},\"output_truncated\":{}}}",
+            json_escape(r.version),
+            r.exit_code,
+            r.elapsed_ms,
+            r.timed_out,
+            r.peak_memory_mb,
+            r.reparse_blocked,
+            r.scrubbed_env_count,
+            r.job_terminated,
+            r.restricted_token,
+            r.ui_restrictions,
+            json_opt_u32(r.max_processes),
+            r.no_net,
+            r.no_loopback,
+            json_opt_priority(r.priority_class),
+            r.eco_qos,
+            r.low_integrity,
+            json_opt_usize(r.max_output_bytes),
+            r.stdout_bytes,
+            r.stderr_bytes,
+            r.output_truncated,
+        )
+    }
+
+    fn emit_json_receipt(target: &ReceiptTarget, receipt: &JsonReceipt) -> Result<(), String> {
+        let line = format!("{}\n", format_receipt_json(receipt));
+        match target {
+            ReceiptTarget::Stderr => {
+                io::stderr()
+                    .write_all(line.as_bytes())
+                    .map_err(|e| format!("failed to write --json-receipt to stderr: {e}"))?;
+                Ok(())
+            }
+            ReceiptTarget::File(path) => {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent).map_err(|e| {
+                            format!(
+                                "failed to create parent directory for --json-receipt '{}': {e}",
+                                path.display()
+                            )
+                        })?;
+                    }
+                }
+                fs::write(path, line.as_bytes()).map_err(|e| {
+                    format!(
+                        "failed to write --json-receipt file '{}': {e}",
+                        path.display()
+                    )
+                })
+            }
+        }
+    }
+
+    fn format_outcome_json(o: &RunOutcome) -> String {
+        let ok = !o.timed_out && !o.reparse_blocked && o.exit_code == 0 && o.remaining_active == 0;
+        format!(
+            "{{\"ok\":{},\"version\":{},\"file_path\":{},\"working_directory\":{},\"root_pid\":{},\"exit_code\":{},\"timed_out\":{},\"reaped\":{},\"job_terminated\":{},\"reparse_blocked\":{},\"remaining_active\":{},\"total_processes\":{},\"peak_job_memory_mb\":{:.2},\"memory_limit_mb\":{},\"cpu_rate_pct\":{},\"sanitized_env\":{},\"clean_env\":{},\"no_reparse_cwd\":{},\"restricted_token\":{},\"low_integrity\":{},\"ui_restrictions\":{},\"max_processes\":{},\"max_output_bytes\":{},\"no_net\":{},\"no_loopback\":{},\"priority\":{},\"eco_qos\":{},\"scrubbed_env_count\":{},\"elapsed_ms\":{:.2},\"reap_ms\":{:.2},\"stdout_bytes\":{},\"stderr_bytes\":{},\"output_truncated\":{},\"stdout\":{},\"stderr\":{}}}",
             ok,
+            json_escape(VERSION),
             json_escape(&o.file_path),
             json_escape(&o.working_directory),
             o.root_pid,
             o.exit_code,
             o.timed_out,
             o.reaped,
+            o.job_terminated,
+            o.reparse_blocked,
             o.remaining_active,
             o.total_processes,
             o.peak_job_memory_mb,
             json_opt_u64(o.memory_limit_mb),
             json_opt_u32(o.cpu_rate_pct),
             o.sanitized_env,
+            o.clean_env,
+            o.no_reparse_cwd,
+            o.restricted_token,
+            o.low_integrity,
+            o.ui_restrictions,
+            json_opt_u32(o.max_processes),
+            json_opt_usize(o.max_output_bytes),
+            o.no_net,
+            o.no_loopback,
+            json_opt_priority(o.priority_class),
+            o.eco_qos,
+            o.scrubbed_env_count,
             o.elapsed_ms,
             o.reap_ms,
+            o.stdout_bytes,
+            o.stderr_bytes,
+            o.output_truncated,
             json_escape(&o.stdout),
             json_escape(&o.stderr),
         )
@@ -1067,57 +2437,94 @@ mod win_impl {
 
     fn print_help() {
         println!(
-            "ap-winjob {VERSION} — Zero-race Win32 Job Object resource-caged process-tree runner\n\
+            "{BIN_NAME} {VERSION} — Zero-race Win32 Job Object sandbox & process-tree runner\n\
              \n\
              Usage:\n\
-             \x20 ap-winjob [--timeout <sec>] [--memory-limit-mb <N>] [--cpu-rate <1..100>] [--cwd <dir>] [--sanitize-env] [--json] -- <cmd> [args...]\n\
-             \x20 ap-winjob --version\n\
+             \x20 {BIN_NAME} [options] -- <cmd> [args...]\n\
+             \x20 {BIN_NAME} --version\n\
              \n\
              Options:\n\
-             \x20 --timeout <sec>        Hard wall-clock timeout in seconds (0 = unlimited; exit 124 on timeout)\n\
-             \x20 --memory-limit-mb <N>  Hard Win32 Job Object RAM ceiling across the entire process tree (MB)\n\
-             \x20 --cpu-rate <1..100>    Hard Win32 Job Object CPU percentage cap (1..100%)\n\
-             \x20 --cwd <dir>            Working directory for child process\n\
-             \x20 --sanitize-env         Scrub NODE_OPTIONS/ELECTRON_RUN_AS_NODE, enforce PYTHONUTF8=1/UTF-8 & loopback NO_PROXY\n\
-             \x20 --json                 Capture stdout/stderr and emit structured JSON summary with peak memory & process count\n\
-             \x20 --version, -V          Print version and exit\n\
-             \x20 --help, -h             Print this help message"
+             \x20 --timeout-sec <sec>        Hard wall-clock timeout in seconds (alias: --timeout; 0 = unlimited; exit 124)\n\
+             \x20 --memory-limit-mb <N>      Hard Win32 Job Object RAM ceiling across the entire process tree (MB)\n\
+             \x20 --cpu-rate <1..100>        Hard Win32 Job Object CPU percentage cap (1..100%)\n\
+             \x20 --cwd <dir>                Working directory for child process\n\
+             \x20 --no-reparse-cwd           Fail-closed (exit 126) if any component of CWD is an NTFS reparse point\n\
+             \x20 --check-dir <path>         Additional directory path to guard against reparse points (repeatable)\n\
+             \x20 --clean-env                Scrub injection & secret env vars from child unless whitelisted via --keep-env\n\
+             \x20 --keep-env <KEY>           Whitelist an env var from scrubbing (repeatable or comma-separated)\n\
+             \x20 --sanitize-env             Scrub NODE_OPTIONS/ELECTRON_RUN_AS_NODE, enforce PYTHONUTF8=1 & loopback NO_PROXY\n\
+             \x20 --restricted-token         Run child under CreateRestrictedToken(DISABLE_MAX_PRIVILEGE) (fail-closed)\n\
+             \x20 --low-integrity            Lower child primary token to Low Mandatory Integrity Level S-1-16-4096 (fail-closed)\n\
+             \x20 --ui-restrictions          Job UI limits: no clipboard/desktop switch/sysparams/ExitWindows/global atoms/foreign handles\n\
+             \x20 --max-processes <N>        Job ActiveProcessLimit (fork-bomb ceiling; N >= 1, root counts as 1)\n\
+             \x20 --max-output-bytes <N>     Per-stream stdout/stderr byte cap (output-bomb cage; drains excess without deadlocking)\n\
+             \x20 --priority <level>         Job-wide Win32 priority class: idle, below-normal, normal\n\
+             \x20 --eco-qos                  Enable Windows Efficiency Mode (ProcessPowerThrottling EcoQoS, fail-soft)\n\
+             \x20 --no-net                   Inject fail-closed offline proxy blackhole env vars (127.0.0.1:9 + offline pkg flags)\n\
+             \x20 --allow-loopback           With --no-net, keep NO_PROXY=127.0.0.1,localhost (default when --no-net is set)\n\
+             \x20 --no-loopback              With --no-net, clear NO_PROXY=\"\" to blackhole loopback too\n\
+             \x20 --json                     Capture stdout/stderr and emit full structured JSON summary\n\
+             \x20 --json-receipt <target>    Write compact JSON receipt to 'stderr' or a file path\n\
+             \x20 --version, -V              Print version and exit\n\
+             \x20 --help, -h                 Print this help message"
         );
     }
 
-    pub(crate) fn run_main() {
+    pub fn run_main() {
         let action = match parse_args(env::args().skip(1)) {
             Ok(a) => a,
             Err(msg) => {
-                let _ = writeln!(io::stderr(), "ap-winjob: {msg}");
+                let _ = writeln!(io::stderr(), "{BIN_NAME}: {msg}");
                 std::process::exit(2);
             }
         };
 
         match action {
             CliAction::Version => {
-                println!("ap-winjob {VERSION}");
+                println!("{BIN_NAME} {VERSION}");
             }
             CliAction::Help => {
                 print_help();
             }
             CliAction::Run(cfg) => match run_in_job(&cfg) {
                 Ok(outcome) => {
+                    if let Some(target) = &cfg.json_receipt {
+                        if let Err(e) = emit_json_receipt(target, &outcome.to_receipt()) {
+                            let _ = writeln!(io::stderr(), "{BIN_NAME}: {e}");
+                        }
+                    }
                     if cfg.json {
                         println!("{}", format_outcome_json(&outcome));
                     }
                     std::process::exit(outcome.exit_code as i32);
                 }
                 Err(err) => {
+                    let receipt = err.to_receipt().with_cfg(&cfg);
+                    if let Some(target) = &cfg.json_receipt {
+                        if let Err(e) = emit_json_receipt(target, &receipt) {
+                            let _ = writeln!(io::stderr(), "{BIN_NAME}: {e}");
+                        }
+                    }
+                    let ec = err.exit_code();
                     if cfg.json {
                         println!(
-                            "{{\"ok\":false,\"exit_code\":1,\"timed_out\":false,\"reaped\":false,\"remaining_active\":0,\"error\":{}}}",
-                            json_escape(&err)
+                            "{{\"ok\":false,\"version\":{},\"exit_code\":{},\"timed_out\":false,\"reaped\":false,\"job_terminated\":false,\"reparse_blocked\":{},\"remaining_active\":0,\"restricted_token\":{},\"ui_restrictions\":{},\"max_processes\":{},\"no_net\":{},\"no_loopback\":{},\"scrubbed_env_count\":{},\"elapsed_ms\":{:.2},\"error\":{}}}",
+                            json_escape(VERSION),
+                            ec,
+                            receipt.reparse_blocked,
+                            receipt.restricted_token,
+                            receipt.ui_restrictions,
+                            json_opt_u32(receipt.max_processes),
+                            receipt.no_net,
+                            receipt.no_loopback,
+                            receipt.scrubbed_env_count,
+                            receipt.elapsed_ms,
+                            json_escape(err.message())
                         );
                     } else {
-                        let _ = writeln!(io::stderr(), "ap-winjob: {err}");
+                        let _ = writeln!(io::stderr(), "{BIN_NAME}: {}", err.message());
                     }
-                    std::process::exit(1);
+                    std::process::exit(ec as i32);
                 }
             },
         }
@@ -1126,6 +2533,92 @@ mod win_impl {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::process::Command;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+        struct TempSandboxDir {
+            root: PathBuf,
+            junctions: Vec<PathBuf>,
+        }
+
+        impl TempSandboxDir {
+            fn new(prefix: &str) -> Self {
+                let base = env::var_os("WINJOB_TEST_TMPDIR")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(env::temp_dir);
+                let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+                let pid = std::process::id();
+                let root = base.join(format!("winjob_v030_test_{prefix}_{pid}_{seq}"));
+                fs::create_dir_all(&root).expect("failed to create temp test root");
+                Self {
+                    root,
+                    junctions: Vec::new(),
+                }
+            }
+
+            fn create_junction(&mut self, link_name: &str, target: &Path) -> PathBuf {
+                let link_path = self.root.join(link_name);
+                let status = Command::new("cmd.exe")
+                    .args([
+                        "/d",
+                        "/c",
+                        "mklink",
+                        "/J",
+                        &link_path.to_string_lossy(),
+                        &target.to_string_lossy(),
+                    ])
+                    .output()
+                    .expect("failed to invoke cmd.exe mklink /J");
+                assert!(
+                    status.status.success(),
+                    "mklink /J failed: stdout={} stderr={}",
+                    String::from_utf8_lossy(&status.stdout),
+                    String::from_utf8_lossy(&status.stderr)
+                );
+                self.junctions.push(link_path.clone());
+                link_path
+            }
+        }
+
+        impl Drop for TempSandboxDir {
+            fn drop(&mut self) {
+                // Remove junctions safely first (remove_dir unlinks a junction without deleting target)
+                for j in self.junctions.drain(..) {
+                    let _ = fs::remove_dir(&j);
+                }
+                let _ = fs::remove_dir_all(&self.root);
+            }
+        }
+
+        fn default_test_cfg(command: &str, args: Vec<&str>) -> RunConfig {
+            RunConfig {
+                timeout_ms: Some(5000),
+                memory_limit_mb: None,
+                cpu_rate_pct: None,
+                cwd: None,
+                no_reparse_cwd: false,
+                check_dirs: Vec::new(),
+                sanitize_env: false,
+                clean_env: false,
+                keep_env: BTreeSet::new(),
+                restricted_token: false,
+                low_integrity: false,
+                ui_restrictions: false,
+                max_processes: None,
+                max_output_bytes: None,
+                priority_class: None,
+                eco_qos: false,
+                no_net: false,
+                no_loopback: false,
+                json: true,
+                json_receipt: None,
+                command: command.into(),
+                args: args.into_iter().map(str::to_string).collect(),
+            }
+        }
 
         #[cfg(target_pointer_width = "64")]
         #[test]
@@ -1139,7 +2632,7 @@ mod win_impl {
         }
 
         #[test]
-        fn test_parse_cli_args() {
+        fn test_parse_cli_args_v02_compat() {
             let act = parse_args(vec![
                 "--timeout".into(),
                 "2.5".into(),
@@ -1164,8 +2657,22 @@ mod win_impl {
                     memory_limit_mb: Some(512),
                     cpu_rate_pct: Some(25),
                     cwd: Some(PathBuf::from(".")),
+                    no_reparse_cwd: false,
+                    check_dirs: Vec::new(),
                     sanitize_env: true,
+                    clean_env: false,
+                    keep_env: BTreeSet::new(),
+                    restricted_token: false,
+                    low_integrity: false,
+                    ui_restrictions: false,
+                    max_processes: None,
+                    max_output_bytes: None,
+                    priority_class: None,
+                    eco_qos: false,
+                    no_net: false,
+                    no_loopback: false,
                     json: true,
+                    json_receipt: None,
                     command: "cmd.exe".into(),
                     args: vec!["/c".into(), "--version".into()],
                 })
@@ -1207,6 +2714,112 @@ mod win_impl {
         }
 
         #[test]
+        fn test_parse_cli_args_v03_flags() {
+            let act = parse_args(vec![
+                "--timeout-sec".into(),
+                "12".into(),
+                "--no-reparse-cwd".into(),
+                "--check-dir".into(),
+                "dir_a".into(),
+                "--check-dir=dir_b".into(),
+                "--clean-env".into(),
+                "--keep-env".into(),
+                "gh_token".into(),
+                "--keep-env=PYTHONPATH,DEEPSEEK_API_KEY".into(),
+                "--json-receipt".into(),
+                "stderr".into(),
+                "--".into(),
+                "cmd.exe".into(),
+                "/c".into(),
+                "echo".into(),
+                "ok".into(),
+            ])
+            .unwrap();
+            let expected_keep: BTreeSet<String> = [
+                "GH_TOKEN".into(),
+                "PYTHONPATH".into(),
+                "DEEPSEEK_API_KEY".into(),
+            ]
+            .into_iter()
+            .collect();
+            assert_eq!(
+                act,
+                CliAction::Run(RunConfig {
+                    timeout_ms: Some(12_000),
+                    memory_limit_mb: None,
+                    cpu_rate_pct: None,
+                    cwd: None,
+                    no_reparse_cwd: true,
+                    check_dirs: vec![PathBuf::from("dir_a"), PathBuf::from("dir_b")],
+                    sanitize_env: false,
+                    clean_env: true,
+                    keep_env: expected_keep,
+                    restricted_token: false,
+                    low_integrity: false,
+                    ui_restrictions: false,
+                    max_processes: None,
+                    max_output_bytes: None,
+                    priority_class: None,
+                    eco_qos: false,
+                    no_net: false,
+                    no_loopback: false,
+                    json: false,
+                    json_receipt: Some(ReceiptTarget::Stderr),
+                    command: "cmd.exe".into(),
+                    args: vec!["/c".into(), "echo".into(), "ok".into()],
+                })
+            );
+
+            // File receipt + `--timeout-sec=` form
+            let act2 = parse_args(vec![
+                "--timeout-sec=3.5".into(),
+                "--json-receipt=receipt.json".into(),
+                "--".into(),
+                "cmd.exe".into(),
+            ])
+            .unwrap();
+            match act2 {
+                CliAction::Run(cfg) => {
+                    assert_eq!(cfg.timeout_ms, Some(3500));
+                    assert_eq!(
+                        cfg.json_receipt,
+                        Some(ReceiptTarget::File(PathBuf::from("receipt.json")))
+                    );
+                }
+                other => panic!("expected Run, got {other:?}"),
+            }
+
+            assert!(parse_args(vec![
+                "--timeout-sec".into(),
+                "-2".into(),
+                "--".into(),
+                "cmd".into()
+            ])
+            .is_err());
+            assert!(parse_args(vec![
+                "--keep-env".into(),
+                "  ".into(),
+                "--".into(),
+                "cmd".into()
+            ])
+            .is_err());
+            assert!(parse_args(vec![
+                "--check-dir".into(),
+                "".into(),
+                "--".into(),
+                "cmd".into()
+            ])
+            .is_err());
+            assert!(parse_args(vec![
+                "--json-receipt".into(),
+                " ".into(),
+                "--".into(),
+                "cmd".into()
+            ])
+            .is_err());
+        }
+
+        #[test]
         fn test_windows_command_line_quoting() {
             assert_eq!(quote_windows_arg("simple"), "simple");
             assert_eq!(quote_windows_arg("with space"), "\"with space\"");
@@ -1219,61 +2832,138 @@ mod win_impl {
         }
 
         #[test]
-        fn test_sanitize_child_env() {
+        fn test_sanitize_child_env_v02_compat() {
             let base = vec![
                 ("node_options".into(), "--inspect=9229".into()),
                 ("ELECTRON_RUN_AS_NODE".into(), "1".into()),
                 ("HTTP_PROXY".into(), "http://127.0.0.1:8080".into()),
-                ("NO_PROXY".into(), "example.internal,localhost".into()),
+                ("NO_PROXY".into(), "corp.internal,localhost".into()),
                 ("KEEP_ME".into(), "ok".into()),
             ];
-            let san = build_child_env_map(base.clone(), true);
-            assert!(!san.contains_key("NODE_OPTIONS"));
-            assert!(!san.contains_key("ELECTRON_RUN_AS_NODE"));
-            assert_eq!(san.get("PYTHONUTF8").unwrap().1, "1");
-            assert_eq!(san.get("PYTHONIOENCODING").unwrap().1, "utf-8");
+            let keep = BTreeSet::new();
+            let san = build_child_env_map(base.clone(), true, false, &keep, false, false);
+            assert!(!san.map.contains_key("NODE_OPTIONS"));
+            assert!(!san.map.contains_key("ELECTRON_RUN_AS_NODE"));
+            assert_eq!(san.scrubbed_env_count, 2);
+            assert_eq!(san.map.get("PYTHONUTF8").unwrap().1, "1");
+            assert_eq!(san.map.get("PYTHONIOENCODING").unwrap().1, "utf-8");
             assert_eq!(
-                san.get("NO_PROXY").unwrap().1,
-                "example.internal,localhost,127.0.0.1,::1"
+                san.map.get("NO_PROXY").unwrap().1,
+                "corp.internal,localhost,127.0.0.1,::1"
             );
-            assert_eq!(san.get("KEEP_ME").unwrap().1, "ok");
+            assert_eq!(san.map.get("KEEP_ME").unwrap().1, "ok");
 
-            // Without sanitize, vars remain untouched
-            let raw = build_child_env_map(base, false);
-            assert!(raw.contains_key("NODE_OPTIONS"));
-            assert!(raw.contains_key("ELECTRON_RUN_AS_NODE"));
-            assert!(!raw.contains_key("PYTHONUTF8"));
+            let raw = build_child_env_map(base, false, false, &keep, false, false);
+            assert!(raw.map.contains_key("NODE_OPTIONS"));
+            assert!(raw.map.contains_key("ELECTRON_RUN_AS_NODE"));
+            assert_eq!(raw.scrubbed_env_count, 0);
+            assert!(!raw.map.contains_key("PYTHONUTF8"));
         }
 
         #[test]
-        fn test_json_escape() {
+        fn test_clean_env_scrubs_all_14_vars_and_respects_keep_env() {
+            let mut base: Vec<(String, String)> = CLEAN_ENV_SCRUB_KEYS
+                .iter()
+                .enumerate()
+                .map(|(idx, &k)| {
+                    // Mix lowercase and uppercase to test case-insensitive Windows env scrubbing.
+                    let key = if idx % 2 == 0 {
+                        k.to_ascii_lowercase()
+                    } else {
+                        k.to_string()
+                    };
+                    (key, format!("secret_{idx}"))
+                })
+                .collect();
+            base.push(("SAFE_APP_VAR".into(), "visible".into()));
+            assert_eq!(CLEAN_ENV_SCRUB_KEYS.len(), 14);
+
+            // Scrub all 14 with empty keep_env
+            let empty_keep = BTreeSet::new();
+            let all_scrubbed =
+                build_child_env_map(base.clone(), false, true, &empty_keep, false, false);
+            assert_eq!(all_scrubbed.scrubbed_env_count, 14);
+            for &k in CLEAN_ENV_SCRUB_KEYS {
+                assert!(!all_scrubbed.map.contains_key(k), "{k} should be scrubbed");
+            }
+            assert_eq!(all_scrubbed.map.get("SAFE_APP_VAR").unwrap().1, "visible");
+
+            // Combined --clean-env + --sanitize-env must NOT double-count NODE_OPTIONS/ELECTRON_RUN_AS_NODE
+            let combined = build_child_env_map(base.clone(), true, true, &empty_keep, false, false);
+            assert_eq!(combined.scrubbed_env_count, 14);
+            assert_eq!(combined.map.get("PYTHONUTF8").unwrap().1, "1");
+
+            // Whitelist 2 vars via --keep-env
+            let keep: BTreeSet<String> = ["GH_TOKEN".into(), "PYTHONPATH".into()]
+                .into_iter()
+                .collect();
+            let partial = build_child_env_map(base, false, true, &keep, false, false);
+            assert_eq!(partial.scrubbed_env_count, 12);
+            assert!(partial.map.contains_key("GH_TOKEN"));
+            assert!(partial.map.contains_key("PYTHONPATH"));
+            assert!(!partial.map.contains_key("OPENAI_API_KEY"));
+            assert!(!partial.map.contains_key("DEEPSEEK_API_KEY"));
+            assert!(!partial.map.contains_key("AWS_SECRET_ACCESS_KEY"));
+            assert!(!partial.map.contains_key("LD_PRELOAD"));
+            assert!(!partial.map.contains_key("DYLD_INSERT_LIBRARIES"));
+        }
+
+        #[test]
+        fn test_json_escape_and_receipt_format() {
             assert_eq!(json_escape("a\"b\\c\nd"), "\"a\\\"b\\\\c\\nd\"");
+            let r = JsonReceipt {
+                version: VERSION,
+                exit_code: 124,
+                elapsed_ms: 412.5,
+                timed_out: true,
+                peak_memory_mb: 18.25,
+                reparse_blocked: false,
+                scrubbed_env_count: 3,
+                job_terminated: true,
+                restricted_token: true,
+                low_integrity: true,
+                ui_restrictions: false,
+                max_processes: Some(8),
+                max_output_bytes: Some(4096),
+                priority_class: Some(PriorityClass::BelowNormal),
+                eco_qos: true,
+                no_net: false,
+                no_loopback: false,
+                stdout_bytes: 120,
+                stderr_bytes: 0,
+                output_truncated: false,
+            };
+            let json = format_receipt_json(&r);
+            assert_eq!(
+                json,
+                format!(
+                    "{{\"version\":\"{VERSION}\",\"exit_code\":124,\"elapsed_ms\":412.50,\"timed_out\":true,\"peak_memory_mb\":18.25,\"reparse_blocked\":false,\"scrubbed_env_count\":3,\"job_terminated\":true,\"restricted_token\":true,\"ui_restrictions\":false,\"max_processes\":8,\"no_net\":false,\"no_loopback\":false,\"priority\":\"below-normal\",\"eco_qos\":true,\"low_integrity\":true,\"max_output_bytes\":4096,\"stdout_bytes\":120,\"stderr_bytes\":0,\"output_truncated\":false}}"
+                )
+            );
         }
 
         #[test]
         fn test_live_fast_command_and_sanitize_env() {
-            let cfg = RunConfig {
-                timeout_ms: Some(5000),
-                memory_limit_mb: None,
-                cpu_rate_pct: None,
-                cwd: None,
-                sanitize_env: true,
-                json: true,
-                command: "cmd.exe".into(),
-                args: vec![
-                    "/c".into(),
-                    "echo PY8=%PYTHONUTF8% IO=%PYTHONIOENCODING% NODE=%NODE_OPTIONS% ELEC=%ELECTRON_RUN_AS_NODE%".into(),
+            let mut cfg = default_test_cfg(
+                "cmd.exe",
+                vec![
+                    "/c",
+                    "echo PY8=%PYTHONUTF8% IO=%PYTHONIOENCODING% NODE=%NODE_OPTIONS% ELEC=%ELECTRON_RUN_AS_NODE%",
                 ],
-            };
+            );
+            cfg.sanitize_env = true;
             let out = run_in_job(&cfg).expect("cmd.exe run_in_job failed");
             assert_eq!(out.exit_code, 0);
             assert!(!out.timed_out);
+            assert!(!out.job_terminated);
+            assert!(!out.reparse_blocked);
             assert_eq!(out.remaining_active, 0);
             assert!(out.total_processes >= 1);
             assert!(out.stdout.contains("PY8=1"), "stdout={}", out.stdout);
             assert!(out.stdout.contains("IO=utf-8"), "stdout={}", out.stdout);
             let j = format_outcome_json(&out);
             assert!(j.starts_with("{\"ok\":true,"));
+            assert!(j.contains(&format!("\"version\":\"{VERSION}\"")));
             assert!(j.contains("\"remaining_active\":0"));
             assert!(j.contains("\"memory_limit_mb\":null"));
             assert!(j.contains("\"cpu_rate_pct\":null"));
@@ -1281,23 +2971,19 @@ mod win_impl {
 
         #[test]
         fn test_live_memory_limit_and_cpu_rate_cage() {
-            // Proves Windows kernel accepts BOTH JOB_OBJECT_LIMIT_JOB_MEMORY & JobObjectCpuRateControlInformation
-            let cfg = RunConfig {
-                timeout_ms: Some(5000),
-                memory_limit_mb: Some(256),
-                cpu_rate_pct: Some(25),
-                cwd: None,
-                sanitize_env: true,
-                json: true,
-                command: "cmd.exe".into(),
-                args: vec!["/c".into(), "echo caged_ok".into()],
-            };
+            let mut cfg = default_test_cfg("cmd.exe", vec!["/c", "echo caged_ok"]);
+            cfg.memory_limit_mb = Some(256);
+            cfg.cpu_rate_pct = Some(25);
+            cfg.sanitize_env = true;
             let out = run_in_job(&cfg).expect("memory+cpu caged run_in_job failed");
             assert_eq!(out.exit_code, 0);
             assert!(!out.timed_out);
             assert_eq!(out.remaining_active, 0);
             assert!(out.total_processes >= 1);
-            assert!(out.peak_job_memory_mb >= 0.0);
+            assert!(
+                out.peak_job_memory_mb > 0.0,
+                "expected peak_job_memory_mb > 0"
+            );
             assert_eq!(out.memory_limit_mb, Some(256));
             assert_eq!(out.cpu_rate_pct, Some(25));
             assert!(out.stdout.contains("caged_ok"), "stdout={}", out.stdout);
@@ -1309,32 +2995,996 @@ mod win_impl {
         }
 
         #[test]
-        fn test_live_timeout_kills_nested_tree_zero_orphans() {
-            // Spawn cmd.exe -> child ping.exe sleeping 30s; enforce 400ms hard timeout and verify atomic 0-orphan reap.
-            let cfg = RunConfig {
-                timeout_ms: Some(1200),
-                memory_limit_mb: Some(256),
-                cpu_rate_pct: Some(25),
-                cwd: None,
-                sanitize_env: true,
-                json: true,
-                command: "cmd.exe".into(),
-                args: vec!["/c".into(), "ping -n 30 127.0.0.1 >nul".into()],
-            };
-            let out = run_in_job(&cfg).expect("timeout job test failed");
+        fn test_live_three_level_nested_tree_timeout_exit_124_zero_orphans() {
+            // 3-level nested tree: L1 cmd.exe -> L2 cmd.exe -> L3 ping.exe sleeping 30s.
+            let mut cfg = default_test_cfg(
+                "cmd.exe",
+                vec!["/d", "/c", "cmd.exe /d /c ping -n 30 127.0.0.1 >nul"],
+            );
+            cfg.timeout_ms = Some(600);
+            cfg.memory_limit_mb = Some(256);
+            cfg.cpu_rate_pct = Some(25);
+            cfg.sanitize_env = true;
+
+            let out = run_in_job(&cfg).expect("3-level timeout job test failed");
             assert!(out.timed_out, "expected timed_out=true");
             assert!(out.reaped, "expected reaped=true");
+            assert!(out.job_terminated, "expected job_terminated=true");
             assert_eq!(out.exit_code, TIMEOUT_EXIT_CODE);
             assert_eq!(out.remaining_active, 0, "must leave 0 active job processes");
             assert!(
-                out.total_processes >= 2,
-                "expected >=2 procs in tree, got {}",
+                out.total_processes >= 3,
+                "expected >=3 procs in 3-level tree, got {}",
                 out.total_processes
             );
             assert!(
-                out.reap_ms < 2000.0,
-                "expected atomic reap <2000ms, got {}ms",
+                out.reap_ms < 500.0,
+                "expected atomic reap <500ms, got {}ms",
                 out.reap_ms
+            );
+        }
+
+        #[test]
+        fn test_live_lingering_descendant_reaped_on_root_exit() {
+            // Root cmd.exe spawns a detached background ping.exe and exits immediately.
+            let mut cfg = default_test_cfg(
+                "cmd.exe",
+                vec!["/d", "/c", "start /b ping -n 20 127.0.0.1 >nul & exit /b 0"],
+            );
+            cfg.timeout_ms = Some(5000);
+            let out = run_in_job(&cfg).expect("lingering descendant reap test failed");
+            assert!(!out.timed_out);
+            assert_eq!(out.exit_code, 0);
+            assert!(out.reaped, "expected lingering descendant to be reaped");
+            assert!(out.job_terminated, "expected job_terminated=true");
+            assert_eq!(out.remaining_active, 0, "must leave 0 orphans");
+            assert!(
+                out.total_processes >= 2,
+                "expected >=2 processes, got {}",
+                out.total_processes
+            );
+        }
+
+        #[test]
+        fn test_live_clean_env_and_keep_env_child_isolation() {
+            let mut base: Vec<(String, String)> = env::vars().collect();
+            base.push(("OPENAI_API_KEY".into(), "sk-test-scrub-me".into()));
+            base.push(("DEEPSEEK_API_KEY".into(), "ds-test-scrub-me".into()));
+            base.push(("GH_TOKEN".into(), "ghp-keep-me-explicit".into()));
+            base.push(("NODE_OPTIONS".into(), "--max-old-space-size=1234".into()));
+
+            let mut cfg = default_test_cfg(
+                "cmd.exe",
+                vec![
+                    "/d",
+                    "/c",
+                    "if defined OPENAI_API_KEY (echo OAI=LEAK) else (echo OAI=SCRUBBED) & if defined DEEPSEEK_API_KEY (echo DS=LEAK) else (echo DS=SCRUBBED) & if defined NODE_OPTIONS (echo NO=LEAK) else (echo NO=SCRUBBED) & echo GH=[%GH_TOKEN%]",
+                ],
+            );
+            cfg.clean_env = true;
+            cfg.keep_env.insert("GH_TOKEN".into());
+
+            let out = run_in_job_with_env(&cfg, base).expect("clean-env live test failed");
+            assert_eq!(out.exit_code, 0);
+            assert!(out.clean_env);
+            assert!(
+                out.scrubbed_env_count >= 3,
+                "expected >=3 scrubbed vars, got {}",
+                out.scrubbed_env_count
+            );
+            assert!(
+                out.stdout.contains("OAI=SCRUBBED") && !out.stdout.contains("sk-test-scrub-me"),
+                "OPENAI_API_KEY leaked: {}",
+                out.stdout
+            );
+            assert!(
+                out.stdout.contains("DS=SCRUBBED") && !out.stdout.contains("ds-test-scrub-me"),
+                "DEEPSEEK_API_KEY leaked: {}",
+                out.stdout
+            );
+            assert!(
+                out.stdout.contains("NO=SCRUBBED") && !out.stdout.contains("max-old-space-size"),
+                "NODE_OPTIONS leaked: {}",
+                out.stdout
+            );
+            assert!(
+                out.stdout.contains("GH=[ghp-keep-me-explicit]"),
+                "whitelisted GH_TOKEN missing: {}",
+                out.stdout
+            );
+        }
+
+        #[test]
+        fn test_live_no_reparse_cwd_blocks_junction_and_nested_subdir() {
+            let mut sandbox = TempSandboxDir::new("reparse_cwd");
+            let real_target = sandbox.root.join("real_target");
+            let nested_real = real_target.join("nested_inside");
+            fs::create_dir_all(&nested_real).expect("failed to create nested target");
+            let junction = sandbox.create_junction("junc_escape", &real_target);
+            let nested_via_junc = junction.join("nested_inside");
+            assert!(nested_via_junc.is_dir());
+
+            // 1. Direct junction CWD must fail closed with exit 126
+            let mut cfg_junc = default_test_cfg("cmd.exe", vec!["/c", "echo SHOULD_NOT_RUN"]);
+            cfg_junc.cwd = Some(junction.clone());
+            cfg_junc.no_reparse_cwd = true;
+            let err1 = run_in_job(&cfg_junc).expect_err("junction CWD must be blocked");
+            assert_eq!(err1.exit_code(), REPARSE_BLOCKED_EXIT_CODE);
+            assert!(err1.to_receipt().reparse_blocked);
+            assert!(
+                err1.message().contains("reparse"),
+                "unexpected err1: {}",
+                err1.message()
+            );
+
+            // 2. Nested child directory inside the junction must ALSO be caught by component walk
+            let mut cfg_nested = default_test_cfg("cmd.exe", vec!["/c", "echo SHOULD_NOT_RUN"]);
+            cfg_nested.cwd = Some(nested_via_junc);
+            cfg_nested.no_reparse_cwd = true;
+            let err2 = run_in_job(&cfg_nested).expect_err("nested junction CWD must be blocked");
+            assert_eq!(err2.exit_code(), REPARSE_BLOCKED_EXIT_CODE);
+            assert!(err2.to_receipt().reparse_blocked);
+
+            // 3. Clean real directory without reparse points must succeed
+            let mut cfg_clean = default_test_cfg("cmd.exe", vec!["/c", "echo clean_cwd_ok"]);
+            cfg_clean.cwd = Some(nested_real);
+            cfg_clean.no_reparse_cwd = true;
+            let ok_out =
+                run_in_job(&cfg_clean).expect("clean real dir should pass --no-reparse-cwd");
+            assert_eq!(ok_out.exit_code, 0);
+            assert!(!ok_out.reparse_blocked);
+            assert!(ok_out.stdout.contains("clean_cwd_ok"));
+        }
+
+        #[test]
+        fn test_live_check_dir_blocks_junction_with_clean_cwd() {
+            let mut sandbox = TempSandboxDir::new("check_dir");
+            let clean_cwd = sandbox.root.join("clean_cwd");
+            let real_target = sandbox.root.join("real_target");
+            fs::create_dir_all(&clean_cwd).expect("failed to create clean_cwd");
+            fs::create_dir_all(&real_target).expect("failed to create real_target");
+            let junction = sandbox.create_junction("extra_junc", &real_target);
+
+            let mut cfg = default_test_cfg("cmd.exe", vec!["/c", "echo SHOULD_NOT_RUN"]);
+            cfg.cwd = Some(clean_cwd);
+            cfg.no_reparse_cwd = true;
+            cfg.check_dirs = vec![junction];
+
+            let err = run_in_job(&cfg).expect_err("--check-dir junction must fail closed");
+            assert_eq!(err.exit_code(), REPARSE_BLOCKED_EXIT_CODE);
+            assert!(err.to_receipt().reparse_blocked);
+        }
+
+        #[test]
+        fn test_live_json_receipt_file_and_peak_memory_mb() {
+            let sandbox = TempSandboxDir::new("receipt_ok");
+            let receipt_path = sandbox.root.join("nested_out").join("receipt.json");
+
+            let mut base: Vec<(String, String)> = env::vars().collect();
+            base.push(("GEMINI_API_KEY".into(), "gm-scrub-test".into()));
+
+            let mut cfg = default_test_cfg("cmd.exe", vec!["/c", "echo receipt_live_ok"]);
+            cfg.clean_env = true;
+            cfg.no_reparse_cwd = true;
+            cfg.cwd = Some(sandbox.root.clone());
+            cfg.json_receipt = Some(ReceiptTarget::File(receipt_path.clone()));
+
+            let outcome = run_in_job_with_env(&cfg, base).expect("receipt run failed");
+            let receipt = outcome.to_receipt();
+            emit_json_receipt(cfg.json_receipt.as_ref().unwrap(), &receipt)
+                .expect("emit_json_receipt failed");
+
+            let raw = fs::read_to_string(&receipt_path).expect("failed to read receipt file");
+            assert!(
+                raw.contains(&format!("\"version\":\"{VERSION}\"")),
+                "raw={raw}"
+            );
+            assert!(raw.contains("\"exit_code\":0"), "raw={raw}");
+            assert!(raw.contains("\"timed_out\":false"), "raw={raw}");
+            assert!(raw.contains("\"reparse_blocked\":false"), "raw={raw}");
+            assert!(raw.contains("\"job_terminated\":false"), "raw={raw}");
+            assert!(raw.contains("\"elapsed_ms\":"), "raw={raw}");
+            assert!(raw.contains("\"peak_memory_mb\":"), "raw={raw}");
+            assert!(
+                receipt.peak_memory_mb > 0.0,
+                "expected peak_memory_mb > 0, got {}",
+                receipt.peak_memory_mb
+            );
+            assert!(
+                receipt.scrubbed_env_count >= 1,
+                "expected scrubbed_env_count >= 1"
+            );
+        }
+
+        #[test]
+        fn test_v040_win32_struct_sizes_and_ui_mask() {
+            assert_eq!(size_of::<JobObjectBasicUiRestrictions>(), 4);
+            assert_eq!(UI_RESTRICTIONS_MASK, 0x0000_00ef);
+            // DISPLAYSETTINGS (0x10) is intentionally NOT part of the mask.
+            assert_eq!(UI_RESTRICTIONS_MASK & 0x10, 0);
+        }
+
+        #[test]
+        fn test_parse_cli_args_v040_flags() {
+            let act = parse_args(
+                [
+                    "--restricted-token",
+                    "--ui-restrictions",
+                    "--max-processes",
+                    "16",
+                    "--",
+                    "cmd.exe",
+                    "/c",
+                    "echo",
+                ]
+                .into_iter()
+                .map(str::to_string),
+            )
+            .unwrap();
+            match act {
+                CliAction::Run(cfg) => {
+                    assert!(cfg.restricted_token);
+                    assert!(cfg.ui_restrictions);
+                    assert_eq!(cfg.max_processes, Some(16));
+                    assert_eq!(cfg.command, "cmd.exe");
+                }
+                other => panic!("expected Run, got {other:?}"),
+            }
+            match parse_args(
+                ["--max-processes=3", "--", "cmd.exe"]
+                    .into_iter()
+                    .map(str::to_string),
+            )
+            .unwrap()
+            {
+                CliAction::Run(cfg) => {
+                    assert_eq!(cfg.max_processes, Some(3));
+                    assert!(!cfg.restricted_token && !cfg.ui_restrictions);
+                }
+                other => panic!("expected Run, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn test_parse_cli_args_v040_rejects_bad_max_processes() {
+            for bad in [
+                ["--max-processes", "0"],
+                ["--max-processes", "abc"],
+                ["--max-processes", "-1"],
+            ] {
+                let mut v: Vec<String> = bad.iter().map(|s| s.to_string()).collect();
+                v.extend(["--".to_string(), "cmd".to_string()]);
+                assert!(parse_args(v).is_err(), "expected error for {bad:?}");
+            }
+            assert!(parse_args(vec!["--max-processes".into()]).is_err());
+            assert!(
+                parse_args(vec!["--max-processes=0".into(), "--".into(), "cmd".into()]).is_err()
+            );
+        }
+
+        #[test]
+        fn test_restricted_token_fail_closed_on_invalid_source() {
+            // A null source token must produce a clean fail-closed error, never an unrestricted token.
+            let err = match restricted_token_from(null_mut()) {
+                Ok(_) => panic!("CreateRestrictedToken(null) unexpectedly succeeded"),
+                Err(e) => e,
+            };
+            assert!(err.contains("fail-closed"), "err={err}");
+            assert!(err.contains("CreateRestrictedToken"), "err={err}");
+        }
+
+        #[test]
+        fn test_live_ui_restrictions_job_flags_set() {
+            let job = WinJob::create(&JobOptions {
+                ui_restrictions: true,
+                ..JobOptions::default()
+            })
+            .expect("job with ui restrictions");
+            let class = job.query_ui_restrictions().expect("query ui restrictions");
+            assert_eq!(class, UI_RESTRICTIONS_MASK, "class=0x{class:x}");
+            for flag in [
+                JOB_OBJECT_UILIMIT_DESKTOP,
+                JOB_OBJECT_UILIMIT_READCLIPBOARD,
+                JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
+                JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS,
+                JOB_OBJECT_UILIMIT_EXITWINDOWS,
+                JOB_OBJECT_UILIMIT_GLOBALATOMS,
+                JOB_OBJECT_UILIMIT_HANDLES,
+            ] {
+                assert_ne!(class & flag, 0, "missing flag 0x{flag:x}");
+            }
+            let plain = WinJob::create(&JobOptions::default()).expect("plain job");
+            assert_eq!(plain.query_ui_restrictions().unwrap(), 0);
+        }
+
+        #[test]
+        fn test_live_max_processes_flag_set_on_job() {
+            let job = WinJob::create(&JobOptions {
+                max_processes: Some(7),
+                ..JobOptions::default()
+            })
+            .expect("job with active process limit");
+            let (flags, limit) = job.query_basic_limits().expect("query limits");
+            assert_ne!(
+                flags & JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+                0,
+                "flags=0x{flags:x}"
+            );
+            assert_ne!(flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, 0);
+            assert_eq!(limit, 7);
+        }
+
+        #[test]
+        fn test_live_ui_restrictions_child_runs_and_receipt_reports() {
+            let mut cfg = default_test_cfg("cmd.exe", vec!["/c", "echo ui_caged_ok"]);
+            cfg.ui_restrictions = true;
+            let out = run_in_job(&cfg).expect("ui-restricted run failed");
+            assert_eq!(out.exit_code, 0);
+            assert!(out.stdout.contains("ui_caged_ok"), "stdout={}", out.stdout);
+            assert!(out.ui_restrictions && !out.restricted_token);
+            let j = format_outcome_json(&out);
+            assert!(j.contains("\"ui_restrictions\":true"), "json={j}");
+            assert!(j.contains("\"restricted_token\":false"), "json={j}");
+            assert!(j.contains("\"max_processes\":null"), "json={j}");
+        }
+
+        #[test]
+        fn test_live_restricted_token_real_non_elevated_spawn_strips_privileges() {
+            let mut cfg = default_test_cfg("whoami.exe", vec!["/priv"]);
+            cfg.restricted_token = true;
+            let out = run_in_job(&cfg).expect("restricted-token spawn failed");
+            assert_eq!(
+                out.exit_code, 0,
+                "stdout={} stderr={}",
+                out.stdout, out.stderr
+            );
+            assert!(out.restricted_token);
+            assert_eq!(out.remaining_active, 0);
+            for gone in [
+                "SeShutdownPrivilege",
+                "SeTimeZonePrivilege",
+                "SeIncreaseWorkingSetPrivilege",
+                "SeDebugPrivilege",
+                "SeBackupPrivilege",
+            ] {
+                assert!(
+                    !out.stdout.contains(gone),
+                    "{gone} still present: {}",
+                    out.stdout
+                );
+            }
+            assert!(
+                out.stdout.contains("SeChangeNotifyPrivilege"),
+                "stdout={}",
+                out.stdout
+            );
+            let j = format_outcome_json(&out);
+            assert!(j.contains("\"restricted_token\":true"), "json={j}");
+        }
+
+        #[test]
+        fn test_live_restricted_token_with_job_caps_and_timeout_reaps_tree() {
+            let mut cfg = default_test_cfg("cmd.exe", vec!["/c", "ping -n 30 127.0.0.1 >nul"]);
+            cfg.restricted_token = true;
+            cfg.ui_restrictions = true;
+            cfg.memory_limit_mb = Some(512);
+            cfg.timeout_ms = Some(600);
+            let out = run_in_job(&cfg).expect("restricted+caged run failed");
+            assert!(out.timed_out);
+            assert_eq!(out.exit_code, TIMEOUT_EXIT_CODE);
+            assert_eq!(
+                out.remaining_active, 0,
+                "orphans left under restricted token"
+            );
+        }
+
+        #[test]
+        fn test_live_max_processes_one_blocks_nested_child_spawn() {
+            let mut cfg = default_test_cfg(
+                "cmd.exe",
+                vec!["/d", "/c", "echo ROOT_OK&cmd.exe /d /c echo NESTED_OK"],
+            );
+            cfg.max_processes = Some(1);
+            let out = run_in_job(&cfg).expect("max-processes=1 run failed");
+            assert!(out.stdout.contains("ROOT_OK"), "stdout={}", out.stdout);
+            assert!(
+                !out.stdout.contains("NESTED_OK"),
+                "nested child escaped ActiveProcessLimit=1: stdout={} stderr={}",
+                out.stdout,
+                out.stderr
+            );
+            assert_eq!(out.max_processes, Some(1));
+            assert_eq!(out.remaining_active, 0);
+        }
+
+        #[test]
+        fn test_live_max_processes_generous_limit_allows_nested_child() {
+            let mut cfg = default_test_cfg(
+                "cmd.exe",
+                vec!["/d", "/c", "echo ROOT_OK&cmd.exe /d /c echo NESTED_OK"],
+            );
+            cfg.max_processes = Some(8);
+            let out = run_in_job(&cfg).expect("max-processes=8 run failed");
+            assert_eq!(out.exit_code, 0, "stderr={}", out.stderr);
+            assert!(out.stdout.contains("NESTED_OK"), "stdout={}", out.stdout);
+            assert!(out.total_processes >= 2, "total={}", out.total_processes);
+        }
+
+        #[test]
+        fn test_live_json_receipt_v040_fields() {
+            let sandbox = TempSandboxDir::new("receipt_v040");
+            let receipt_path = sandbox.root.join("receipt_v040.json");
+            let mut cfg = default_test_cfg("cmd.exe", vec!["/c", "echo v040_receipt"]);
+            cfg.restricted_token = true;
+            cfg.ui_restrictions = true;
+            cfg.max_processes = Some(4);
+            cfg.json_receipt = Some(ReceiptTarget::File(receipt_path.clone()));
+            let out = run_in_job(&cfg).expect("v040 receipt run failed");
+            emit_json_receipt(cfg.json_receipt.as_ref().unwrap(), &out.to_receipt())
+                .expect("emit receipt");
+            let raw = fs::read_to_string(&receipt_path).expect("read receipt");
+            assert!(
+                raw.contains(&format!("\"version\":\"{VERSION}\"")),
+                "raw={raw}"
+            );
+            assert!(raw.contains("\"restricted_token\":true"), "raw={raw}");
+            assert!(raw.contains("\"ui_restrictions\":true"), "raw={raw}");
+            assert!(raw.contains("\"max_processes\":4"), "raw={raw}");
+            assert!(raw.contains("\"exit_code\":0"), "raw={raw}");
+            // Error-path receipts also stamp the requested cage flags.
+            let err_receipt = RunError::Failed {
+                message: "x".into(),
+                elapsed_ms: 1.0,
+                scrubbed_env_count: 0,
+            }
+            .to_receipt()
+            .with_cfg(&cfg);
+            let ej = format_receipt_json(&err_receipt);
+            assert!(ej.contains("\"restricted_token\":true"), "ej={ej}");
+            assert!(ej.contains("\"max_processes\":4"), "ej={ej}");
+        }
+
+        #[test]
+        fn test_live_reparse_blocked_emits_json_receipt() {
+            let mut sandbox = TempSandboxDir::new("receipt_reparse");
+            let real_target = sandbox.root.join("target_dir");
+            fs::create_dir_all(&real_target).expect("failed to create target_dir");
+            let junction = sandbox.create_junction("blocked_junc", &real_target);
+            let receipt_path = sandbox.root.join("blocked_receipt.json");
+
+            let mut cfg = default_test_cfg("cmd.exe", vec!["/c", "echo NOPE"]);
+            cfg.cwd = Some(junction);
+            cfg.no_reparse_cwd = true;
+            cfg.json_receipt = Some(ReceiptTarget::File(receipt_path.clone()));
+
+            let err = run_in_job(&cfg).expect_err("expected reparse block");
+            let receipt = err.to_receipt();
+            emit_json_receipt(cfg.json_receipt.as_ref().unwrap(), &receipt)
+                .expect("emit_json_receipt failed");
+
+            let raw = fs::read_to_string(&receipt_path).expect("failed to read blocked receipt");
+            assert!(
+                raw.contains(&format!("\"version\":\"{VERSION}\"")),
+                "raw={raw}"
+            );
+            assert!(raw.contains("\"exit_code\":126"), "raw={raw}");
+            assert!(raw.contains("\"reparse_blocked\":true"), "raw={raw}");
+            assert!(raw.contains("\"timed_out\":false"), "raw={raw}");
+            assert!(raw.contains("\"job_terminated\":false"), "raw={raw}");
+            assert!(raw.contains("\"peak_memory_mb\":0.00"), "raw={raw}");
+        }
+
+        #[test]
+        fn test_parse_cli_args_v050_no_net_flags() {
+            // Default --no-net allows loopback (no_loopback=false)
+            match parse_args(vec!["--no-net".into(), "--".into(), "cmd.exe".into()]).unwrap() {
+                CliAction::Run(cfg) => {
+                    assert!(cfg.no_net);
+                    assert!(!cfg.no_loopback);
+                }
+                other => panic!("expected Run, got {other:?}"),
+            }
+            // Explicit --allow-loopback keeps no_loopback=false
+            match parse_args(vec![
+                "--no-net".into(),
+                "--allow-loopback".into(),
+                "--".into(),
+                "cmd.exe".into(),
+            ])
+            .unwrap()
+            {
+                CliAction::Run(cfg) => {
+                    assert!(cfg.no_net);
+                    assert!(!cfg.no_loopback);
+                }
+                other => panic!("expected Run, got {other:?}"),
+            }
+            // --no-net --no-loopback (in either order) sets both true
+            match parse_args(vec![
+                "--no-loopback".into(),
+                "--no-net".into(),
+                "--".into(),
+                "cmd.exe".into(),
+            ])
+            .unwrap()
+            {
+                CliAction::Run(cfg) => {
+                    assert!(cfg.no_net);
+                    assert!(cfg.no_loopback);
+                }
+                other => panic!("expected Run, got {other:?}"),
+            }
+            // Last loopback flag wins: --no-net --no-loopback --allow-loopback -> no_loopback=false
+            match parse_args(vec![
+                "--no-net".into(),
+                "--no-loopback".into(),
+                "--allow-loopback".into(),
+                "--".into(),
+                "cmd.exe".into(),
+            ])
+            .unwrap()
+            {
+                CliAction::Run(cfg) => {
+                    assert!(cfg.no_net);
+                    assert!(!cfg.no_loopback);
+                }
+                other => panic!("expected Run, got {other:?}"),
+            }
+            // --no-loopback without --no-net fails closed
+            let err = parse_args(vec!["--no-loopback".into(), "--".into(), "cmd.exe".into()])
+                .expect_err("--no-loopback without --no-net must fail");
+            assert!(err.contains("--no-net"), "unexpected err: {err}");
+        }
+
+        #[test]
+        fn test_no_net_env_blackhole_and_loopback_modes() {
+            let base = vec![
+                ("http_proxy".into(), "http://10.0.0.1:7890".into()),
+                ("https_proxy".into(), "http://10.0.0.1:7890".into()),
+                ("all_proxy".into(), "socks5://10.0.0.1:7891".into()),
+                ("no_proxy".into(), "corp.internal,10.0.0.0/8".into()),
+                ("SAFE_VAR".into(), "kept".into()),
+            ];
+            let keep = BTreeSet::new();
+
+            // 1. --no-net with default loopback allowed (+ --sanitize-env)
+            let res_allow = build_child_env_map(base.clone(), true, false, &keep, true, false);
+            assert_eq!(
+                res_allow.map.get("HTTP_PROXY").unwrap().1,
+                NO_NET_HTTP_PROXY
+            );
+            assert_eq!(
+                res_allow.map.get("HTTPS_PROXY").unwrap().1,
+                NO_NET_HTTP_PROXY
+            );
+            assert_eq!(res_allow.map.get("ALL_PROXY").unwrap().1, NO_NET_ALL_PROXY);
+            assert_eq!(
+                res_allow.map.get("NO_PROXY").unwrap().1,
+                NO_NET_LOOPBACK_NO_PROXY
+            );
+            assert_eq!(res_allow.map.get("AGENT_OS_NO_NET").unwrap().1, "1");
+            assert_eq!(res_allow.map.get("PIP_NO_INDEX").unwrap().1, "1");
+            assert_eq!(res_allow.map.get("NPM_CONFIG_OFFLINE").unwrap().1, "true");
+            assert_eq!(res_allow.map.get("CARGO_NET_OFFLINE").unwrap().1, "true");
+            assert_eq!(res_allow.map.get("SAFE_VAR").unwrap().1, "kept");
+
+            // 2. --no-net --no-loopback WITH --sanitize-env: sanitize MUST NOT re-add localhost to NO_PROXY
+            let res_black = build_child_env_map(base, true, false, &keep, true, true);
+            assert_eq!(
+                res_black.map.get("HTTP_PROXY").unwrap().1,
+                NO_NET_HTTP_PROXY
+            );
+            assert_eq!(
+                res_black.map.get("HTTPS_PROXY").unwrap().1,
+                NO_NET_HTTP_PROXY
+            );
+            assert_eq!(res_black.map.get("ALL_PROXY").unwrap().1, NO_NET_ALL_PROXY);
+            assert_eq!(res_black.map.get("NO_PROXY").unwrap().1, "");
+            assert_eq!(res_black.map.get("AGENT_OS_NO_NET").unwrap().1, "1");
+            assert_eq!(res_black.map.get("PIP_NO_INDEX").unwrap().1, "1");
+            assert_eq!(res_black.map.get("NPM_CONFIG_OFFLINE").unwrap().1, "true");
+            assert_eq!(res_black.map.get("CARGO_NET_OFFLINE").unwrap().1, "true");
+        }
+
+        #[test]
+        fn test_live_no_net_child_env_isolation() {
+            let mut base: Vec<(String, String)> = env::vars().collect();
+            base.push(("http_proxy".into(), "http://10.1.2.3:8080".into()));
+            base.push(("https_proxy".into(), "http://10.1.2.3:8080".into()));
+            base.push(("all_proxy".into(), "socks5://10.1.2.3:1080".into()));
+
+            let mut cfg = default_test_cfg(
+                "cmd.exe",
+                vec![
+                    "/d",
+                    "/c",
+                    "echo HP=%HTTP_PROXY% LP=%http_proxy% SP=%HTTPS_PROXY% AP=%ALL_PROXY% NP=%NO_PROXY% NN=%AGENT_OS_NO_NET% PIP=%PIP_NO_INDEX% NPM=%NPM_CONFIG_OFFLINE% CRG=%CARGO_NET_OFFLINE%",
+                ],
+            );
+            cfg.no_net = true;
+            let out = run_in_job_with_env(&cfg, base).expect("live --no-net test failed");
+            assert_eq!(out.exit_code, 0, "stderr={}", out.stderr);
+            assert!(out.no_net);
+            assert!(!out.no_loopback);
+            assert!(
+                out.stdout.contains("HP=http://127.0.0.1:9"),
+                "stdout={}",
+                out.stdout
+            );
+            assert!(
+                out.stdout.contains("LP=http://127.0.0.1:9"),
+                "stdout={}",
+                out.stdout
+            );
+            assert!(
+                out.stdout.contains("SP=http://127.0.0.1:9"),
+                "stdout={}",
+                out.stdout
+            );
+            assert!(
+                out.stdout.contains("AP=socks5://127.0.0.1:9"),
+                "stdout={}",
+                out.stdout
+            );
+            assert!(
+                out.stdout.contains("NP=127.0.0.1,localhost"),
+                "stdout={}",
+                out.stdout
+            );
+            assert!(out.stdout.contains("NN=1"), "stdout={}", out.stdout);
+            assert!(out.stdout.contains("PIP=1"), "stdout={}", out.stdout);
+            assert!(out.stdout.contains("NPM=true"), "stdout={}", out.stdout);
+            assert!(out.stdout.contains("CRG=true"), "stdout={}", out.stdout);
+            assert!(
+                !out.stdout.contains("10.1.2.3"),
+                "inherited proxy leaked: {}",
+                out.stdout
+            );
+        }
+
+        #[test]
+        fn test_live_no_net_no_loopback_clears_no_proxy() {
+            let mut base: Vec<(String, String)> = env::vars().collect();
+            base.push(("NO_PROXY".into(), "127.0.0.1,localhost,corp.local".into()));
+
+            let mut cfg = default_test_cfg(
+                "cmd.exe",
+                vec![
+                    "/d",
+                    "/c",
+                    "if defined NO_PROXY (echo NP=SET:%NO_PROXY%) else (echo NP=EMPTY) & echo HP=%HTTP_PROXY% NN=%AGENT_OS_NO_NET%",
+                ],
+            );
+            cfg.sanitize_env = true;
+            cfg.no_net = true;
+            cfg.no_loopback = true;
+            let out = run_in_job_with_env(&cfg, base).expect("live --no-net --no-loopback failed");
+            assert_eq!(out.exit_code, 0, "stderr={}", out.stderr);
+            assert!(out.no_net);
+            assert!(out.no_loopback);
+            assert!(
+                out.stdout.contains("HP=http://127.0.0.1:9"),
+                "stdout={}",
+                out.stdout
+            );
+            assert!(
+                out.stdout.contains("NP=EMPTY"),
+                "NO_PROXY must be empty: {}",
+                out.stdout
+            );
+            assert!(
+                !out.stdout.contains("corp.local"),
+                "inherited NO_PROXY leaked: {}",
+                out.stdout
+            );
+            assert!(out.stdout.contains("NN=1"), "stdout={}", out.stdout);
+        }
+
+        #[test]
+        fn test_live_no_net_curl_blackhole_fail_closed() {
+            let curl_path = resolve_executable("curl.exe");
+            assert!(curl_path.is_file(), "expected Windows inbox curl.exe");
+            let mut cfg = default_test_cfg(
+                "curl.exe",
+                vec!["-sS", "--max-time", "2", "http://example.com"],
+            );
+            cfg.no_net = true;
+            let out = run_in_job(&cfg).expect("curl --no-net run failed");
+            assert_ne!(out.exit_code, 0, "external HTTP must fail under --no-net");
+            assert!(
+                out.stderr.contains("127.0.0.1") && out.stderr.contains('9'),
+                "expected proxy blackhole 127.0.0.1:9 in curl stderr, got: {}",
+                out.stderr
+            );
+        }
+
+        #[test]
+        fn test_live_json_receipt_v050_no_net_fields() {
+            let sandbox = TempSandboxDir::new("receipt_v050");
+            let receipt_path = sandbox.root.join("receipt_v050.json");
+            let mut cfg = default_test_cfg("cmd.exe", vec!["/c", "echo v050_ok"]);
+            cfg.no_net = true;
+            cfg.no_loopback = true;
+            cfg.json_receipt = Some(ReceiptTarget::File(receipt_path.clone()));
+            let out = run_in_job(&cfg).expect("v050 receipt run failed");
+            emit_json_receipt(cfg.json_receipt.as_ref().unwrap(), &out.to_receipt())
+                .expect("emit receipt");
+            let raw = fs::read_to_string(&receipt_path).expect("read receipt");
+            assert!(
+                raw.contains(&format!("\"version\":\"{VERSION}\"")),
+                "raw={raw}"
+            );
+            assert!(
+                raw.contains("\"max_processes\":null,\"no_net\":true,\"no_loopback\":true,"),
+                "raw={raw}"
+            );
+            let oj = format_outcome_json(&out);
+            assert!(
+                oj.contains("\"no_net\":true,\"no_loopback\":true"),
+                "oj={oj}"
+            );
+            // Error-path receipt stamps no_net & no_loopback too
+            let err_r = RunError::Failed {
+                message: "boom".into(),
+                elapsed_ms: 1.0,
+                scrubbed_env_count: 0,
+            }
+            .to_receipt()
+            .with_cfg(&cfg);
+            let ej = format_receipt_json(&err_r);
+            assert!(
+                ej.contains("\"no_net\":true,\"no_loopback\":true,"),
+                "ej={ej}"
+            );
+        }
+
+        #[test]
+        fn test_parse_cli_args_v294_sandbox_and_scheduling_flags() {
+            match parse_args(vec![
+                "--low-integrity".into(),
+                "--max-output-bytes".into(),
+                "4096".into(),
+                "--priority".into(),
+                "below-normal".into(),
+                "--eco-qos".into(),
+                "--".into(),
+                "cmd.exe".into(),
+                "/c".into(),
+                "echo".into(),
+                "ok".into(),
+            ])
+            .expect("valid v2.94 flags")
+            {
+                CliAction::Run(cfg) => {
+                    assert!(cfg.low_integrity);
+                    assert_eq!(cfg.max_output_bytes, Some(4096));
+                    assert_eq!(cfg.priority_class, Some(PriorityClass::BelowNormal));
+                    assert!(cfg.eco_qos);
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+
+            match parse_args(vec![
+                "--max-output-bytes=256".into(),
+                "--priority=idle".into(),
+                "--".into(),
+                "cmd.exe".into(),
+            ])
+            .expect("equals-form flags")
+            {
+                CliAction::Run(cfg) => {
+                    assert_eq!(cfg.max_output_bytes, Some(256));
+                    assert_eq!(cfg.priority_class, Some(PriorityClass::Idle));
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+
+            assert!(parse_args(vec![
+                "--max-output-bytes".into(),
+                "0".into(),
+                "--".into(),
+                "cmd.exe".into(),
+            ])
+            .is_err());
+            assert!(parse_args(vec![
+                "--priority".into(),
+                "realtime".into(),
+                "--".into(),
+                "cmd.exe".into(),
+            ])
+            .is_err());
+        }
+
+        #[test]
+        fn test_drain_stream_caps_and_drains_without_starvation() {
+            // 1. Exact fit: not truncated.
+            let chunks1 = [b"hello".as_slice(), b"world".as_slice()];
+            let mut idx1 = 0usize;
+            let mut fwd1: Vec<u8> = Vec::new();
+            let (tot1, trunc1) = drain_stream(
+                |buf| {
+                    if idx1 >= chunks1.len() {
+                        return 0;
+                    }
+                    let c = chunks1[idx1];
+                    idx1 += 1;
+                    buf[..c.len()].copy_from_slice(c);
+                    c.len()
+                },
+                Some(&mut fwd1),
+                None,
+                Some(10),
+            );
+            assert_eq!(tot1, 10);
+            assert!(!trunc1);
+            assert_eq!(fwd1, b"helloworld");
+
+            // 2. Multi-chunk crossing cap (total > cap): forwards exact cap, drains rest.
+            let chunks2 = [
+                b"123456".as_slice(),
+                b"7890abcd".as_slice(),
+                b"efgh".as_slice(),
+            ];
+            let mut idx2 = 0usize;
+            let mut fwd2: Vec<u8> = Vec::new();
+            let (tot2, trunc2) = drain_stream(
+                |buf| {
+                    if idx2 >= chunks2.len() {
+                        return 0;
+                    }
+                    let c = chunks2[idx2];
+                    idx2 += 1;
+                    buf[..c.len()].copy_from_slice(c);
+                    c.len()
+                },
+                Some(&mut fwd2),
+                None,
+                Some(8),
+            );
+            assert_eq!(tot2, 18);
+            assert!(trunc2);
+            assert_eq!(fwd2, b"12345678");
+
+            // 3. Capture mode with cap = 5.
+            let chunks3 = [b"abcdefghij".as_slice()];
+            let mut idx3 = 0usize;
+            let mut cap3: Vec<u8> = Vec::new();
+            let (tot3, trunc3) = drain_stream::<_, io::Sink>(
+                |buf| {
+                    if idx3 >= chunks3.len() {
+                        return 0;
+                    }
+                    let c = chunks3[idx3];
+                    idx3 += 1;
+                    buf[..c.len()].copy_from_slice(c);
+                    c.len()
+                },
+                None,
+                Some(&mut cap3),
+                Some(5),
+            );
+            assert_eq!(tot3, 10);
+            assert!(trunc3);
+            assert_eq!(cap3, b"abcde");
+        }
+
+        #[test]
+        fn test_live_priority_below_normal_and_eco_qos() {
+            let mut cfg = default_test_cfg("cmd.exe", vec!["/d", "/c", "echo smooth_ok"]);
+            cfg.priority_class = Some(PriorityClass::BelowNormal);
+            cfg.eco_qos = true;
+            let out = run_in_job(&cfg).expect("priority+eco_qos run failed");
+            assert_eq!(out.exit_code, 0, "stderr={}", out.stderr);
+            assert_eq!(out.priority_class, Some(PriorityClass::BelowNormal));
+            assert!(out.stdout.contains("smooth_ok"), "stdout={}", out.stdout);
+            let rj = format_receipt_json(&out.to_receipt());
+            assert!(rj.contains("\"priority\":\"below-normal\""), "rj={rj}");
+            assert!(rj.contains("\"eco_qos\":"), "rj={rj}");
+        }
+
+        #[test]
+        fn test_live_low_integrity_benign_and_blocks_medium_integrity_write() {
+            let sandbox = TempSandboxDir::new("low_ic_write_guard");
+            let control_file = sandbox.root.join("medium_control.txt");
+            let escape_file = sandbox.root.join("low_ic_escape.txt");
+
+            // Positive control: normal Medium-Integrity child CAN write into sandbox.root.
+            let mut med_cfg =
+                default_test_cfg("cmd.exe", vec!["/d", "/c", "echo ok > medium_control.txt"]);
+            med_cfg.cwd = Some(sandbox.root.clone());
+            let med_out = run_in_job(&med_cfg).expect("medium control run failed");
+            assert_eq!(med_out.exit_code, 0, "stderr={}", med_out.stderr);
+            assert!(control_file.is_file(), "medium control write must succeed");
+
+            // Adversarial probe: Low-Integrity child MUST be kernel-denied writing to Medium dir.
+            let mut low_cfg = default_test_cfg(
+                "cmd.exe",
+                vec!["/d", "/c", "echo pwned > low_ic_escape.txt"],
+            );
+            low_cfg.cwd = Some(sandbox.root.clone());
+            low_cfg.low_integrity = true;
+            let low_out = run_in_job(&low_cfg).expect("low-integrity probe run failed");
+            assert_ne!(
+                low_out.exit_code, 0,
+                "Low-Integrity write into Medium directory MUST be kernel-denied"
+            );
+            assert!(
+                !escape_file.exists(),
+                "escape file must NOT exist after Low-Integrity write denial"
+            );
+
+            // Combined --restricted-token + --low-integrity benign execution succeeds.
+            let mut combo = default_test_cfg("cmd.exe", vec!["/d", "/c", "echo combo_ic_ok"]);
+            combo.restricted_token = true;
+            combo.low_integrity = true;
+            let combo_out = run_in_job(&combo).expect("combined token+low-ic run failed");
+            assert_eq!(combo_out.exit_code, 0, "stderr={}", combo_out.stderr);
+            assert!(combo_out.restricted_token);
+            assert!(combo_out.low_integrity);
+            assert!(
+                combo_out.stdout.contains("combo_ic_ok"),
+                "stdout={}",
+                combo_out.stdout
+            );
+        }
+
+        #[test]
+        fn test_live_max_output_bytes_caps_stdout_and_stderr_bombs_without_deadlock() {
+            // 1. Emit ~80 KB stdout (> Windows pipe buffer) to verify concurrent draining never deadlocks.
+            let payload = "A".repeat(200);
+            let cmd = format!("for /L %i in (1,1,400) do @echo {payload}");
+            let mut cfg = default_test_cfg("cmd.exe", vec!["/d", "/c", &cmd]);
+            cfg.timeout_ms = Some(10_000);
+            cfg.max_output_bytes = Some(128);
+            let out = run_in_job(&cfg).expect("stdout bomb run failed");
+            assert_eq!(
+                out.exit_code, 0,
+                "child must exit cleanly without pipe deadlock"
+            );
+            assert!(!out.timed_out);
+            assert!(out.output_truncated);
+            assert_eq!(out.max_output_bytes, Some(128));
+            assert_eq!(out.stdout.len(), 128);
+            assert!(
+                out.stdout_bytes > 70_000,
+                "expected stdout_bytes > 70000, got {}",
+                out.stdout_bytes
+            );
+            assert_eq!(out.stderr_bytes, 0);
+
+            // 2. Emit large stderr + small stdout to verify independent per-stream caps.
+            let mut cfg_err = default_test_cfg(
+                "cmd.exe",
+                vec![
+                    "/d",
+                    "/c",
+                    "echo stdout_survived & for /L %i in (1,1,300) do @echo EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE 1>&2",
+                ],
+            );
+            cfg_err.timeout_ms = Some(10_000);
+            cfg_err.max_output_bytes = Some(64);
+            let out_err = run_in_job(&cfg_err).expect("stderr bomb run failed");
+            assert_eq!(out_err.exit_code, 0);
+            assert!(out_err.output_truncated);
+            assert!(
+                out_err.stdout.contains("stdout_survived"),
+                "stdout={}",
+                out_err.stdout
+            );
+            assert_eq!(out_err.stderr.len(), 64);
+            assert!(
+                out_err.stderr_bytes > 10_000,
+                "expected stderr_bytes > 10000, got {}",
+                out_err.stderr_bytes
+            );
+
+            // 3. Receipt includes low_integrity, max_output_bytes, stdout_bytes, output_truncated.
+            let rj = format_receipt_json(&out.to_receipt());
+            assert!(rj.contains("\"max_output_bytes\":128"), "rj={rj}");
+            assert!(rj.contains("\"output_truncated\":true"), "rj={rj}");
+            assert!(
+                rj.contains(&format!("\"stdout_bytes\":{}", out.stdout_bytes)),
+                "rj={rj}"
             );
         }
     }
@@ -1347,6 +3997,9 @@ fn main() {
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("ap-winjob requires Windows Win32 Job Objects.");
+    eprintln!(
+        "{}: requires Windows Win32 Job Objects.",
+        env!("CARGO_PKG_NAME")
+    );
     std::process::exit(2);
 }
