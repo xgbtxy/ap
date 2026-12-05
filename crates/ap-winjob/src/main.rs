@@ -1148,6 +1148,7 @@ mod win_impl {
         check_dirs: Vec<PathBuf>,
         sanitize_env: bool,
         clean_env: bool,
+        scrub_secrets: bool,
         keep_env: BTreeSet<String>,
         restricted_token: bool,
         low_integrity: bool,
@@ -1270,6 +1271,7 @@ mod win_impl {
         let mut check_dirs: Vec<PathBuf> = Vec::new();
         let mut sanitize_env = false;
         let mut clean_env = false;
+        let mut scrub_secrets = false;
         let mut keep_env: BTreeSet<String> = BTreeSet::new();
         let mut restricted_token = false;
         let mut low_integrity = false;
@@ -1309,6 +1311,10 @@ mod win_impl {
                 }
                 "--clean-env" => {
                     clean_env = true;
+                    i += 1;
+                }
+                "--scrub-secrets" => {
+                    scrub_secrets = true;
                     i += 1;
                 }
                 "--json" => {
@@ -1498,6 +1504,7 @@ mod win_impl {
             check_dirs,
             sanitize_env,
             clean_env,
+            scrub_secrets,
             keep_env,
             restricted_token,
             low_integrity,
@@ -1617,12 +1624,38 @@ mod win_impl {
         scrubbed_env_count: usize,
     }
 
+    /// Case-insensitive wildcard check mirroring minimal-harness secret scrubbing (`*KEY*`, `*SECRET*`, `*TOKEN*`).
+    fn is_secret_env_name(upper_key: &str) -> bool {
+        upper_key.contains("KEY") || upper_key.contains("SECRET") || upper_key.contains("TOKEN")
+    }
+
     /// Apply ephemeral child environment scrubbing, sanitization, and optional offline blackhole
     /// without mutating parent env.
+    #[cfg(test)]
     fn build_child_env_map(
         base: impl IntoIterator<Item = (String, String)>,
         sanitize: bool,
         clean_env: bool,
+        keep_env: &BTreeSet<String>,
+        no_net: bool,
+        no_loopback: bool,
+    ) -> ChildEnvResult {
+        build_child_env_map_full(
+            base,
+            sanitize,
+            clean_env,
+            false,
+            keep_env,
+            no_net,
+            no_loopback,
+        )
+    }
+
+    fn build_child_env_map_full(
+        base: impl IntoIterator<Item = (String, String)>,
+        sanitize: bool,
+        clean_env: bool,
+        scrub_secrets: bool,
         keep_env: &BTreeSet<String>,
         no_net: bool,
         no_loopback: bool,
@@ -1637,6 +1670,19 @@ mod win_impl {
         if clean_env {
             for &key in CLEAN_ENV_SCRUB_KEYS {
                 if !keep_env.contains(key) && map.remove(key).is_some() {
+                    scrubbed_env_count += 1;
+                }
+            }
+        }
+
+        if scrub_secrets {
+            let secret_keys: Vec<String> = map
+                .keys()
+                .filter(|k| is_secret_env_name(k) && !keep_env.contains(k.as_str()))
+                .cloned()
+                .collect();
+            for key in secret_keys {
+                if map.remove(&key).is_some() {
                     scrubbed_env_count += 1;
                 }
             }
@@ -1997,10 +2043,11 @@ mod win_impl {
         };
         let mut cmd_wide = to_wide_nul(OsStr::new(&cmd_line_str));
 
-        let env_res = build_child_env_map(
+        let env_res = build_child_env_map_full(
             base_env,
             cfg.sanitize_env,
             cfg.clean_env,
+            cfg.scrub_secrets,
             &cfg.keep_env,
             cfg.no_net,
             cfg.no_loopback,
@@ -2451,6 +2498,7 @@ mod win_impl {
              \x20 --no-reparse-cwd           Fail-closed (exit 126) if any component of CWD is an NTFS reparse point\n\
              \x20 --check-dir <path>         Additional directory path to guard against reparse points (repeatable)\n\
              \x20 --clean-env                Scrub injection & secret env vars from child unless whitelisted via --keep-env\n\
+             \x20 --scrub-secrets            Wildcard-scrub *KEY*/*SECRET*/*TOKEN* env vars from child (honors --keep-env)\n\
              \x20 --keep-env <KEY>           Whitelist an env var from scrubbing (repeatable or comma-separated)\n\
              \x20 --sanitize-env             Scrub NODE_OPTIONS/ELECTRON_RUN_AS_NODE, enforce PYTHONUTF8=1 & loopback NO_PROXY\n\
              \x20 --restricted-token         Run child under CreateRestrictedToken(DISABLE_MAX_PRIVILEGE) (fail-closed)\n\
@@ -2603,6 +2651,7 @@ mod win_impl {
                 check_dirs: Vec::new(),
                 sanitize_env: false,
                 clean_env: false,
+                scrub_secrets: false,
                 keep_env: BTreeSet::new(),
                 restricted_token: false,
                 low_integrity: false,
@@ -2661,6 +2710,7 @@ mod win_impl {
                     check_dirs: Vec::new(),
                     sanitize_env: true,
                     clean_env: false,
+                    scrub_secrets: false,
                     keep_env: BTreeSet::new(),
                     restricted_token: false,
                     low_integrity: false,
@@ -2753,6 +2803,7 @@ mod win_impl {
                     check_dirs: vec![PathBuf::from("dir_a"), PathBuf::from("dir_b")],
                     sanitize_env: false,
                     clean_env: true,
+                    scrub_secrets: false,
                     keep_env: expected_keep,
                     restricted_token: false,
                     low_integrity: false,
@@ -3686,8 +3737,17 @@ mod win_impl {
             assert!(curl_path.is_file(), "expected Windows inbox curl.exe");
             let mut cfg = default_test_cfg(
                 "curl.exe",
-                vec!["-v", "-sS", "--max-time", "3", "http://example.com"],
+                vec![
+                    "-v",
+                    "-sS",
+                    "--connect-timeout",
+                    "2",
+                    "--max-time",
+                    "3",
+                    "http://example.com",
+                ],
             );
+            cfg.timeout_ms = Some(10_000);
             cfg.no_net = true;
             let out = run_in_job(&cfg).expect("curl --no-net run failed");
             assert_ne!(out.exit_code, 0, "external HTTP must fail under --no-net");
@@ -3696,6 +3756,56 @@ mod win_impl {
                 "expected proxy blackhole 127.0.0.1:9 in curl stderr, got: {}",
                 out.stderr
             );
+        }
+
+        #[test]
+        fn test_scrub_secrets_wildcard_drops_provider_keys_and_honors_keep_env() {
+            let base = vec![
+                ("PATH".into(), r"C:\Windows\System32".into()),
+                ("DEEPSEEK_API_KEY".into(), "sk-ds-fake".into()),
+                ("NEBIUS_API_KEY".into(), "sk-neb-fake".into()),
+                ("CUSTOM_CLIENT_SECRET".into(), "sec-fake".into()),
+                ("SESSION_TOKEN".into(), "tok-fake".into()),
+                ("lowercase_api_key".into(), "low-fake".into()),
+                ("KEEP_ME_KEY".into(), "allowed".into()),
+                ("SAFE_VAR".into(), "visible".into()),
+            ];
+            let mut keep = BTreeSet::new();
+            keep.insert("KEEP_ME_KEY".into());
+
+            let res = build_child_env_map_full(base.clone(), false, false, true, &keep, false, false);
+            assert_eq!(res.scrubbed_env_count, 5);
+            assert!(!res.map.contains_key("DEEPSEEK_API_KEY"));
+            assert!(!res.map.contains_key("NEBIUS_API_KEY"));
+            assert!(!res.map.contains_key("CUSTOM_CLIENT_SECRET"));
+            assert!(!res.map.contains_key("SESSION_TOKEN"));
+            assert!(!res.map.contains_key("LOWERCASE_API_KEY"));
+            assert_eq!(res.map.get("KEEP_ME_KEY").map(|(_, v)| v.as_str()), Some("allowed"));
+            assert_eq!(res.map.get("SAFE_VAR").map(|(_, v)| v.as_str()), Some("visible"));
+
+            // Combined --clean-env + --scrub-secrets must not double-count shared keys
+            let comb = build_child_env_map_full(base, false, true, true, &keep, false, false);
+            assert_eq!(comb.scrubbed_env_count, 5);
+
+            // Live child spawn proves DEEPSEEK_API_KEY is absent from child env while SAFE_VAR stays
+            let mut live_env: Vec<(String, String)> = env::vars().collect();
+            live_env.push(("DEEPSEEK_API_KEY".into(), "sk-live-secret".into()));
+            live_env.push(("CLOUD_PROVIDER_SECRET".into(), "sec-live".into()));
+            live_env.push(("SAFE_SCRUB_TEST".into(), "kept-ok".into()));
+            let mut cfg = default_test_cfg(
+                "cmd.exe",
+                vec![
+                    "/c",
+                    "echo DS=%DEEPSEEK_API_KEY% SEC=%CLOUD_PROVIDER_SECRET% SAFE=%SAFE_SCRUB_TEST%",
+                ],
+            );
+            cfg.scrub_secrets = true;
+            let out = run_in_job_with_env(&cfg, live_env).expect("live --scrub-secrets run failed");
+            assert_eq!(out.exit_code, 0, "stderr={}", out.stderr);
+            assert!(out.scrubbed_env_count >= 2);
+            assert!(!out.stdout.contains("sk-live-secret"), "stdout={}", out.stdout);
+            assert!(!out.stdout.contains("sec-live"), "stdout={}", out.stdout);
+            assert!(out.stdout.contains("SAFE=kept-ok"), "stdout={}", out.stdout);
         }
 
         #[test]

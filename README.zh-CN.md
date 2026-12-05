@@ -74,6 +74,7 @@ curl -fsSL https://raw.githubusercontent.com/xgbtxy/ap/main/install.sh | sh
 - **通用能力底座放最底层**：把文件/Office/二进制/归档直读、Tree-sitter 语义搜索与安全改码、Shell/编码护盾、SQLite 查询及无头浏览器/接口门禁沉淀在零依赖纯 Rust 内核里，所有宿主通过统一 CLI 与 `ap mcp` 无差别复用。
 - **由各家 Harness 与模型真实过程日志驱动演进**：通过离线零隐私 `ap audit --maintainer` 持续观察不同框架（`Claude Code`、`Codex`、`Pi`、`OpenCode`、`Cursor`、`Gemini CLI`、`Antigravity`、`Grok` 等）与不同模型档位的真实过程摩擦，共性痛点反哺通用底座，个性痛点精准归类。
 - **「通用 `ap` + 特定模型/框架按需适配」组合使用**：用户只启用自己当前宿主与模型所需的薄适配（如 `ap init -a <harness>`、`ap pi patch` 或 `--profile deferred`），未使用的框架和模型零 Token 税、零运行时负担，也可随上游模型/框架升级随时安全退场。
+- **极简 / Freehand 式 Agent 框架在 Windows 与 Linux 上的原生 CLI 过滤与进程笼**：专为拒绝 MCP Schema 前缀膨胀的极简运行时而生——为顶级主脑提供零前缀开销的原生观测与编辑原语（`ap sieve` 磁盘过滤、`ap read --symbol`/`--hashline`、`ap splice`），并以 `ap-winjob` 补齐 Windows 原生进程组超时强杀与 `--scrub-secrets`（`*KEY*`/`*SECRET*`/`*TOKEN*` 环境变量剥离）短板。
 
 ---
 

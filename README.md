@@ -75,6 +75,7 @@ When we audited **101,108 real tool calls** and raw `<thinking>` traces across c
 - **Universal Core First**: Keep durable physical primitives—reading/searching code, docs, binaries &amp; archives, Tree-sitter AST navigation &amp; safe patching, OS/shell quoting recovery, SQLite SQL, and browser/API verification—inside one dependency-free Rust core usable everywhere via CLI and `37` typed `ap mcp` tools.
 - **Driven by Multi-Harness &amp; Multi-Model Reality**: Prioritize work from empirical execution friction logs across real harnesses (`Claude Code`, `Codex`, `Pi`, `OpenCode`, `Cursor`, `Gemini CLI`, `Antigravity`, `Grok`, etc.) and model tiers via offline, zero-PII `ap audit --maintainer` rather than speculative prompting.
 - **Composed On Demand**: End users run **Universal `ap` + only the adapters for their chosen harness and model** (e.g., `ap init -a <harness>`, `ap pi patch`, or `--profile deferred`), incurring zero token or runtime tax for unused frameworks and allowing adapters to retire cleanly as upstream hosts or models evolve.
+- **Native CLI Layer for Minimal / Freehand-Style Harnesses (Windows &amp; Linux)**: Built for minimalist agent loops that deliberately avoid MCP tool-schema bloat—giving frontier models zero-prefix CLI observation &amp; editing primitives (`ap sieve` disk-filtering, `ap read --symbol`/`--hashline`, `ap splice`) alongside `ap-winjob` native Windows process-group timeout/kill and `--scrub-secrets` (`*KEY*`/`*SECRET*`/`*TOKEN*`) parity.
 
 ---
 
