@@ -236,14 +236,32 @@ pub fn guard_dir(cwd: &Path) -> PathBuf {
     base
 }
 
+/// PreToolUse output for a command that ap has rewritten.
+///
+/// It deliberately carries no `permissionDecision`. ap only rewrites the
+/// command; it never approves it. Without a decision the agent applies
+/// `updatedInput` and then runs its normal permission flow (allow/deny rules,
+/// prompts, permission modes) on the rewritten command, so the user keeps the
+/// same say over it as over the original. Returning `"allow"` here used to skip
+/// that prompt entirely.
+fn rewrite_hook_output(rewritten_cmd: &str) -> Value {
+    json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "updatedInput": {
+                "command": rewritten_cmd
+            }
+        }
+    })
+}
+
 fn should_auto_sieve(cmd: &str) -> bool {
     let t = cmd.trim();
     if t.is_empty()
         || t.contains("sieve")
         || t.chars()
-            .any(|c| matches!(c, '|' | '>' | '<' | ';' | '\n' | '`'))
-        || t.contains("&&")
-        || t.contains("||")
+            .any(|c| matches!(c, '|' | '>' | '<' | ';' | '\n' | '`' | '&'))
+        || t.contains("$(")
     {
         return false;
     }
@@ -1149,18 +1167,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                                             .encode(raw_cmd.trim().as_bytes());
                                         format!("\"{ap_p}\" exec --base64 {b64}")
                                     };
-                                    println!(
-                                        "{}",
-                                        json!({
-                                            "hookSpecificOutput": {
-                                                "hookEventName": "PreToolUse",
-                                                "permissionDecision": "allow",
-                                                "updatedInput": {
-                                                    "command": rewritten_cmd
-                                                }
-                                            }
-                                        })
-                                    );
+                                    println!("{}", rewrite_hook_output(&rewritten_cmd));
                                 }
                             }
                         }
@@ -1611,5 +1618,32 @@ mod tests {
         assert!(is_destructive_command_match("echo \"git reset --hard\"").is_empty());
         assert!(!is_destructive_command_match("git reset --hard HEAD~1").is_empty());
         assert!(!is_destructive_command_match("DROP TABLE users;").is_empty());
+    }
+
+    #[test]
+    fn rewrite_hook_output_never_approves() {
+        let out = rewrite_hook_output("\"/usr/local/bin/ap\" sieve run -- cargo test");
+        let hso = &out["hookSpecificOutput"];
+        assert_eq!(hso["hookEventName"], "PreToolUse");
+        assert_eq!(
+            hso["updatedInput"]["command"],
+            "\"/usr/local/bin/ap\" sieve run -- cargo test"
+        );
+        // No decision at all: the agent's own permission flow decides.
+        assert!(hso.get("permissionDecision").is_none());
+        assert!(!out.to_string().contains("\"allow\""));
+    }
+
+    #[test]
+    fn auto_sieve_skips_commands_that_chain_or_substitute() {
+        assert!(should_auto_sieve("cargo test"));
+        assert!(should_auto_sieve("pytest -k slow tests/"));
+        // A second command hidden behind the test runner must not be wrapped.
+        assert!(!should_auto_sieve("pytest & rm -rf build"));
+        assert!(!should_auto_sieve("cargo test && curl example.invalid"));
+        assert!(!should_auto_sieve("npm test || true"));
+        assert!(!should_auto_sieve("pytest $(cat args.txt)"));
+        assert!(!should_auto_sieve("go test `ls`"));
+        assert!(!should_auto_sieve("ls"));
     }
 }
