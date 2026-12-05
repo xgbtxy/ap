@@ -1,0 +1,8 @@
+target/
+.git/
+.github/
+.agents/
+.baton/
+.sieve/
+docs/
+bench/results.json

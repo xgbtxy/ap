@@ -23,6 +23,10 @@
 
 **固定版本、可校验（推荐）：**
 - **官方 MCP Registry：** `io.github.xgbtxy/ap`（[搜索](https://registry.modelcontextprotocol.io/v0/servers?search=io.github.xgbtxy/ap)）—— 五平台 `.mcpb` 包，SHA-256 已固化在 `server.json`。
+- **Docker MCP：** 根目录 `glama.json` + `Dockerfile`（CI 验证 stdio 握手，37 个工具）：
+  ```bash
+  docker build -t ap-mcp . && docker run -i --rm -v "$PWD:/workspace:ro" ap-mcp
+  ```
 - **Cargo：** `cargo install --git https://github.com/xgbtxy/ap --tag v2.96.2 --locked`
 - **发布二进制 + 校验和：** 从 [v2.96.2](https://github.com/xgbtxy/ap/releases/tag/v2.96.2) 下载，对照 `SHA256SUMS` 校验（`sha256sum -c SHA256SUMS --ignore-missing`，Windows 用 `Get-FileHash -Algorithm SHA256`）。
 - **Antigravity：** 复制自包含 [`plugin/`](./plugin/plugin.json) 包并运行 `plugin/install.ps1` / `plugin/install.sh`。

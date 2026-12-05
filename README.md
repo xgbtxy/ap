@@ -23,6 +23,10 @@ No `Python`, no `Node`, no `Playwright`, no `Docker`, and **zero new commands to
 
 **Pinned & verifiable (recommended):**
 - **Official MCP Registry:** `io.github.xgbtxy/ap` ([search](https://registry.modelcontextprotocol.io/v0/servers?search=io.github.xgbtxy/ap)) — five cross-platform `.mcpb` bundles with SHA-256 pinned in `server.json`.
+- **Docker MCP:** `glama.json` + root `Dockerfile` (CI-verified stdio handshake, 37 tools):
+  ```bash
+  docker build -t ap-mcp . && docker run -i --rm -v "$PWD:/workspace:ro" ap-mcp
+  ```
 - **Cargo:** `cargo install --git https://github.com/xgbtxy/ap --tag v2.96.2 --locked`
 - **Release binary + checksum:** download from [v2.96.2](https://github.com/xgbtxy/ap/releases/tag/v2.96.2), then verify against `SHA256SUMS` (`sha256sum -c SHA256SUMS --ignore-missing`, or `Get-FileHash -Algorithm SHA256` on Windows).
 - **Antigravity:** copy the self-contained [`plugin/`](./plugin/plugin.json) bundle and run `plugin/install.ps1` / `plugin/install.sh`.

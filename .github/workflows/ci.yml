@@ -33,3 +33,28 @@ jobs:
           ./target/release/ap doctor
           ./target/release/ap bench --out bench/results.json
         shell: bash
+
+  docker-mcp-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t ap-mcp:smoke .
+      - name: MCP stdio handshake
+        shell: bash
+        run: |
+          printf '%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}' \
+            '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+            | docker run -i --rm ap-mcp:smoke > out.jsonl
+          python3 - <<'PY'
+          import json
+          lines = [l for l in open("out.jsonl").read().splitlines() if l.strip()]
+          msgs = [json.loads(l) for l in lines]  # raises on any non-JSON stdout noise
+          name = next(m["result"]["serverInfo"]["name"] for m in msgs if m.get("id") == 1)
+          tools = next(m["result"]["tools"] for m in msgs if m.get("id") == 2)
+          print(f"server={name} tools={len(tools)}")
+          assert name
+          assert len(tools) >= 35, len(tools)
+          PY
