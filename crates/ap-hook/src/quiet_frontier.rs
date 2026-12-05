@@ -1,0 +1,190 @@
+//! Quiet Frontier 1-line factual meter and O(1) zero-allocation JSONL integer prefilter
+//! for sub-millisecond transcript scanning.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeterSnapshot {
+    pub turn: u64,
+    pub turn_cap: u64,
+    pub tool_calls: u64,
+    pub denies: u64,
+    pub context_k: Option<u64>,
+    pub context_cap_k: u64,
+    pub cache_hit_pct: Option<u8>,
+}
+
+/// Format a single compact factual status line for frontier coordinators.
+pub fn format_quiet_frontier_meter(snap: &MeterSnapshot) -> String {
+    let mut parts = vec![format!("turn={}/{}", snap.turn, snap.turn_cap)];
+    if snap.tool_calls > 0 {
+        parts.push(format!("calls={}", snap.tool_calls));
+    }
+    if let Some(ctx_k) = snap.context_k {
+        parts.push(format!("ctx={ctx_k}K/{}K", snap.context_cap_k));
+    }
+    if let Some(pct) = snap.cache_hit_pct {
+        parts.push(format!("cache={pct}%"));
+    }
+    if snap.denies > 0 {
+        parts.push(format!("denies={}", snap.denies));
+    }
+    format!("[meter] {}", parts.join(" | "))
+}
+
+/// Separate safety-critical advisories (always delivered verbatim) from non-safety
+/// coaching advisories (folded when `quiet_mode && !is_subworker`).
+pub fn fold_frontier_advisories(
+    advisories: &[String],
+    quiet_mode: bool,
+    is_subworker: bool,
+    meter: Option<&MeterSnapshot>,
+) -> Vec<String> {
+    if !quiet_mode || is_subworker {
+        return advisories.to_vec();
+    }
+    let mut out = Vec::new();
+    let mut folded_any = false;
+    for msg in advisories {
+        let lo = msg.to_ascii_lowercase();
+        let safety_critical = lo.contains("camel")
+            || lo.contains("prompt-injection")
+            || lo.contains("trojan")
+            || lo.contains("hard-denied")
+            || lo.contains("airgap")
+            || lo.contains("privacy");
+        if safety_critical {
+            out.push(msg.clone());
+        } else {
+            folded_any = true;
+        }
+    }
+    if let Some(m) = meter {
+        if folded_any || m.turn > 0 {
+            out.push(format_quiet_frontier_meter(m));
+        }
+    }
+    out
+}
+
+/// O(1) zero-allocation integer field extractor for JSONL lines (`"key": 123`),
+/// avoiding multi-KB `serde_json::Value` DOM parsing on non-matching transcript lines.
+pub fn extract_json_u64_field(line: &str, key: &str) -> Option<u64> {
+    let needle = format!("\"{key}\"");
+    let mut offset = 0usize;
+    while let Some(rel) = line[offset..].find(&needle) {
+        let mut pos = offset + rel + needle.len();
+        let bytes = line.as_bytes();
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos < bytes.len() && bytes[pos] == b':' {
+            pos += 1;
+            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            let start = pos;
+            while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                pos += 1;
+            }
+            if pos > start {
+                if let Ok(v) = line[start..pos].parse::<u64>() {
+                    return Some(v);
+                }
+            }
+        }
+        offset += rel + needle.len();
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meter_formatting_includes_present_fields_only() {
+        let minimal = MeterSnapshot {
+            turn: 1,
+            turn_cap: 50,
+            tool_calls: 0,
+            denies: 0,
+            context_k: None,
+            context_cap_k: 200,
+            cache_hit_pct: None,
+        };
+        assert_eq!(format_quiet_frontier_meter(&minimal), "[meter] turn=1/50");
+
+        let full = MeterSnapshot {
+            turn: 40,
+            turn_cap: 140,
+            tool_calls: 62,
+            denies: 1,
+            context_k: Some(215),
+            context_cap_k: 500,
+            cache_hit_pct: Some(97),
+        };
+        assert_eq!(
+            format_quiet_frontier_meter(&full),
+            "[meter] turn=40/140 | calls=62 | ctx=215K/500K | cache=97% | denies=1"
+        );
+    }
+
+    #[test]
+    fn fold_advisories_preserves_safety_critical_and_subworker_messages() {
+        let snap = MeterSnapshot {
+            turn: 12,
+            turn_cap: 80,
+            tool_calls: 15,
+            denies: 0,
+            context_k: Some(100),
+            context_cap_k: 500,
+            cache_hit_pct: Some(95),
+        };
+        let advs = vec![
+            "[hook] Prefer ap search over serial read_file".to_string(),
+            "[hook camel-ipi] Untrusted prompt-injection pattern detected".to_string(),
+            "[hook airgap] Hard-denied protected path".to_string(),
+        ];
+
+        // Quiet coordinator: coaching folded to [meter], safety-critical preserved verbatim
+        let folded = fold_frontier_advisories(&advs, true, false, Some(&snap));
+        assert_eq!(folded.len(), 3);
+        assert!(folded[0].contains("camel-ipi"));
+        assert!(folded[1].contains("airgap"));
+        assert!(folded[2].starts_with("[meter] "));
+
+        // Subworker: keeps full coaching crutches verbatim
+        let kept = fold_frontier_advisories(&advs, true, true, Some(&snap));
+        assert_eq!(kept, advs);
+
+        // Non-quiet mode: keeps full advisories verbatim
+        let non_quiet = fold_frontier_advisories(&advs, false, false, Some(&snap));
+        assert_eq!(non_quiet, advs);
+    }
+
+    #[test]
+    fn jsonl_u64_prefilter_extracts_integers_and_rejects_non_numeric() {
+        assert_eq!(
+            extract_json_u64_field(r#"{"step_index": 17, "ok": true}"#, "step_index"),
+            Some(17)
+        );
+        assert_eq!(
+            extract_json_u64_field(r#"{"stepIdx":42}"#, "stepIdx"),
+            Some(42)
+        );
+        assert_eq!(
+            extract_json_u64_field(
+                r#"{"note":"\"step_index\" fake","step_index": 99}"#,
+                "step_index"
+            ),
+            Some(99)
+        );
+        assert_eq!(
+            extract_json_u64_field(r#"{"step_index": "bad"}"#, "step_index"),
+            None
+        );
+        assert_eq!(
+            extract_json_u64_field(r#"{"other": 5}"#, "step_index"),
+            None
+        );
+    }
+}

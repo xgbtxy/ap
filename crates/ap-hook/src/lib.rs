@@ -1,10 +1,13 @@
 pub mod camel_ipi;
+pub mod canonical_path_shield;
 pub mod command_healer;
 pub mod error_classifier;
 pub mod file_lease;
 pub mod policy_loader;
+pub mod quiet_frontier;
 
 pub use camel_ipi::{detect_camel_ipi, quarantine_advisory, SCAN_MAX_BYTES};
+pub use canonical_path_shield::{expand_canonical_candidates, resolve_canonical_path_with_tail};
 pub use command_healer::{
     encode_base64, heal_command, heal_curl_local_noproxy, heal_pwsh_python_c_b64, heal_python_utf8,
 };
@@ -22,4 +25,7 @@ pub use policy_loader::{
     compile_policy, default_policy_path, expand_tilde_prefix, load_policy_from_path_fail_open,
     normalize_pattern, resolve_policy_path, validate_policy_file, ActivePolicy, PolicyFile,
     PolicyHooks, PolicyIsolation, DEFAULT_TELEMETRY_ROTATE_BYTES, SUPPORTED_SCHEMA_VERSION,
+};
+pub use quiet_frontier::{
+    extract_json_u64_field, fold_frontier_advisories, format_quiet_frontier_meter, MeterSnapshot,
 };

@@ -33,6 +33,8 @@ curl -fsSL https://raw.githubusercontent.com/xgbtxy/ap/main/install.sh | sh
 
 > **Prefer direct download?** Grab the standalone binary (**[Windows x64 `.zip`](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-pc-windows-msvc.zip)** · **[macOS Apple Silicon](https://github.com/xgbtxy/ap/releases/latest/download/ap-aarch64-apple-darwin.tar.gz)** · **[macOS Intel](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-apple-darwin.tar.gz)** · **[Linux x64](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-unknown-linux-musl.tar.gz)** · **[Linux ARM64](https://github.com/xgbtxy/ap/releases/latest/download/ap-aarch64-unknown-linux-gnu.tar.gz)**) and run `ap init`. Remove cleanly anytime via `ap uninstall`.
 
+> **v2.95.0 Windows Agent Kit:** One-command Windows setup & health audit via [`scripts/install-windows-agent-kit.ps1`](./scripts/install-windows-agent-kit.ps1), `ap-winjob` Low Memory/I/O Priority (`--io-low`) + EcoQoS process cage, `ap-hook` `quiet_frontier` 1-line coordinator meter & `canonical_path_shield` NTFS junction/symlink resolution. See [Windows Agent Kit Benchmarks](./docs/WINDOWS_AGENT_KIT_BENCH.md).
+
 ---
 
 ## Why We Built `ap`: Fixing Where AI `<thinking>` Derails
