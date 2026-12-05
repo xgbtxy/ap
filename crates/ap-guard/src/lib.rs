@@ -260,8 +260,10 @@ fn should_auto_sieve(cmd: &str) -> bool {
     if t.is_empty()
         || t.contains("sieve")
         || t.chars()
-            .any(|c| matches!(c, '|' | '>' | '<' | ';' | '\n' | '`' | '&'))
+            .any(|c| matches!(c, '|' | '>' | '<' | ';' | '\n' | '`' | '&' | '\r'))
         || t.contains("$(")
+        || t.contains("${")
+        || t.ends_with('\\')
     {
         return false;
     }
@@ -1644,6 +1646,9 @@ mod tests {
         assert!(!should_auto_sieve("npm test || true"));
         assert!(!should_auto_sieve("pytest $(cat args.txt)"));
         assert!(!should_auto_sieve("go test `ls`"));
+        assert!(!should_auto_sieve("pytest\r -x"));
+        assert!(!should_auto_sieve("pytest ${ARGS}"));
+        assert!(!should_auto_sieve("cargo test \\"));
         assert!(!should_auto_sieve("ls"));
     }
 }
