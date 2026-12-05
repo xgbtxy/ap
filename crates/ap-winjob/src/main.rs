@@ -3773,15 +3773,22 @@ mod win_impl {
             let mut keep = BTreeSet::new();
             keep.insert("KEEP_ME_KEY".into());
 
-            let res = build_child_env_map_full(base.clone(), false, false, true, &keep, false, false);
+            let res =
+                build_child_env_map_full(base.clone(), false, false, true, &keep, false, false);
             assert_eq!(res.scrubbed_env_count, 5);
             assert!(!res.map.contains_key("DEEPSEEK_API_KEY"));
             assert!(!res.map.contains_key("NEBIUS_API_KEY"));
             assert!(!res.map.contains_key("CUSTOM_CLIENT_SECRET"));
             assert!(!res.map.contains_key("SESSION_TOKEN"));
             assert!(!res.map.contains_key("LOWERCASE_API_KEY"));
-            assert_eq!(res.map.get("KEEP_ME_KEY").map(|(_, v)| v.as_str()), Some("allowed"));
-            assert_eq!(res.map.get("SAFE_VAR").map(|(_, v)| v.as_str()), Some("visible"));
+            assert_eq!(
+                res.map.get("KEEP_ME_KEY").map(|(_, v)| v.as_str()),
+                Some("allowed")
+            );
+            assert_eq!(
+                res.map.get("SAFE_VAR").map(|(_, v)| v.as_str()),
+                Some("visible")
+            );
 
             // Combined --clean-env + --scrub-secrets must not double-count shared keys
             let comb = build_child_env_map_full(base, false, true, true, &keep, false, false);
@@ -3803,7 +3810,11 @@ mod win_impl {
             let out = run_in_job_with_env(&cfg, live_env).expect("live --scrub-secrets run failed");
             assert_eq!(out.exit_code, 0, "stderr={}", out.stderr);
             assert!(out.scrubbed_env_count >= 2);
-            assert!(!out.stdout.contains("sk-live-secret"), "stdout={}", out.stdout);
+            assert!(
+                !out.stdout.contains("sk-live-secret"),
+                "stdout={}",
+                out.stdout
+            );
             assert!(!out.stdout.contains("sec-live"), "stdout={}", out.stdout);
             assert!(out.stdout.contains("SAFE=kept-ok"), "stdout={}", out.stdout);
         }
