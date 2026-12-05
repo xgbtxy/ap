@@ -83,15 +83,24 @@ jobs:
     needs: build-binaries
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
+      - name: Build real .mcpb bundles
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          bash scripts/make-mcpb.sh "${TAG#v}"
       - name: Generate SHA256SUMS
         run: |
           cd artifacts
           sha256sum ap-* > SHA256SUMS
           cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-sha256sums
+          path: artifacts/SHA256SUMS
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -100,3 +109,74 @@ jobs:
           files: |
             artifacts/ap-*
             artifacts/SHA256SUMS
+
+  publish-mcp-registry:
+    needs: publish-release
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      PUBLISHER_VERSION: v1.8.21
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-sha256sums
+          path: sums
+      - name: Update server.json from release
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          python3 - "$TAG" <<'PY'
+          import json, sys
+          tag = sys.argv[1]
+          ver = tag.lstrip("v")
+          sums = {}
+          for line in open("sums/SHA256SUMS"):
+              h, n = line.split()
+              sums[n.lstrip("*")] = h
+          d = json.load(open("server.json"))
+          d["version"] = ver
+          for p in d["packages"]:
+              name = p["identifier"].rsplit("/", 1)[1]
+              p["identifier"] = f"https://github.com/xgbtxy/ap/releases/download/{tag}/{name}"
+              p["version"] = ver
+              p["fileSha256"] = sums[name]
+          json.dump(d, open("server.json", "w"), indent=2)
+          print(json.dumps(d, indent=2))
+          PY
+      - name: Wait for release assets
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          for p in windows-x64 darwin-arm64 darwin-x64 linux-x64 linux-arm64; do
+            url="https://github.com/xgbtxy/ap/releases/download/${TAG}/ap-mcp-${p}.mcpb"
+            for i in $(seq 1 20); do
+              code=$(curl -s -o /dev/null -w '%{http_code}' -IL "$url" || true)
+              [ "$code" = "200" ] && break
+              sleep 3
+            done
+            echo "$p -> $code"
+            [ "$code" = "200" ]
+          done
+      - uses: sigstore/cosign-installer@v3.8.2
+      - name: Install verified mcp-publisher
+        run: |
+          base="https://github.com/modelcontextprotocol/registry/releases/download/${PUBLISHER_VERSION}"
+          f="mcp-publisher_linux_amd64.tar.gz"
+          curl -fsSL -O "$base/$f"
+          curl -fsSL -O "$base/$f.sigstore.json"
+          cosign verify-blob "$f" \
+            --bundle "$f.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
+          tar xzf "$f" mcp-publisher
+      - name: Validate, login (OIDC) and publish
+        run: |
+          ./mcp-publisher validate
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish
+      - name: Verify live listing
+        run: |
+          sleep 3
+          curl -fsSL "https://registry.modelcontextprotocol.io/v0/servers?search=io.github.xgbtxy/ap" | tee out.json
+          grep -q "io.github.xgbtxy/ap" out.json

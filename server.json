@@ -1,0 +1,59 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.xgbtxy/ap",
+  "title": "Agent Primitives (ap)",
+  "description": "Pure-Rust 37-tool MCP server & CLI: AST read/edit, FTS5 log sieve, headless CDP & Win32 sandbox.",
+  "repository": {
+    "url": "https://github.com/xgbtxy/ap",
+    "source": "github"
+  },
+  "websiteUrl": "https://github.com/xgbtxy/ap",
+  "version": "2.96.2",
+  "packages": [
+    {
+      "registryType": "mcpb",
+      "identifier": "https://github.com/xgbtxy/ap/releases/download/v2.96.2/ap-mcp-windows-x64.mcpb",
+      "version": "2.96.2",
+      "fileSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "transport": {
+        "type": "stdio"
+      }
+    },
+    {
+      "registryType": "mcpb",
+      "identifier": "https://github.com/xgbtxy/ap/releases/download/v2.96.2/ap-mcp-darwin-arm64.mcpb",
+      "version": "2.96.2",
+      "fileSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "transport": {
+        "type": "stdio"
+      }
+    },
+    {
+      "registryType": "mcpb",
+      "identifier": "https://github.com/xgbtxy/ap/releases/download/v2.96.2/ap-mcp-darwin-x64.mcpb",
+      "version": "2.96.2",
+      "fileSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "transport": {
+        "type": "stdio"
+      }
+    },
+    {
+      "registryType": "mcpb",
+      "identifier": "https://github.com/xgbtxy/ap/releases/download/v2.96.2/ap-mcp-linux-x64.mcpb",
+      "version": "2.96.2",
+      "fileSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "transport": {
+        "type": "stdio"
+      }
+    },
+    {
+      "registryType": "mcpb",
+      "identifier": "https://github.com/xgbtxy/ap/releases/download/v2.96.2/ap-mcp-linux-arm64.mcpb",
+      "version": "2.96.2",
+      "fileSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

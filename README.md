@@ -1,7 +1,7 @@
 <div align="center">
   <img src="./assets/logo.svg" width="60" height="60" alt="ap logo" />
   <h1>ap</h1>
-  <p><strong>Make AI coding &amp; desktop agents 2x faster &amp; rock-solid on Windows &amp; macOS — by fixing where LLM <code>&lt;thinking&gt;</code> trips over reading files, running commands, editing, and verifying.</strong></p>
+  <p><strong>Install AI-agent superpowers in one command: 37 MCP tools that make coding &amp; desktop agents 2x faster and rock-solid on Windows &amp; macOS.</strong></p>
   <p>
     <a href="https://github.com/xgbtxy/ap/actions/workflows/ci.yml"><img src="https://github.com/xgbtxy/ap/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <a href="https://github.com/xgbtxy/ap/releases/latest"><img src="https://img.shields.io/github/v/release/xgbtxy/ap?color=22c55e&label=download" alt="Latest Release" /></a>
@@ -21,6 +21,14 @@
 
 No `Python`, no `Node`, no `Playwright`, no `Docker`, and **zero new commands to memorize**. One line installs the native `ap` binary and automatically wires your AI Desktop Assistants, IDEs &amp; CLIs (`Claude Desktop`, `OpenClaw`, `Hermes`, `Cursor`, `Windsurf`, `VS Code`, `Claude Code`, `Codex`, `OpenCode`, `Gemini CLI`, `Qwen Code`, `Pi`, `Goose`, `Antigravity`, `Grok`):
 
+**Pinned & verifiable (recommended):**
+- **Official MCP Registry:** `io.github.xgbtxy/ap` ([search](https://registry.modelcontextprotocol.io/v0/servers?search=io.github.xgbtxy/ap)) — five cross-platform `.mcpb` bundles with SHA-256 pinned in `server.json`.
+- **Cargo:** `cargo install --git https://github.com/xgbtxy/ap --tag v2.96.2 --locked`
+- **Release binary + checksum:** download from [v2.96.2](https://github.com/xgbtxy/ap/releases/tag/v2.96.2), then verify against `SHA256SUMS` (`sha256sum -c SHA256SUMS --ignore-missing`, or `Get-FileHash -Algorithm SHA256` on Windows).
+- **Antigravity:** copy the self-contained [`plugin/`](./plugin/plugin.json) bundle and run `plugin/install.ps1` / `plugin/install.sh`.
+
+**Quick one-liner (tracks `main`, unpinned):**
+
 **Windows (PowerShell):**
 ```powershell
 curl.exe -fsSL https://raw.githubusercontent.com/xgbtxy/ap/main/install.ps1 | iex
@@ -33,7 +41,7 @@ curl -fsSL https://raw.githubusercontent.com/xgbtxy/ap/main/install.sh | sh
 
 > **Prefer direct download?** Grab the standalone binary (**[Windows x64 `.zip`](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-pc-windows-msvc.zip)** · **[macOS Apple Silicon](https://github.com/xgbtxy/ap/releases/latest/download/ap-aarch64-apple-darwin.tar.gz)** · **[macOS Intel](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-apple-darwin.tar.gz)** · **[Linux x64](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-unknown-linux-musl.tar.gz)** · **[Linux ARM64](https://github.com/xgbtxy/ap/releases/latest/download/ap-aarch64-unknown-linux-gnu.tar.gz)**) and run `ap init`. Remove cleanly anytime via `ap uninstall`.
 
-> **v2.96.1 Official Antigravity Plugin Bundle:** Install the self-contained [`plugin/`](./plugin/plugin.json) bundle (`mcp_config.json` `--profile core`, `<15ms` `SessionStart` repo snapshot hook, `rules/AGENTS.md`, `skills/ap-primitives`, and 1-command [`plugin/install.ps1`](./plugin/install.ps1) / [`plugin/install.sh`](./plugin/install.sh)), plus `--max-mem-mb` / `--max-ram-mb` aliases in `ap-winjob`.
+> **v2.96.2 Official Antigravity Plugin Bundle:** Install the self-contained [`plugin/`](./plugin/plugin.json) bundle (`mcp_config.json` `--profile core`, `<15ms` `SessionStart` repo snapshot hook, `rules/AGENTS.md`, `skills/ap-primitives`, and 1-command [`plugin/install.ps1`](./plugin/install.ps1) / [`plugin/install.sh`](./plugin/install.sh)), plus `--max-mem-mb` / `--max-ram-mb` aliases in `ap-winjob`.
 
 > **v2.95.0 Windows Agent Kit:** One-command Windows setup & health audit via [`scripts/install-windows-agent-kit.ps1`](./scripts/install-windows-agent-kit.ps1), `ap-winjob` Low Memory/I/O Priority (`--io-low`) + EcoQoS process cage, `ap-hook` `quiet_frontier` 1-line coordinator meter & `canonical_path_shield` NTFS junction/symlink resolution. See [Windows Agent Kit Benchmarks](./docs/WINDOWS_AGENT_KIT_BENCH.md).
 
