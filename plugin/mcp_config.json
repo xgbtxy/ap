@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "agent-primitives": {
+      "command": "ap",
+      "args": [
+        "mcp",
+        "--profile",
+        "core"
+      ]
+    }
+  }
+}

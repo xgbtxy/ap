@@ -1351,10 +1351,10 @@ mod win_impl {
                     timeout_ms = parse_timeout_ms(tok, raw)?;
                     i += 2;
                 }
-                "--memory-limit-mb" => {
+                "--memory-limit-mb" | "--max-mem-mb" | "--max-ram-mb" => {
                     let raw = items
                         .get(i + 1)
-                        .ok_or_else(|| "missing value for --memory-limit-mb".to_string())?;
+                        .ok_or_else(|| format!("missing value for {tok}"))?;
                     memory_limit_mb = Some(parse_memory_limit_mb(raw)?);
                     i += 2;
                 }
@@ -1408,6 +1408,14 @@ mod win_impl {
                 other if other.starts_with("--memory-limit-mb=") => {
                     memory_limit_mb =
                         Some(parse_memory_limit_mb(&other["--memory-limit-mb=".len()..])?);
+                    i += 1;
+                }
+                other if other.starts_with("--max-mem-mb=") => {
+                    memory_limit_mb = Some(parse_memory_limit_mb(&other["--max-mem-mb=".len()..])?);
+                    i += 1;
+                }
+                other if other.starts_with("--max-ram-mb=") => {
+                    memory_limit_mb = Some(parse_memory_limit_mb(&other["--max-ram-mb=".len()..])?);
                     i += 1;
                 }
                 other if other.starts_with("--max-processes=") => {
@@ -2566,7 +2574,7 @@ mod win_impl {
              \n\
              Options:\n\
              \x20 --timeout-sec <sec>        Hard wall-clock timeout in seconds (alias: --timeout; 0 = unlimited; exit 124)\n\
-             \x20 --memory-limit-mb <N>      Hard Win32 Job Object RAM ceiling across the entire process tree (MB)\n\
+             \x20 --memory-limit-mb <N>      Hard Win32 Job Object RAM ceiling across the entire process tree (MB; aliases: --max-mem-mb, --max-ram-mb)\n\
              \x20 --cpu-rate <1..100>        Hard Win32 Job Object CPU percentage cap (1..100%)\n\
              \x20 --cwd <dir>                Working directory for child process\n\
              \x20 --no-reparse-cwd           Fail-closed (exit 126) if any component of CWD is an NTFS reparse point\n\
@@ -4484,6 +4492,87 @@ mod win_impl {
             assert!(!out_norm_io.eco_qos);
             assert!(!out_norm_io.memory_priority_low);
             assert!(out_norm_io.io_priority_low);
+        }
+
+        #[test]
+        fn test_v081_memory_limit_aliases_parse_identically_and_reject_invalid() {
+            let base = parse_args(vec![
+                "--memory-limit-mb".into(),
+                "512".into(),
+                "--".into(),
+                "cmd.exe".into(),
+                "/c".into(),
+                "echo".into(),
+            ])
+            .expect("--memory-limit-mb should parse");
+
+            for args in [
+                vec!["--max-mem-mb", "512", "--", "cmd.exe", "/c", "echo"],
+                vec!["--max-mem-mb=512", "--", "cmd.exe", "/c", "echo"],
+                vec!["--max-ram-mb", "512", "--", "cmd.exe", "/c", "echo"],
+                vec!["--max-ram-mb=512", "--", "cmd.exe", "/c", "echo"],
+            ] {
+                let parsed = parse_args(args.into_iter().map(String::from))
+                    .expect("memory limit alias should parse");
+                assert_eq!(parsed, base);
+            }
+
+            for bad_args in [
+                vec!["--max-mem-mb"],
+                vec!["--max-ram-mb"],
+                vec!["--max-mem-mb", "0", "--", "cmd.exe"],
+                vec!["--max-ram-mb", "0", "--", "cmd.exe"],
+                vec!["--max-mem-mb=0", "--", "cmd.exe"],
+                vec!["--max-ram-mb=0", "--", "cmd.exe"],
+                vec!["--max-mem-mb", "abc", "--", "cmd.exe"],
+                vec!["--max-ram-mb", "-1", "--", "cmd.exe"],
+                vec!["--max-mem-mb=abc", "--", "cmd.exe"],
+                vec!["--max-ram-mb=-5", "--", "cmd.exe"],
+            ] {
+                assert!(
+                    parse_args(bad_args.into_iter().map(String::from)).is_err(),
+                    "invalid memory limit alias args must be rejected"
+                );
+            }
+        }
+
+        #[test]
+        fn test_v081_memory_limit_aliases_override_precedence() {
+            let parsed = parse_args(
+                [
+                    "--memory-limit-mb",
+                    "256",
+                    "--max-mem-mb",
+                    "512",
+                    "--max-ram-mb=1024",
+                    "--",
+                    "cmd.exe",
+                ]
+                .into_iter()
+                .map(String::from),
+            )
+            .expect("chained memory limit aliases should parse");
+            let expected = parse_args(
+                ["--memory-limit-mb", "1024", "--", "cmd.exe"]
+                    .into_iter()
+                    .map(String::from),
+            )
+            .unwrap();
+            assert_eq!(parsed, expected);
+
+            let parsed2 = parse_args(
+                ["--max-ram-mb", "1024", "--max-mem-mb=2048", "--", "cmd.exe"]
+                    .into_iter()
+                    .map(String::from),
+            )
+            .expect("reverse chained memory limit aliases should parse");
+            let expected2 = parse_args(
+                ["--memory-limit-mb", "2048", "--", "cmd.exe"]
+                    .into_iter()
+                    .map(String::from),
+            )
+            .unwrap();
+            assert_eq!(parsed2, expected2);
         }
     }
 }
