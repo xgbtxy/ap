@@ -78,6 +78,8 @@ const ENTRYPOINT_NAMES: &[&str] = &[
     "Cargo.toml",
     "go.mod",
     "foundry.toml",
+    "moccasin.toml",
+    "ape-config.yaml",
     "hardhat.config.ts",
     "hardhat.config.js",
     "CMakeLists.txt",
@@ -927,6 +929,205 @@ fn extract_sol_ast(text: &str) -> (Vec<String>, Vec<String>) {
     (symbols, imports)
 }
 
+fn extract_vy_ast(text: &str, stem: &str, is_vyi: bool) -> (Vec<String>, Vec<String>) {
+    static DIR_RE: OnceLock<Regex> = OnceLock::new();
+    let dir_re = DIR_RE.get_or_init(|| {
+        Regex::new(
+            r"(?m)^\s*(implements|uses|exports|initializes)\s*:\s*(?:\(([^)]*)\)|([^\r\n#]+))",
+        )
+        .unwrap()
+    });
+
+    let mut parser = TsParser::new();
+    let _ = parser.set_language(&tree_sitter_python::LANGUAGE.into());
+    let shadow = changes::normalize_vyper_for_ts(text);
+    let Some(tree) = parser.parse(shadow.as_ref(), None) else {
+        return (Vec::new(), Vec::new());
+    };
+    let src = text.as_bytes();
+    let root = tree.root_node();
+
+    let clean_text = deps::strip_vyper_comments_and_docstrings(text);
+    let mut bases: Vec<String> = Vec::new();
+    let mut imports: Vec<String> = Vec::new();
+    for cap in dir_re.captures_iter(&clean_text) {
+        let kw = &cap[1];
+        let raw_body = cap
+            .get(2)
+            .or_else(|| cap.get(3))
+            .map(|m| m.as_str())
+            .unwrap_or("");
+        for item in raw_body.split(',') {
+            let trimmed = item
+                .trim()
+                .trim_matches(|c| c == '(' || c == ')' || c == '[' || c == ']');
+            if trimmed.is_empty() || (trimmed.contains(":=") && !trimmed.contains('[')) {
+                continue;
+            }
+            let clean = trimmed
+                .split('[')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .split(".__interface__")
+                .next()
+                .unwrap_or("")
+                .trim();
+            if clean.is_empty() {
+                continue;
+            }
+            if !imports.iter().any(|x| x == clean) {
+                imports.push(clean.to_string());
+            }
+            if matches!(kw, "implements" | "uses" | "initializes")
+                && bases.len() < 6
+                && !bases.iter().any(|b| b == clean)
+            {
+                bases.push(clean.to_string());
+            }
+        }
+    }
+
+    let mut fns: Vec<String> = Vec::new();
+    let mut sub_syms: Vec<String> = Vec::new();
+    let mut cur = root.walk();
+    for child in root.children(&mut cur) {
+        let target = if child.kind() == "decorated_definition" {
+            child.child_by_field_name("definition").unwrap_or(child)
+        } else {
+            child
+        };
+        match target.kind() {
+            "import_from_statement" => {
+                if let Some(mn) = target.child_by_field_name("module_name") {
+                    let s = node_text(mn, src).trim();
+                    if !s.is_empty() {
+                        imports.push(s.to_string());
+                    }
+                }
+                let mut ic = target.walk();
+                for ch in target.children(&mut ic) {
+                    if ch.kind() == "dotted_name" {
+                        let dn = node_text(ch, src).trim();
+                        if !dn.is_empty() && !imports.iter().any(|x| x == dn) {
+                            imports.push(dn.to_string());
+                        }
+                    } else if ch.kind() == "aliased_import" {
+                        if let Some(nn) = ch.child_by_field_name("name") {
+                            let dn = node_text(nn, src).trim();
+                            if !dn.is_empty() {
+                                imports.push(dn.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            "import_statement" => {
+                let mut ic = target.walk();
+                for ch in target.children(&mut ic) {
+                    if ch.kind() == "dotted_name" {
+                        imports.push(node_text(ch, src).to_string());
+                    } else if ch.kind() == "aliased_import" {
+                        if let Some(dn) = ch.child_by_field_name("name") {
+                            imports.push(node_text(dn, src).to_string());
+                        }
+                    }
+                }
+            }
+            "function_definition" => {
+                if let Some(nn) = target.child_by_field_name("name") {
+                    let fname = node_text(nn, src);
+                    if !fname.starts_with('_') || fname == "__init__" || fname == "__default__" {
+                        fns.push(fname.to_string());
+                    }
+                }
+            }
+            "class_definition" if sub_syms.len() < 7 => {
+                if let Some(nn) = target.child_by_field_name("name") {
+                    let nm = node_text(nn, src);
+                    let raw_slice = text
+                        .get(target.start_byte().min(text.len())..)
+                        .unwrap_or("");
+                    if raw_slice.starts_with("interface ") || raw_slice.starts_with("interface\t") {
+                        let mut imembers = Vec::new();
+                        if let Some(body) = target.child_by_field_name("body") {
+                            let mut bc = body.walk();
+                            for sub in body.children(&mut bc) {
+                                let st = if sub.kind() == "decorated_definition" {
+                                    sub.child_by_field_name("definition").unwrap_or(sub)
+                                } else {
+                                    sub
+                                };
+                                if st.kind() == "function_definition" && imembers.len() < 4 {
+                                    if let Some(mn) = st.child_by_field_name("name") {
+                                        imembers.push(node_text(mn, src).to_string());
+                                    }
+                                }
+                            }
+                        }
+                        let ms = if imembers.is_empty() {
+                            String::new()
+                        } else {
+                            format!("({})", imembers.join(","))
+                        };
+                        sub_syms.push(format!("interface {nm}{ms}"));
+                    } else if raw_slice.starts_with("struct ") || raw_slice.starts_with("struct\t")
+                    {
+                        sub_syms.push(format!("struct {nm}"));
+                    } else if raw_slice.starts_with("event ") || raw_slice.starts_with("event\t") {
+                        sub_syms.push(format!("event {nm}"));
+                    }
+                }
+            }
+            "with_statement" if sub_syms.len() < 7 => {
+                let raw_slice = text
+                    .get(target.start_byte().min(text.len())..)
+                    .unwrap_or("");
+                for kw in ["enum", "flag"] {
+                    if let Some(after) = raw_slice
+                        .strip_prefix(kw)
+                        .filter(|r| r.starts_with(' ') || r.starts_with('\t'))
+                    {
+                        let nm: String = after
+                            .trim_start()
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                            .collect();
+                        if !nm.is_empty() {
+                            sub_syms.push(format!("{kw} {nm}"));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut symbols = Vec::new();
+    if !stem.is_empty() && (!fns.is_empty() || !bases.is_empty() || is_vyi) {
+        let role = if is_vyi { "vyper interface" } else { "vyper" };
+        let base_str = if bases.is_empty() {
+            String::new()
+        } else {
+            format!(" : {}", bases.join(", "))
+        };
+        let fn_take = fns.len().min(4);
+        let fn_str = if fn_take == 0 {
+            String::new()
+        } else {
+            format!("({})", fns[..fn_take].join(","))
+        };
+        symbols.push(format!("{role} {stem}{base_str}{fn_str}"));
+    }
+    for s in sub_syms {
+        if symbols.len() >= 8 {
+            break;
+        }
+        symbols.push(s);
+    }
+    (symbols, imports)
+}
+
 fn detect_git_dirty_paths(root: &Path) -> HashSet<String> {
     if !root.join(".git").exists() {
         return HashSet::new();
@@ -1092,6 +1293,8 @@ pub fn scan_workspace(root: &Path, focus: &str, max_files: usize, stale_days: u6
                 | "h"
                 | "hpp"
                 | "sol"
+                | "vy"
+                | "vyi"
         ) && !fname.ends_with(".d.ts");
 
         if is_code {
@@ -1099,12 +1302,14 @@ pub fn scan_workspace(root: &Path, focus: &str, max_files: usize, stale_days: u6
                 continue;
             };
             let txt = String::from_utf8_lossy(&bytes);
+            let stem_s = fpath.file_stem().and_then(|s| s.to_str()).unwrap_or("");
             let (syms, imps) = match ext.as_str() {
                 "py" => extract_py_ast(&txt),
                 "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => extract_ts_js_ast(&txt, &ext),
                 "go" => extract_go_ast(&txt),
                 "rs" => extract_rs_ast(&txt),
                 "sol" => extract_sol_ast(&txt),
+                "vy" | "vyi" => extract_vy_ast(&txt, stem_s, ext == "vyi"),
                 "c" | "h" | "cc" | "cpp" | "hpp" => extract_c_ast(&txt),
                 _ => (Vec::new(), Vec::new()),
             };
@@ -1270,6 +1475,53 @@ pub fn scan_workspace(root: &Path, focus: &str, max_files: usize, stale_days: u6
                             if known_rel.contains(&rs) {
                                 matched_rel = rs;
                                 break;
+                            }
+                        }
+                    }
+                }
+            } else if matches!(ext.as_str(), "vy" | "vyi") {
+                let slash = imp.trim_start_matches('.').replace('.', "/");
+                if !slash.is_empty() {
+                    let mut specs = vec![slash.clone()];
+                    if let Some((parent_mod, _)) = slash.rsplit_once('/') {
+                        if !parent_mod.is_empty() {
+                            specs.push(parent_mod.to_string());
+                        }
+                    }
+                    let subdirs = [
+                        "",
+                        "src",
+                        "contracts",
+                        "interfaces",
+                        "src/interfaces",
+                        "contracts/interfaces",
+                        "modules",
+                        "src/modules",
+                        "contracts/modules",
+                        "lib",
+                    ];
+                    let mut cands = Vec::new();
+                    for sp in &specs {
+                        for vext in ["vyi", "vy"] {
+                            let f = format!("{sp}.{vext}");
+                            cands.push(src_dir.join(&f));
+                            for sd in subdirs {
+                                if sd.is_empty() {
+                                    cands.push(root_canon.join(&f));
+                                } else {
+                                    cands.push(root_canon.join(sd).join(&f));
+                                }
+                            }
+                        }
+                    }
+                    for cand in cands {
+                        if let Ok(canon_v) = fs::canonicalize(&cand) {
+                            if let Ok(rel_v) = canon_v.strip_prefix(&root_canon) {
+                                let rs = rel_v.to_string_lossy().replace('\\', "/");
+                                if known_rel.contains(&rs) {
+                                    matched_rel = rs;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -2165,6 +2417,267 @@ contract StrategyVault is ERC4626(asset_), BaseStrategy, Types.IRiskManaged {
                 "abstract contract BaseStrategy : Initializable, UUPSUpgradeable",
                 "contract StrategyVault : ERC4626, BaseStrategy, Types.IRiskManaged(harvest,fallback)",
             ]
+        );
+    }
+
+    #[test]
+    fn atlas_vyper_erc4626_map_deps_impact_locate_trace_variants_and_surface() {
+        let dir = std::env::temp_dir().join(format!("ap_atlas_vy_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src/interfaces")).unwrap();
+        fs::create_dir_all(dir.join("src/modules")).unwrap();
+        fs::create_dir_all(dir.join("src/libraries")).unwrap();
+        fs::create_dir_all(dir.join("tests")).unwrap();
+
+        fs::write(dir.join("moccasin.toml"), "[project]\nsrc = \"src\"\n").unwrap();
+        fs::write(
+            dir.join("src/interfaces/IERC4626.vyi"),
+            r#"# pragma version ^0.4.0
+event Deposit:
+    sender: indexed(address)
+    assets: uint256
+
+@external
+def deposit(assets: uint256, receiver: address) -> uint256:
+    ...
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/modules/ownable.vy"),
+            r#"# pragma version ^0.4.0
+owner: public(address)
+
+@internal
+def _check_owner():
+    assert msg.sender == self.owner
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/libraries/VaultMath.vy"),
+            r#"# pragma version ^0.4.0
+@internal
+@pure
+def mul_div_down(x: uint256, y: uint256, d: uint256) -> uint256:
+    return (x * y) // d
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/ERC4626Vault.vy"),
+            r#"# pragma version ^0.4.0
+from .interfaces import IERC4626
+from .modules import ownable
+import libraries.VaultMath as VaultMath
+
+implements: IERC4626
+uses: ownable
+exports: ownable.__interface__
+
+total_assets_stored: public(uint256)
+
+@deploy
+def __init__(owner_: address):
+    ownable.owner = owner_
+
+@internal
+@pure
+def preview_deposit(assets: uint256) -> uint256:
+    return VaultMath.mul_div_down(assets, 9970, 10000)
+
+@external
+@nonreentrant
+def deposit(assets: uint256, receiver: address) -> uint256:
+    shares: uint256 = self.preview_deposit(assets)
+    assert shares > 0
+    self.total_assets_stored += assets
+    return shares
+
+@external
+@nonreentrant
+def guarded_exec(target: address, payload: Bytes[128]):
+    ownable._check_owner()
+    raw_call(target, payload, is_delegate_call=True)
+
+@external
+def unguarded_exec(target: address, payload: Bytes[128]):
+    raw_call(target, payload)
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("tests/test_vault.vy"),
+            "@external\ndef test_deposit():\n    pass\n",
+        )
+        .unwrap();
+
+        // 1. Atlas Map: indexes `.vy` and `.vyi` as `vyper` with `implements`/`uses` bases & hub_refs
+        let map = scan_workspace(&dir, "", 20, 90);
+        assert!(map.entrypoints.iter().any(|e| e == "moccasin.toml"));
+        let vault_rec = map
+            .top_code
+            .iter()
+            .find(|r| r.path == "src/ERC4626Vault.vy")
+            .expect("ERC4626Vault.vy in top_code");
+        assert!(
+            vault_rec
+                .symbols
+                .iter()
+                .any(|s| s.starts_with("vyper ERC4626Vault : IERC4626, ownable(")),
+            "{:?}",
+            vault_rec.symbols
+        );
+        let iface_rec = map
+            .top_code
+            .iter()
+            .find(|r| r.path == "src/interfaces/IERC4626.vyi")
+            .expect("IERC4626.vyi in top_code");
+        assert!(
+            iface_rec
+                .symbols
+                .iter()
+                .any(|s| s.starts_with("vyper interface IERC4626(")),
+            "{:?}",
+            iface_rec.symbols
+        );
+        assert!(iface_rec.hub_refs >= 1, "{iface_rec:?}");
+
+        // 2. Deps
+        let deps_rep = deps::analyze_module_deps(&dir, "src/ERC4626Vault.vy", 2, SKIP_DIRS);
+        let out_files: Vec<&str> = deps_rep
+            .outbound_imports
+            .iter()
+            .map(|h| h.file.as_str())
+            .collect();
+        assert!(out_files.contains(&"src/interfaces/IERC4626.vyi"));
+        assert!(out_files.contains(&"src/modules/ownable.vy"));
+        assert!(out_files.contains(&"src/libraries/VaultMath.vy"));
+
+        // 3. Impact
+        let imp = impact::analyze_symbol_impact(&dir, &["mul_div_down".to_string()], SKIP_DIRS);
+        assert!(imp
+            .definitions
+            .iter()
+            .any(|d| d.symbol == "mul_div_down" && d.file == "src/libraries/VaultMath.vy"));
+        assert!(imp
+            .callers_and_refs
+            .iter()
+            .any(|c| c.symbol == "mul_div_down" && c.file == "src/ERC4626Vault.vy"));
+
+        // 4. Locate: concrete `.vy` `deposit` wins over `.vyi` interface stub
+        let loc = locate::locate_faults(&dir, "preview_deposit total_assets_stored", 5);
+        assert!(!loc.hits.is_empty());
+        assert_eq!(loc.hits[0].file, "src/ERC4626Vault.vy");
+        assert_eq!(loc.hits[0].symbol, "deposit");
+
+        // 5. Trace & Variants: multi-hop taint + `@nonreentrant`/`_check_owner` guard asymmetry on `raw_call`
+        let tr = trace::trace_symbol_chain_to_opts(
+            &dir,
+            "deposit",
+            Some("mul_div_down"),
+            false,
+            true,
+            4,
+        );
+        assert!(!tr.reachability_paths.is_empty(), "{tr:?}");
+        assert_eq!(tr.reachability_paths[0].hops.len(), 2);
+        assert_eq!(tr.reachability_paths[0].hops[0].arg_taint, "PARAM_TAINTED");
+
+        let var_rep =
+            variants::analyze_variants_with_opts(&dir, Some("raw_call"), None, None, true);
+        assert_eq!(var_rep.total_siblings, 2, "{var_rep:?}");
+        assert_eq!(var_rep.guarded_before_count, 1);
+        assert_eq!(var_rep.unguarded_count, 1);
+        assert_eq!(var_rep.siblings[0].function, "unguarded_exec");
+        assert!(var_rep.siblings[0].is_outlier);
+
+        // 6. Surface: pinpoints `vy_raw_call` (`raw_call(`) and skips `tests/test_vault.vy`
+        let surf = surface::build_surface_map(&dir, 100, 10, false, false);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(surf.axes_present.contains(&"vy_raw_call".to_string()));
+        let rc_hit = surf
+            .items
+            .iter()
+            .find(|i| i.target == "src/ERC4626Vault.vy" && i.symbol == "raw_call(")
+            .expect("raw_call( surface hit");
+        assert_eq!(rc_hit.guard_hint, "none_nearby");
+    }
+
+    #[test]
+    fn vyper_p1_6_initializes_docstring_filter_and_module_hub_refs() {
+        let dir = std::env::temp_dir().join(format!("ap_atlas_vy_p1_6_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src/modules")).unwrap();
+        fs::create_dir_all(dir.join("contracts/modules")).unwrap();
+
+        fs::write(
+            dir.join("src/modules/ownable.vy"),
+            "# pragma version ^0.4.0\nowner: public(address)\n@internal\ndef _check_owner():\n    assert msg.sender == self.owner\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("contracts/modules/erc20.vy"),
+            "# pragma version ^0.4.0\n@external\ndef totalSupply() -> uint256:\n    return 0\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/Token.vy"),
+            r#"# pragma version ^0.4.0
+"""
+Example usage:
+implements: FakeDocInterface
+initializes: FakeDocModule
+"""
+# implements: FakeCommentInterface
+initializes: ownable
+initializes: erc20[ownable := ownable]
+exports: erc20.__interface__
+
+@external
+def ping() -> bool:
+    return True
+"#,
+        )
+        .unwrap();
+
+        let map = scan_workspace(&dir, "", 20, 90);
+        let _ = fs::remove_dir_all(&dir);
+
+        let token_rec = map
+            .top_code
+            .iter()
+            .find(|r| r.path == "src/Token.vy")
+            .expect("src/Token.vy in top_code");
+        let joined = token_rec.symbols.join(" | ");
+        assert!(
+            joined.contains("vyper Token : ownable, erc20("),
+            "initializes: ownable + erc20[ownable := ownable] must appear cleanly in bases: {joined}"
+        );
+        assert!(
+            !joined.contains("FakeDoc")
+                && !joined.contains("FakeComment")
+                && !joined.contains(":="),
+            "docstring/comment directives and `:=` wiring clauses must not pollute bases: {joined}"
+        );
+
+        let ownable_rec = map
+            .top_code
+            .iter()
+            .find(|r| r.path == "src/modules/ownable.vy")
+            .expect("src/modules/ownable.vy in top_code");
+        assert!(
+            ownable_rec.hub_refs >= 1,
+            "src/modules/ownable.vy hub_refs must resolve from initializes: {ownable_rec:?}"
+        );
+        let erc20_rec = map
+            .top_code
+            .iter()
+            .find(|r| r.path == "contracts/modules/erc20.vy")
+            .expect("contracts/modules/erc20.vy in top_code");
+        assert!(
+            erc20_rec.hub_refs >= 1,
+            "contracts/modules/erc20.vy hub_refs must resolve from initializes: {erc20_rec:?}"
         );
     }
 }

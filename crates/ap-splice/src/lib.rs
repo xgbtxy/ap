@@ -178,7 +178,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum SubCmd {
-    /// Read exact symbol/method (Py/TS/JS/Go/Rust/C/Solidity), line range, or Markdown heading across 1+ files
+    /// Read exact symbol/method (Py/TS/JS/Go/Rust/C/Solidity/Vyper), line range, or Markdown heading across 1+ files
     View {
         #[arg(required = true)]
         paths: Vec<PathBuf>,
@@ -232,7 +232,7 @@ enum SubCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Tree-sitter AST-exact workspace symbol rename across Py/TS/JS/Go/Rust/C/Solidity (ignores comments & strings)
+    /// Tree-sitter AST-exact workspace symbol rename across Py/TS/JS/Go/Rust/C/Solidity/Vyper (ignores comments & strings)
     Rename {
         old_name: String,
         new_name: String,
@@ -249,7 +249,7 @@ enum SubCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Tree-sitter structural AST pattern codemod/rewrite across Py/TS/JS/Go/Rust/C/Solidity (supports $VAR & $$$ARGS)
+    /// Tree-sitter structural AST pattern codemod/rewrite across Py/TS/JS/Go/Rust/C/Solidity/Vyper (supports $VAR & $$$ARGS)
     Rewrite {
         pattern: String,
         replacement: String,
@@ -1309,6 +1309,8 @@ fn is_post_edit_supported_ext(ext: &str) -> bool {
             | "c"
             | "h"
             | "sol"
+            | "vy"
+            | "vyi"
             | "json"
             | "jsonc"
             | "toml"
@@ -1898,6 +1900,108 @@ contract Vault is IVault {
         let chk = collect_check_payload(&dir, false, "");
         let _ = fs::remove_dir_all(&dir);
         assert!(chk.ok, "Solidity workspace check failed: {:?}", chk.issues);
+    }
+
+    #[test]
+    fn vyper_erc4626_view_symbol_atomic_decorator_replace_and_rename() {
+        let dir = std::env::temp_dir().join(format!("ap_splice_vy_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+
+        let vault_path = dir.join("src").join("Vault.vy");
+        let vy = r#"# pragma version ^0.4.0
+
+interface IVault:
+    def deposit(assets: uint256, receiver: address) -> uint256: nonpayable
+
+implements: IVault
+
+total_managed: public(uint256)
+
+@deploy
+def __init__(seed: uint256):
+    self.total_managed = seed
+
+@internal
+@pure
+def preview_deposit(assets: uint256) -> uint256:
+    # preview_deposit comment must not be renamed
+    return assets
+
+@external
+@nonreentrant
+def deposit(assets: uint256, receiver: address) -> uint256:
+    shares: uint256 = self.preview_deposit(assets)
+    self.total_managed += assets
+    assert receiver != empty(address)
+    return shares
+"#;
+        fs::write(&vault_path, vy).unwrap();
+
+        // 1. Bare `deposit` prefers concrete implementation over `IVault.deposit` and includes `@external` + `@nonreentrant`
+        let v_bare = view_single_file(&vault_path, &["deposit".to_string()], "", "").unwrap();
+        assert_eq!(v_bare.blocks.len(), 1);
+        assert!(v_bare.blocks[0].numbered_source.contains("@external"));
+        assert!(v_bare.blocks[0].numbered_source.contains("@nonreentrant"));
+        assert!(v_bare.blocks[0]
+            .numbered_source
+            .contains("shares: uint256 = self.preview_deposit(assets)"));
+
+        let v_iface =
+            view_single_file(&vault_path, &["IVault.deposit".to_string()], "", "").unwrap();
+        assert_eq!(v_iface.blocks.len(), 1);
+        assert!(v_iface.blocks[0].numbered_source.contains("nonpayable"));
+
+        // 2. Malformed Vyper edit is rejected by syntax gate without touching disk
+        let bad_spec = json!([{
+            "op": "replace_symbol",
+            "path": "src/Vault.vy",
+            "symbol": "deposit",
+            "new": "@external\ndef deposit(assets: uint256, receiver: address) -> uint256:\n    shares: uint256 =\n    return shares"
+        }]);
+        let bad_rc = apply_spec_str(&dir, &bad_spec.to_string(), false, "", false, true);
+        assert_ne!(bad_rc, 0, "malformed Vyper edit must fail syntax gate");
+        assert_eq!(fs::read_to_string(&vault_path).unwrap(), vy);
+
+        // 3. Atomic `replace_symbol` replaces decorators + body cleanly with zero orphaned `@external`
+        let good_spec = json!([{
+            "op": "replace_symbol",
+            "path": "src/Vault.vy",
+            "symbol": "deposit",
+            "new": "@external\n@payable\n@nonreentrant\ndef deposit(assets: uint256, receiver: address) -> uint256:\n    shares: uint256 = self.preview_deposit(assets)\n    assert shares > 0 and receiver != empty(address)\n    self.total_managed += assets\n    return shares"
+        }]);
+        let good_rc = apply_spec_str(&dir, &good_spec.to_string(), false, "", false, true);
+        assert_eq!(
+            good_rc, 0,
+            "valid Vyper symbol replace failed: rc={good_rc}"
+        );
+        let updated = fs::read_to_string(&vault_path).unwrap();
+        assert_eq!(
+            updated.matches("@external").count(),
+            1,
+            "decorator span must be replaced atomically without duplication: {updated}"
+        );
+        assert!(updated.contains("assert shares > 0 and receiver != empty(address)"));
+
+        // 4. Workspace AST rename renames identifier across `.vy` while skipping `#` comments
+        let ren = crate::rename::rename_symbol_workspace(
+            &dir,
+            "preview_deposit",
+            "quote_deposit_shares",
+            false,
+            false,
+            "",
+            false,
+        );
+        assert!(ren.ok && ren.total_replacements == 2, "{ren:?}");
+        let after_ren = fs::read_to_string(&vault_path).unwrap();
+        assert!(after_ren.contains("def quote_deposit_shares(assets: uint256)"));
+        assert!(after_ren.contains("self.quote_deposit_shares(assets)"));
+        assert!(after_ren.contains("# preview_deposit comment must not be renamed"));
+
+        let chk = collect_check_payload(&dir, false, "");
+        let _ = fs::remove_dir_all(&dir);
+        assert!(chk.ok, "Vyper workspace check failed: {:?}", chk.issues);
     }
 
     #[cfg(unix)]

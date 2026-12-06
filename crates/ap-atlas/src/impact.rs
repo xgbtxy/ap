@@ -32,7 +32,7 @@ pub struct ImpactReport {
 
 fn lang_for_ext(ext: &str) -> Option<Language> {
     match ext.to_ascii_lowercase().as_str() {
-        "py" => Some(tree_sitter_python::LANGUAGE.into()),
+        "py" | "vy" | "vyi" => Some(tree_sitter_python::LANGUAGE.into()),
         "ts" | "mts" | "cts" => Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
         "tsx" => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
         "js" | "jsx" | "mjs" | "cjs" => Some(tree_sitter_javascript::LANGUAGE.into()),
@@ -56,6 +56,7 @@ fn is_test_path(rel: &str) -> bool {
         || low.ends_with("_test.go")
         || low.ends_with("_test.py")
         || low.ends_with(".t.sol")
+        || low.ends_with(".t.vy")
 }
 
 fn classify_ident_node(node: Node) -> &'static str {
@@ -370,12 +371,13 @@ pub fn analyze_symbol_impact(
                 return WalkState::Continue;
             }
             let ext_key = ext_raw.to_ascii_lowercase();
-            let parser = parsers.entry(ext_key).or_insert_with(|| {
+            let parser = parsers.entry(ext_key.clone()).or_insert_with(|| {
                 let mut pr = Parser::new();
                 let _ = pr.set_language(&lang);
                 pr
             });
-            let Some(tree) = parser.parse(body.as_ref(), None) else {
+            let Some(tree) = crate::changes::parse_with_parser(parser, &ext_key, body.as_ref())
+            else {
                 return WalkState::Continue;
             };
             let rel = p

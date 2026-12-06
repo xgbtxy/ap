@@ -1,10 +1,10 @@
-use crate::ast::{language_for_ext, scan_symbols};
+use crate::ast::{language_for_ext, parse_source_tree, scan_symbols};
 use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use tree_sitter::{Node, Parser};
+use tree_sitter::Node;
 
 const SKIP_DIRS: &[&str] = &[
     ".git",
@@ -36,6 +36,8 @@ const GENERIC_SYMS: &[&str] = &[
     "constructor",
     "fallback",
     "receive",
+    "__init__",
+    "__default__",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -179,9 +181,9 @@ pub fn detect_untouched_blast_radius(
             continue;
         }
         let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
-        let Some(lang) = language_for_ext(ext) else {
+        if language_for_ext(ext).is_none() {
             continue;
-        };
+        }
         let Ok(bytes) = fs::read(p) else {
             continue;
         };
@@ -189,9 +191,7 @@ pub fn detect_untouched_blast_radius(
         if !changed_syms.iter().any(|s| body.contains(s.as_str())) {
             continue;
         }
-        let mut parser = Parser::new();
-        let _ = parser.set_language(&lang);
-        let Some(tree) = parser.parse(body.as_ref(), None) else {
+        let Some(tree) = parse_source_tree(body.as_ref(), ext) else {
             continue;
         };
         let rel = p_canon

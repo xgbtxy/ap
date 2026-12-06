@@ -133,7 +133,7 @@ fn is_stopword(s: &str) -> bool {
 fn parser_for_ext(ext: &str) -> Option<Parser> {
     let mut p = Parser::new();
     let lang = match ext {
-        "py" => tree_sitter_python::LANGUAGE.into(),
+        "py" | "vy" | "vyi" => tree_sitter_python::LANGUAGE.into(),
         "ts" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
         "tsx" => tree_sitter_typescript::LANGUAGE_TSX.into(),
         "js" | "jsx" | "mjs" | "cjs" => tree_sitter_javascript::LANGUAGE.into(),
@@ -174,6 +174,37 @@ fn node_name(node: Node, src: &[u8]) -> Option<String> {
     None
 }
 
+fn is_vyper_stub_fn(node: Node, src: &str, rel_low: &str) -> bool {
+    if rel_low.ends_with(".vyi") {
+        return true;
+    }
+    if !rel_low.ends_with(".vy") || node.kind() != "function_definition" {
+        return false;
+    }
+    let mut cur = node.parent();
+    while let Some(p) = cur {
+        if p.kind() == "class_definition" {
+            let sb = p.start_byte().min(src.len());
+            if src
+                .get(sb..)
+                .is_some_and(|s| s.starts_with("interface ") || s.starts_with("interface\t"))
+            {
+                return true;
+            }
+        }
+        cur = p.parent();
+    }
+    if let Some(body_n) = node.child_by_field_name("body") {
+        let sb = body_n.start_byte().min(src.len());
+        let eb = body_n.end_byte().min(src.len());
+        let btxt = src.get(sb..eb).unwrap_or("").trim();
+        if matches!(btxt, "..." | "nonpayable" | "view" | "pure" | "payable") {
+            return true;
+        }
+    }
+    false
+}
+
 fn extract_units_from_tree(
     node: Node,
     src: &str,
@@ -193,18 +224,26 @@ fn extract_units_from_tree(
             | "fallback_receive_definition"
             | "modifier_definition"
     );
-    let skip_bodyless_sol = rel.to_ascii_lowercase().ends_with(".sol")
+    let rel_low = rel.to_ascii_lowercase();
+    let skip_bodyless_sol = rel_low.ends_with(".sol")
         && matches!(
             kind,
             "function_definition" | "fallback_receive_definition" | "modifier_definition"
         )
         && node.child_by_field_name("body").is_none();
-    if is_fn && !skip_bodyless_sol {
+    let skip_stub_vy = is_vyper_stub_fn(node, src, &rel_low);
+    if is_fn && !skip_bodyless_sol && !skip_stub_vy {
         if let Some(name) = node_name(node, src.as_bytes()) {
-            let s_line = node.start_position().row + 1;
-            let e_line = (node.end_position().row + 1).min(src_lines.len());
+            let outer = node
+                .parent()
+                .filter(|p| p.kind() == "decorated_definition")
+                .unwrap_or(node);
+            let s_line = outer.start_position().row + 1;
+            let e_line = (outer.end_position().row + 1).min(src_lines.len());
             if e_line >= s_line {
-                let body = &src[node.start_byte()..node.end_byte().min(src.len())];
+                let body = src
+                    .get(outer.start_byte()..outer.end_byte().min(src.len()))
+                    .unwrap_or("");
                 let mut name_tokens = tokenize_code_and_query(&name);
                 name_tokens.extend(tokenize_code_and_query(rel));
                 let body_tokens = tokenize_code_and_query(body);
@@ -273,14 +312,15 @@ pub fn locate_faults(root: &Path, query: &str, top_k: usize) -> LocateReport {
                 || rel_low.contains(".test.")
                 || rel_low.contains(".spec.")
                 || rel_low.contains("_test.")
-                || rel_low.ends_with(".t.sol"))
+                || rel_low.ends_with(".t.sol")
+                || rel_low.ends_with(".t.vy"))
         {
             continue;
         }
         let Ok(src) = fs::read_to_string(p) else {
             continue;
         };
-        let Some(tree) = parser.parse(&src, None) else {
+        let Some(tree) = crate::changes::parse_with_parser(&mut parser, ext, &src) else {
             continue;
         };
         let src_lines: Vec<&str> = src.lines().collect();

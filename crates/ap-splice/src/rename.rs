@@ -1,4 +1,4 @@
-use crate::ast::{language_for_ext, verify_syntax};
+use crate::ast::{language_for_ext, parse_source_tree, verify_syntax};
 use crate::check::{collect_check_payload, TestRunResult};
 use crate::{
     decode_source_bytes_with_encoding, encode_source_bytes, purge_stale_pyc, write_file_atomic,
@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use tree_sitter::{Node, Parser};
+use tree_sitter::Node;
 
 const SKIP_DIRS: &[&str] = &[
     ".git",
@@ -198,9 +198,9 @@ pub fn rename_symbol_workspace(
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let Some(lang) = language_for_ext(&ext) else {
+        if language_for_ext(&ext).is_none() {
             continue;
-        };
+        }
         scanned_files += 1;
         let Ok(raw_b) = fs::read(&p) else {
             continue;
@@ -217,11 +217,7 @@ pub fn rename_symbol_workspace(
             continue;
         }
 
-        let mut parser = Parser::new();
-        if parser.set_language(&lang).is_err() {
-            continue;
-        }
-        let Some(tree) = parser.parse(&clean_lf, None) else {
+        let Some(tree) = parse_source_tree(&clean_lf, &ext) else {
             continue;
         };
         let mut spans: Vec<(usize, usize, usize)> = Vec::new();

@@ -32,7 +32,7 @@ pub struct ChangesReport {
 
 pub(crate) fn lang_for_ext(ext: &str) -> Option<Language> {
     match ext.to_ascii_lowercase().as_str() {
-        "py" => Some(tree_sitter_python::LANGUAGE.into()),
+        "py" | "vy" | "vyi" => Some(tree_sitter_python::LANGUAGE.into()),
         "ts" | "mts" | "cts" => Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
         "tsx" => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
         "js" | "jsx" | "mjs" | "cjs" => Some(tree_sitter_javascript::LANGUAGE.into()),
@@ -41,6 +41,317 @@ pub(crate) fn lang_for_ext(ext: &str) -> Option<Language> {
         "c" | "h" => Some(tree_sitter_c::LANGUAGE.into()),
         "sol" => Some(tree_sitter_solidity::LANGUAGE.into()),
         _ => None,
+    }
+}
+
+pub(crate) fn is_vyper_ext(ext: &str) -> bool {
+    matches!(
+        ext.trim_start_matches('.').to_ascii_lowercase().as_str(),
+        "vy" | "vyi"
+    )
+}
+
+pub(crate) fn normalize_vyper_for_ts(source: &str) -> std::borrow::Cow<'_, str> {
+    let b = source.as_bytes();
+    let mut out = b.to_vec();
+    let n = b.len();
+    let mut i = 0usize;
+    let mut at_stmt_start = true;
+    let mut at_line_start = true;
+    let mut line_indent = 0usize;
+    let mut delim_depth = 0usize;
+    let mut line_continued = false;
+
+    let is_ident_start = |c: u8| c.is_ascii_alphabetic() || c == b'_';
+    let is_ident_cont = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+
+    while i < n {
+        let ch = b[i];
+        if ch == b'\n' {
+            if line_continued {
+                line_continued = false;
+            } else if delim_depth == 0 {
+                at_stmt_start = true;
+            }
+            at_line_start = true;
+            line_indent = 0;
+            i += 1;
+            continue;
+        }
+        if ch == b' ' || ch == b'\t' {
+            if at_line_start {
+                line_indent += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == b'\r' {
+            i += 1;
+            continue;
+        }
+        if ch == b'\\' {
+            let mut k = i + 1;
+            if k < n && b[k] == b'\r' {
+                k += 1;
+            }
+            if k < n && b[k] == b'\n' {
+                line_continued = true;
+                at_stmt_start = false;
+                at_line_start = false;
+                i += 1;
+                continue;
+            }
+            at_stmt_start = false;
+            at_line_start = false;
+            i += 1;
+            continue;
+        }
+        if ch == b'#' {
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        let str_quote_pos = if ch == b'"' || ch == b'\'' {
+            Some(i)
+        } else if matches!(ch, b'b' | b'B' | b'r' | b'R' | b'x' | b'X')
+            && (i == 0 || (!is_ident_cont(b[i - 1]) && b[i - 1] != b'.'))
+            && i + 1 < n
+            && (b[i + 1] == b'"' || b[i + 1] == b'\'')
+        {
+            if ch == b'x' || ch == b'X' {
+                out[i] = b'b';
+            }
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(qp) = str_quote_pos {
+            at_stmt_start = false;
+            at_line_start = false;
+            let q = b[qp];
+            let triple = qp + 2 < n && b[qp + 1] == q && b[qp + 2] == q;
+            i = if triple { qp + 3 } else { qp + 1 };
+            while i < n {
+                if b[i] == b'\\' {
+                    if i + 1 < n && b[i + 1] == b'\r' && i + 2 < n && b[i + 2] == b'\n' {
+                        i += 3;
+                    } else {
+                        i = (i + 2).min(n);
+                    }
+                    continue;
+                }
+                if triple {
+                    if i + 2 < n && b[i] == q && b[i + 1] == q && b[i + 2] == q {
+                        i += 3;
+                        break;
+                    }
+                } else if b[i] == q || b[i] == b'\n' {
+                    if b[i] == q {
+                        i += 1;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        if is_ident_start(ch)
+            && (i == 0 || !is_ident_cont(b[i - 1]))
+            && (i == 0 || b[i - 1] != b'.')
+        {
+            let cur_at_stmt_start = at_stmt_start;
+            let cur_line_indent = line_indent;
+            at_stmt_start = false;
+            at_line_start = false;
+
+            let start = i;
+            i += 1;
+            while i < n && is_ident_cont(b[i]) {
+                i += 1;
+            }
+            let word = &b[start..i];
+            let mut after_ws = i;
+            while after_ws < n && (b[after_ws] == b' ' || b[after_ws] == b'\t') {
+                after_ws += 1;
+            }
+            let followed_by_space_ident =
+                after_ws > i && after_ws < n && is_ident_start(b[after_ws]);
+
+            if cur_at_stmt_start && delim_depth == 0 && followed_by_space_ident {
+                match word {
+                    b"interface" | b"struct" | b"event" | b"enum" | b"flag"
+                        if cur_line_indent == 0 =>
+                    {
+                        let mut p = after_ws + 1;
+                        while p < n && is_ident_cont(b[p]) {
+                            p += 1;
+                        }
+                        while p < n && (b[p] == b' ' || b[p] == b'\t') {
+                            p += 1;
+                        }
+                        if p < n && b[p] == b':' {
+                            match word {
+                                b"interface" => out[start..i].copy_from_slice(b"class    "),
+                                b"struct" => out[start..i].copy_from_slice(b"class "),
+                                b"event" => out[start..i].copy_from_slice(b"class"),
+                                b"enum" | b"flag" => out[start..i].copy_from_slice(b"with"),
+                                _ => {}
+                            }
+                        }
+                    }
+                    b"log" => {
+                        let mut p = after_ws + 1;
+                        while p < n && is_ident_cont(b[p]) {
+                            p += 1;
+                        }
+                        let next_word = &b[after_ws..p];
+                        let is_py_op = matches!(next_word, b"in" | b"and" | b"or" | b"is" | b"not");
+                        let mut q = p;
+                        while q < n && (b[q] == b' ' || b[q] == b'\t') {
+                            q += 1;
+                        }
+                        if !is_py_op && q < n && (b[q] == b'(' || b[q] == b'.') {
+                            out[start..i].copy_from_slice(b"not");
+                        }
+                    }
+                    b"for" => {
+                        let mut p = after_ws;
+                        while p < n && is_ident_cont(b[p]) {
+                            p += 1;
+                        }
+                        let mut colon_p = p;
+                        while colon_p < n && (b[colon_p] == b' ' || b[colon_p] == b'\t') {
+                            colon_p += 1;
+                        }
+                        if colon_p < n && b[colon_p] == b':' {
+                            let mut scan = colon_p + 1;
+                            let mut brk = 0i32;
+                            let mut in_kw_pos = None;
+                            while scan < n && b[scan] != b'\n' && b[scan] != b'#' {
+                                if b[scan] == b'[' || b[scan] == b'(' {
+                                    brk += 1;
+                                } else if b[scan] == b']' || b[scan] == b')' {
+                                    brk -= 1;
+                                } else if brk == 0
+                                    && scan + 2 <= n
+                                    && &b[scan..scan + 2] == b"in"
+                                    && (scan == 0 || b[scan - 1] == b' ' || b[scan - 1] == b'\t')
+                                    && (scan + 2 < n
+                                        && (b[scan + 2] == b' '
+                                            || b[scan + 2] == b'\t'
+                                            || b[scan + 2] == b'('))
+                                {
+                                    in_kw_pos = Some(scan);
+                                    break;
+                                }
+                                scan += 1;
+                            }
+                            if let Some(in_pos) = in_kw_pos {
+                                for slot in &mut out[colon_p..in_pos] {
+                                    *slot = b' ';
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if matches!(word, b"extcall" | b"staticcall") {
+                let mut la = after_ws;
+                let mut crossed_sep = after_ws > i;
+                loop {
+                    if la < n && b[la] == b'\\' {
+                        let mut k = la + 1;
+                        if k < n && b[k] == b'\r' {
+                            k += 1;
+                        }
+                        if k < n && b[k] == b'\n' {
+                            la = k + 1;
+                            crossed_sep = true;
+                            while la < n && matches!(b[la], b' ' | b'\t' | b'\r') {
+                                la += 1;
+                            }
+                            continue;
+                        }
+                    }
+                    if delim_depth > 0 && la < n {
+                        if b[la] == b'#' {
+                            while la < n && b[la] != b'\n' {
+                                la += 1;
+                            }
+                            continue;
+                        }
+                        if matches!(b[la], b'\r' | b'\n' | b' ' | b'\t') {
+                            la += 1;
+                            crossed_sep = true;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                let next_is_non_op_ident = if la < n && is_ident_start(b[la]) {
+                    let mut p = la + 1;
+                    while p < n && is_ident_cont(b[p]) {
+                        p += 1;
+                    }
+                    !matches!(&b[la..p], b"in" | b"and" | b"or" | b"is" | b"not")
+                } else {
+                    false
+                };
+                let extcall_ok = la < n
+                    && ((crossed_sep && (next_is_non_op_ident || b[la] == b'('))
+                        || (!crossed_sep && b[la] == b'('));
+                if extcall_ok {
+                    if word == b"extcall" {
+                        out[start..i].copy_from_slice(b"await  ");
+                    } else {
+                        out[start..i].copy_from_slice(b"await     ");
+                    }
+                }
+            }
+            continue;
+        }
+
+        at_line_start = false;
+        match ch {
+            b'(' | b'[' | b'{' => {
+                delim_depth += 1;
+                at_stmt_start = false;
+            }
+            b')' | b']' | b'}' => {
+                delim_depth = delim_depth.saturating_sub(1);
+                at_stmt_start = false;
+            }
+            b';' => {
+                at_stmt_start = delim_depth == 0;
+            }
+            _ => {
+                at_stmt_start = false;
+            }
+        }
+        i += 1;
+    }
+
+    debug_assert_eq!(out.len(), source.len());
+    if out.as_slice() == b {
+        std::borrow::Cow::Borrowed(source)
+    } else {
+        std::borrow::Cow::Owned(String::from_utf8(out).unwrap_or_else(|_| source.to_string()))
+    }
+}
+
+pub(crate) fn parse_with_parser(
+    parser: &mut Parser,
+    ext: &str,
+    source: &str,
+) -> Option<tree_sitter::Tree> {
+    if is_vyper_ext(ext) {
+        let shadow = normalize_vyper_for_ts(source);
+        parser.parse(shadow.as_ref(), None)
+    } else {
+        parser.parse(source, None)
     }
 }
 
@@ -111,9 +422,34 @@ pub(crate) fn collect_symbol_spans(node: Node, src: &[u8], out: &mut Vec<(String
     );
     if is_decl {
         if let Some(nm) = extract_node_name(node, src) {
-            let s = node.start_position().row + 1;
-            let e = (node.end_position().row + 1).max(s);
+            let outer = node
+                .parent()
+                .filter(|p| p.kind() == "decorated_definition")
+                .unwrap_or(node);
+            let s = outer.start_position().row + 1;
+            let e = (outer.end_position().row + 1).max(s);
             out.push((nm.to_string(), s, e));
+        }
+    } else if k == "with_statement" {
+        let sb = node.start_byte().min(src.len());
+        let eb = node.end_byte().min(src.len());
+        if let Ok(slice) = std::str::from_utf8(&src[sb..eb]) {
+            let rest = slice
+                .strip_prefix("enum")
+                .or_else(|| slice.strip_prefix("flag"))
+                .filter(|r| r.starts_with([' ', '\t']));
+            if let Some(after_kw) = rest {
+                let ident: String = after_kw
+                    .trim_start()
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if !ident.is_empty() {
+                    let s = node.start_position().row + 1;
+                    let e = (node.end_position().row + 1).max(s);
+                    out.push((ident, s, e));
+                }
+            }
         }
     }
     let mut walk = node.walk();
@@ -167,6 +503,7 @@ pub fn build_suggested_test_cmds(
             || is_jsts_test_rel(&low)
             || low.ends_with("_test.go")
             || low.ends_with(".t.sol")
+            || low.ends_with(".t.vy")
             || (low.starts_with("tests/") && low.ends_with(".rs"));
         if is_test && seen_paths.insert(norm.clone()) {
             all_paths.push(norm);
@@ -258,6 +595,17 @@ pub fn build_suggested_test_cmds(
                 .any(|f| f.path.to_ascii_lowercase().ends_with(".sol")))
     {
         push_unique(&mut cmds, "forge test".to_string());
+    }
+    if root.join("moccasin.toml").is_file()
+        && (all_paths.iter().any(|p| {
+            let l = p.to_ascii_lowercase();
+            l.ends_with(".vy") || l.ends_with(".vyi")
+        }) || files.iter().any(|f| {
+            let l = f.path.to_ascii_lowercase();
+            l.ends_with(".vy") || l.ends_with(".vyi")
+        }))
+    {
+        push_unique(&mut cmds, "mox test".to_string());
     }
     cmds
 }
@@ -422,7 +770,7 @@ pub fn analyze_git_changes(
                         let _ = pr.set_language(&lang);
                         pr
                     });
-                    if let Some(tree) = parser.parse(body.as_ref(), None) {
+                    if let Some(tree) = parse_with_parser(parser, ext, body.as_ref()) {
                         let mut spans = Vec::new();
                         collect_symbol_spans(tree.root_node(), body.as_bytes(), &mut spans);
                         let mut seen_local = HashSet::new();

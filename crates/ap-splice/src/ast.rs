@@ -13,7 +13,7 @@ pub struct SymbolSpan {
 
 pub fn language_for_ext(ext: &str) -> Option<Language> {
     match ext.to_ascii_lowercase().as_str() {
-        "py" => Some(tree_sitter_python::LANGUAGE.into()),
+        "py" | "vy" | "vyi" => Some(tree_sitter_python::LANGUAGE.into()),
         "ts" | "mts" | "cts" => Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
         "tsx" => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
         "js" | "jsx" | "mjs" | "cjs" => Some(tree_sitter_javascript::LANGUAGE.into()),
@@ -22,6 +22,323 @@ pub fn language_for_ext(ext: &str) -> Option<Language> {
         "c" | "h" => Some(tree_sitter_c::LANGUAGE.into()),
         "sol" => Some(tree_sitter_solidity::LANGUAGE.into()),
         _ => None,
+    }
+}
+
+pub fn is_vyper_ext(ext: &str) -> bool {
+    matches!(
+        ext.trim_start_matches('.').to_ascii_lowercase().as_str(),
+        "vy" | "vyi"
+    )
+}
+
+/// Produces a byte-length-invariant Python-compatible shadow buffer for Vyper (`.vy`/`.vyi`)
+/// so `tree-sitter-python` builds an error-free AST whose byte and line/column spans match
+/// `source` 1-to-1.
+pub fn normalize_vyper_for_ts(source: &str) -> std::borrow::Cow<'_, str> {
+    let b = source.as_bytes();
+    let mut out = b.to_vec();
+    let n = b.len();
+    let mut i = 0usize;
+    let mut at_stmt_start = true;
+    let mut at_line_start = true;
+    let mut line_indent = 0usize;
+    let mut delim_depth = 0usize;
+    let mut line_continued = false;
+
+    let is_ident_start = |c: u8| c.is_ascii_alphabetic() || c == b'_';
+    let is_ident_cont = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+
+    while i < n {
+        let ch = b[i];
+        if ch == b'\n' {
+            if line_continued {
+                line_continued = false;
+            } else if delim_depth == 0 {
+                at_stmt_start = true;
+            }
+            at_line_start = true;
+            line_indent = 0;
+            i += 1;
+            continue;
+        }
+        if ch == b' ' || ch == b'\t' {
+            if at_line_start {
+                line_indent += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == b'\r' {
+            i += 1;
+            continue;
+        }
+        if ch == b'\\' {
+            let mut k = i + 1;
+            if k < n && b[k] == b'\r' {
+                k += 1;
+            }
+            if k < n && b[k] == b'\n' {
+                line_continued = true;
+                at_stmt_start = false;
+                at_line_start = false;
+                i += 1;
+                continue;
+            }
+            at_stmt_start = false;
+            at_line_start = false;
+            i += 1;
+            continue;
+        }
+        if ch == b'#' {
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Check string / hex-bytes literal (`x"..."`, `b"..."`, `r"""..."""`, `"..."`, `'...'`)
+        let str_quote_pos = if ch == b'"' || ch == b'\'' {
+            Some(i)
+        } else if matches!(ch, b'b' | b'B' | b'r' | b'R' | b'x' | b'X')
+            && (i == 0 || (!is_ident_cont(b[i - 1]) && b[i - 1] != b'.'))
+            && i + 1 < n
+            && (b[i + 1] == b'"' || b[i + 1] == b'\'')
+        {
+            if ch == b'x' || ch == b'X' {
+                out[i] = b'b';
+            }
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(qp) = str_quote_pos {
+            at_stmt_start = false;
+            at_line_start = false;
+            let q = b[qp];
+            let triple = qp + 2 < n && b[qp + 1] == q && b[qp + 2] == q;
+            i = if triple { qp + 3 } else { qp + 1 };
+            while i < n {
+                if b[i] == b'\\' {
+                    if i + 1 < n && b[i + 1] == b'\r' && i + 2 < n && b[i + 2] == b'\n' {
+                        i += 3;
+                    } else {
+                        i = (i + 2).min(n);
+                    }
+                    continue;
+                }
+                if triple {
+                    if i + 2 < n && b[i] == q && b[i + 1] == q && b[i + 2] == q {
+                        i += 3;
+                        break;
+                    }
+                } else if b[i] == q || b[i] == b'\n' {
+                    if b[i] == q {
+                        i += 1;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        if is_ident_start(ch)
+            && (i == 0 || !is_ident_cont(b[i - 1]))
+            && (i == 0 || b[i - 1] != b'.')
+        {
+            let cur_at_stmt_start = at_stmt_start;
+            let cur_line_indent = line_indent;
+            at_stmt_start = false;
+            at_line_start = false;
+
+            let start = i;
+            i += 1;
+            while i < n && is_ident_cont(b[i]) {
+                i += 1;
+            }
+            let word = &b[start..i];
+            let mut after_ws = i;
+            while after_ws < n && (b[after_ws] == b' ' || b[after_ws] == b'\t') {
+                after_ws += 1;
+            }
+            let followed_by_space_ident =
+                after_ws > i && after_ws < n && is_ident_start(b[after_ws]);
+
+            if cur_at_stmt_start && delim_depth == 0 && followed_by_space_ident {
+                match word {
+                    b"interface" | b"struct" | b"event" | b"enum" | b"flag"
+                        if cur_line_indent == 0 =>
+                    {
+                        let mut p = after_ws + 1;
+                        while p < n && is_ident_cont(b[p]) {
+                            p += 1;
+                        }
+                        while p < n && (b[p] == b' ' || b[p] == b'\t') {
+                            p += 1;
+                        }
+                        if p < n && b[p] == b':' {
+                            match word {
+                                b"interface" => out[start..i].copy_from_slice(b"class    "),
+                                b"struct" => out[start..i].copy_from_slice(b"class "),
+                                b"event" => out[start..i].copy_from_slice(b"class"),
+                                b"enum" | b"flag" => out[start..i].copy_from_slice(b"with"),
+                                _ => {}
+                            }
+                        }
+                    }
+                    b"log" => {
+                        let mut p = after_ws + 1;
+                        while p < n && is_ident_cont(b[p]) {
+                            p += 1;
+                        }
+                        let next_word = &b[after_ws..p];
+                        let is_py_op = matches!(next_word, b"in" | b"and" | b"or" | b"is" | b"not");
+                        let mut q = p;
+                        while q < n && (b[q] == b' ' || b[q] == b'\t') {
+                            q += 1;
+                        }
+                        if !is_py_op && q < n && (b[q] == b'(' || b[q] == b'.') {
+                            out[start..i].copy_from_slice(b"not");
+                        }
+                    }
+                    b"for" => {
+                        // Normalize `for <ident>: <Type> in ` -> `for <ident>         in `
+                        let mut p = after_ws;
+                        while p < n && is_ident_cont(b[p]) {
+                            p += 1;
+                        }
+                        let mut colon_p = p;
+                        while colon_p < n && (b[colon_p] == b' ' || b[colon_p] == b'\t') {
+                            colon_p += 1;
+                        }
+                        if colon_p < n && b[colon_p] == b':' {
+                            let mut scan = colon_p + 1;
+                            let mut brk = 0i32;
+                            let mut in_kw_pos = None;
+                            while scan < n && b[scan] != b'\n' && b[scan] != b'#' {
+                                if b[scan] == b'[' || b[scan] == b'(' {
+                                    brk += 1;
+                                } else if b[scan] == b']' || b[scan] == b')' {
+                                    brk -= 1;
+                                } else if brk == 0
+                                    && scan + 2 <= n
+                                    && &b[scan..scan + 2] == b"in"
+                                    && (scan == 0 || b[scan - 1] == b' ' || b[scan - 1] == b'\t')
+                                    && (scan + 2 < n
+                                        && (b[scan + 2] == b' '
+                                            || b[scan + 2] == b'\t'
+                                            || b[scan + 2] == b'('))
+                                {
+                                    in_kw_pos = Some(scan);
+                                    break;
+                                }
+                                scan += 1;
+                            }
+                            if let Some(in_pos) = in_kw_pos {
+                                for slot in &mut out[colon_p..in_pos] {
+                                    *slot = b' ';
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if matches!(word, b"extcall" | b"staticcall") {
+                let mut la = after_ws;
+                let mut crossed_sep = after_ws > i;
+                loop {
+                    if la < n && b[la] == b'\\' {
+                        let mut k = la + 1;
+                        if k < n && b[k] == b'\r' {
+                            k += 1;
+                        }
+                        if k < n && b[k] == b'\n' {
+                            la = k + 1;
+                            crossed_sep = true;
+                            while la < n && matches!(b[la], b' ' | b'\t' | b'\r') {
+                                la += 1;
+                            }
+                            continue;
+                        }
+                    }
+                    if delim_depth > 0 && la < n {
+                        if b[la] == b'#' {
+                            while la < n && b[la] != b'\n' {
+                                la += 1;
+                            }
+                            continue;
+                        }
+                        if matches!(b[la], b'\r' | b'\n' | b' ' | b'\t') {
+                            la += 1;
+                            crossed_sep = true;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                let next_is_non_op_ident = if la < n && is_ident_start(b[la]) {
+                    let mut p = la + 1;
+                    while p < n && is_ident_cont(b[p]) {
+                        p += 1;
+                    }
+                    !matches!(&b[la..p], b"in" | b"and" | b"or" | b"is" | b"not")
+                } else {
+                    false
+                };
+                let extcall_ok = la < n
+                    && ((crossed_sep && (next_is_non_op_ident || b[la] == b'('))
+                        || (!crossed_sep && b[la] == b'('));
+                if extcall_ok {
+                    if word == b"extcall" {
+                        out[start..i].copy_from_slice(b"await  ");
+                    } else {
+                        out[start..i].copy_from_slice(b"await     ");
+                    }
+                }
+            }
+            continue;
+        }
+
+        at_line_start = false;
+        match ch {
+            b'(' | b'[' | b'{' => {
+                delim_depth += 1;
+                at_stmt_start = false;
+            }
+            b')' | b']' | b'}' => {
+                delim_depth = delim_depth.saturating_sub(1);
+                at_stmt_start = false;
+            }
+            b';' => {
+                at_stmt_start = delim_depth == 0;
+            }
+            _ => {
+                at_stmt_start = false;
+            }
+        }
+        i += 1;
+    }
+
+    debug_assert_eq!(out.len(), source.len());
+    if out.as_slice() == b {
+        std::borrow::Cow::Borrowed(source)
+    } else {
+        // SAFETY: Only pure ASCII keyword/annotation slices were overwritten with equal-length ASCII bytes.
+        std::borrow::Cow::Owned(String::from_utf8(out).unwrap_or_else(|_| source.to_string()))
+    }
+}
+
+pub fn parse_source_tree(source: &str, ext: &str) -> Option<tree_sitter::Tree> {
+    let ext_l = ext.trim_start_matches('.').to_ascii_lowercase();
+    let lang = language_for_ext(&ext_l)?;
+    let mut parser = Parser::new();
+    parser.set_language(&lang).ok()?;
+    if is_vyper_ext(&ext_l) {
+        let shadow = normalize_vyper_for_ts(source);
+        parser.parse(shadow.as_ref(), None)
+    } else {
+        parser.parse(source, None)
     }
 }
 
@@ -219,6 +536,9 @@ pub fn verify_syntax(source: &str, ext: &str) -> Result<(), String> {
     }
     if ext_l == "toml" {
         return verify_toml_basic(source);
+    }
+    if is_vyper_ext(&ext_l) {
+        return verify_vyper_syntax(source);
     }
     let Some(lang) = language_for_ext(&ext_l) else {
         return Ok(());
@@ -603,6 +923,9 @@ fn scan_solidity_items(root: Node, src: &[u8], lines: &[&str], items: &mut Vec<S
 
 pub fn scan_symbols(source: &str, ext: &str) -> Vec<SymbolSpan> {
     let ext_l = ext.trim_start_matches('.').to_ascii_lowercase();
+    if is_vyper_ext(&ext_l) {
+        return scan_vyper_symbols(source);
+    }
     let Some(lang) = language_for_ext(&ext_l) else {
         return Vec::new();
     };
@@ -945,6 +1268,882 @@ pub fn find_symbol_span(source: &str, ext: &str, symbol: &str) -> Option<SymbolS
     None
 }
 
+#[derive(Debug, Clone)]
+struct VyTok {
+    text: String,
+    depth: usize,
+    line: usize,
+}
+
+#[derive(Debug, Clone)]
+struct VyLogicalLine {
+    start_line: usize,
+    end_line: usize,
+    indent: usize,
+    tokens: Vec<VyTok>,
+}
+
+fn is_vy_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn lex_vyper_source(source: &str) -> (Vec<VyLogicalLine>, Vec<(usize, usize)>, Option<String>) {
+    let bytes = source.as_bytes();
+    let n = bytes.len();
+    let mut i = if source.starts_with('\u{feff}') { 3 } else { 0 };
+    let mut line_no = 1usize;
+    let mut line_start_byte = i;
+    let mut at_phys_line_start = true;
+    let mut cur_phys_indent = 0usize;
+
+    let mut delim_stack: Vec<(u8, usize, usize)> = Vec::new();
+    let mut cur_ll_start: Option<usize> = None;
+    let mut cur_ll_indent = 0usize;
+    let mut cur_tokens: Vec<VyTok> = Vec::new();
+    let mut logical_lines: Vec<VyLogicalLine> = Vec::new();
+    let mut non_code: Vec<(usize, usize)> = Vec::new();
+    let mut first_err: Option<String> = None;
+
+    let mut set_err = |msg: String| {
+        if first_err.is_none() {
+            first_err = Some(msg);
+        }
+    };
+
+    let flush_ll = |end_ln: usize,
+                    cur_ll_start: &mut Option<usize>,
+                    cur_ll_indent: &mut usize,
+                    cur_tokens: &mut Vec<VyTok>,
+                    logical_lines: &mut Vec<VyLogicalLine>| {
+        if !cur_tokens.is_empty() {
+            let s_ln = cur_ll_start.take().unwrap_or(end_ln);
+            logical_lines.push(VyLogicalLine {
+                start_line: s_ln,
+                end_line: end_ln.max(s_ln),
+                indent: *cur_ll_indent,
+                tokens: std::mem::take(cur_tokens),
+            });
+        } else {
+            *cur_ll_start = None;
+        }
+    };
+
+    let is_ident_cont = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+
+    while i < n {
+        if at_phys_line_start {
+            cur_phys_indent = 0;
+            while i < n && (bytes[i] == b' ' || bytes[i] == b'\t') {
+                cur_phys_indent += if bytes[i] == b'\t' { 4 } else { 1 };
+                i += 1;
+            }
+            at_phys_line_start = false;
+            if i >= n {
+                break;
+            }
+        }
+
+        let b = bytes[i];
+        let col_1idx = (i - line_start_byte) + 1;
+
+        if b == b'\r' {
+            i += 1;
+            continue;
+        }
+        if b == b'\n' {
+            if delim_stack.is_empty() {
+                flush_ll(
+                    line_no,
+                    &mut cur_ll_start,
+                    &mut cur_ll_indent,
+                    &mut cur_tokens,
+                    &mut logical_lines,
+                );
+            }
+            i += 1;
+            line_no += 1;
+            line_start_byte = i;
+            at_phys_line_start = true;
+            continue;
+        }
+        if b == b' ' || b == b'\t' {
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            let c_start = i;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            let c_end = if i > c_start && bytes[i - 1] == b'\r' {
+                i - 1
+            } else {
+                i
+            };
+            if c_start < c_end {
+                non_code.push((c_start, c_end));
+            }
+            continue;
+        }
+        if b == b'\\' {
+            // Explicit line continuation
+            let mut k = i + 1;
+            while k < n && (bytes[k] == b' ' || bytes[k] == b'\t' || bytes[k] == b'\r') {
+                k += 1;
+            }
+            if k < n && bytes[k] == b'\n' {
+                if cur_ll_start.is_none() {
+                    cur_ll_start = Some(line_no);
+                    cur_ll_indent = cur_phys_indent;
+                }
+                i = k + 1;
+                line_no += 1;
+                line_start_byte = i;
+                at_phys_line_start = true;
+                continue;
+            } else {
+                set_err(format!(
+                    "SyntaxError at L{line_no}:{col_1idx} unexpected character after line continuation"
+                ));
+                i += 1;
+                continue;
+            }
+        }
+
+        if cur_ll_start.is_none() {
+            cur_ll_start = Some(line_no);
+            cur_ll_indent = cur_phys_indent;
+        }
+
+        // String / docstring / hex-bytes literal (`"""`, `'''`, `"`, `'`, with optional `b`/`r`/`x` prefix)
+        let str_quote_idx = if b == b'"' || b == b'\'' {
+            Some(i)
+        } else if matches!(b, b'b' | b'B' | b'r' | b'R' | b'x' | b'X')
+            && i + 1 < n
+            && (bytes[i + 1] == b'"' || bytes[i + 1] == b'\'')
+        {
+            Some(i + 1)
+        } else {
+            None
+        };
+
+        if let Some(qp) = str_quote_idx {
+            let s_start = i;
+            let s_line = line_no;
+            let q = bytes[qp];
+            let triple = qp + 2 < n && bytes[qp + 1] == q && bytes[qp + 2] == q;
+            i = if triple { qp + 3 } else { qp + 1 };
+            let mut closed = false;
+            while i < n {
+                let c = bytes[i];
+                if c == b'\\' {
+                    if i + 1 < n {
+                        if bytes[i + 1] == b'\n' {
+                            line_no += 1;
+                            line_start_byte = i + 2;
+                            i += 2;
+                            continue;
+                        } else if bytes[i + 1] == b'\r' && i + 2 < n && bytes[i + 2] == b'\n' {
+                            line_no += 1;
+                            line_start_byte = i + 3;
+                            i += 3;
+                            continue;
+                        }
+                        let nxt_len = source[i + 1..]
+                            .chars()
+                            .next()
+                            .map(char::len_utf8)
+                            .unwrap_or(1);
+                        i += 1 + nxt_len;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                if triple {
+                    if i + 2 < n && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                        i += 3;
+                        closed = true;
+                        break;
+                    }
+                    if c == b'\n' {
+                        line_no += 1;
+                        line_start_byte = i + 1;
+                    }
+                    let ch_len = source[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+                    i += ch_len;
+                } else {
+                    if c == q {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    if c == b'\n' {
+                        break;
+                    }
+                    let ch_len = source[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+                    i += ch_len;
+                }
+            }
+            if !closed {
+                set_err(format!(
+                    "SyntaxError at L{s_line}:{col_1idx} unterminated string literal"
+                ));
+            }
+            if s_start < i {
+                non_code.push((s_start, i));
+            }
+            cur_tokens.push(VyTok {
+                text: "\"str\"".to_string(),
+                depth: delim_stack.len(),
+                line: s_line,
+            });
+            continue;
+        }
+
+        // Delimiters
+        if matches!(b, b'(' | b'[' | b'{') {
+            let depth = delim_stack.len();
+            cur_tokens.push(VyTok {
+                text: (b as char).to_string(),
+                depth,
+                line: line_no,
+            });
+            delim_stack.push((b, line_no, col_1idx));
+            i += 1;
+            continue;
+        }
+        if matches!(b, b')' | b']' | b'}') {
+            let expected_open = match b {
+                b')' => b'(',
+                b']' => b'[',
+                _ => b'{',
+            };
+            match delim_stack.pop() {
+                Some((open, _, _)) if open == expected_open => {}
+                Some((open, o_ln, o_col)) => {
+                    set_err(format!(
+                        "SyntaxError at L{line_no}:{col_1idx} mismatched `{}` for `{}` opened at L{o_ln}:{o_col}",
+                        b as char, open as char
+                    ));
+                }
+                None => {
+                    set_err(format!(
+                        "SyntaxError at L{line_no}:{col_1idx} unmatched closing `{}`",
+                        b as char
+                    ));
+                }
+            }
+            cur_tokens.push(VyTok {
+                text: (b as char).to_string(),
+                depth: delim_stack.len(),
+                line: line_no,
+            });
+            i += 1;
+            continue;
+        }
+
+        // Identifiers & keywords
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < n && is_ident_cont(bytes[i]) {
+                i += 1;
+            }
+            cur_tokens.push(VyTok {
+                text: source[start..i].to_string(),
+                depth: delim_stack.len(),
+                line: line_no,
+            });
+            continue;
+        }
+
+        // Numeric literals (`10_000`, `0x1234`, `1.5e18`)
+        if b.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < n
+                && (bytes[i].is_ascii_alphanumeric()
+                    || bytes[i] == b'_'
+                    || (bytes[i] == b'.' && i + 1 < n && bytes[i + 1].is_ascii_digit()))
+            {
+                i += 1;
+            }
+            cur_tokens.push(VyTok {
+                text: source[start..i].to_string(),
+                depth: delim_stack.len(),
+                line: line_no,
+            });
+            continue;
+        }
+
+        // Ellipsis `...` and multi-char operators
+        let op_len = if i + 3 <= n
+            && matches!(&bytes[i..i + 3], b"..." | b"<<=" | b">>=" | b"//=" | b"**=")
+        {
+            3
+        } else if i + 2 <= n
+            && matches!(
+                &bytes[i..i + 2],
+                b"=="
+                    | b"!="
+                    | b"<="
+                    | b">="
+                    | b"->"
+                    | b":="
+                    | b"**"
+                    | b"//"
+                    | b"<<"
+                    | b">>"
+                    | b"+="
+                    | b"-="
+                    | b"*="
+                    | b"/="
+                    | b"%="
+                    | b"&="
+                    | b"|="
+                    | b"^="
+            )
+        {
+            2
+        } else {
+            source[i..].chars().next().map(char::len_utf8).unwrap_or(1)
+        };
+        let tok_s = &source[i..i + op_len];
+        cur_tokens.push(VyTok {
+            text: tok_s.to_string(),
+            depth: delim_stack.len(),
+            line: line_no,
+        });
+        i += op_len;
+    }
+
+    if let Some((open, o_ln, o_col)) = delim_stack.last() {
+        set_err(format!(
+            "SyntaxError at L{o_ln}:{o_col} unclosed delimiter `{}`",
+            *open as char
+        ));
+    }
+    flush_ll(
+        line_no,
+        &mut cur_ll_start,
+        &mut cur_ll_indent,
+        &mut cur_tokens,
+        &mut logical_lines,
+    );
+
+    (logical_lines, merge_byte_ranges(non_code), first_err)
+}
+
+fn is_dangling_vyper_tail_op(tok: &str) -> bool {
+    matches!(
+        tok,
+        "=" | "+="
+            | "-="
+            | "*="
+            | "/="
+            | "%="
+            | "&="
+            | "|="
+            | "^="
+            | "<<="
+            | ">>="
+            | "//="
+            | "**="
+            | "+"
+            | "-"
+            | "*"
+            | "/"
+            | "//"
+            | "%"
+            | "**"
+            | "=="
+            | "!="
+            | "<"
+            | "<="
+            | ">"
+            | ">="
+            | "->"
+            | ":="
+            | "."
+            | ":"
+            | "@"
+            | "and"
+            | "or"
+            | "not"
+            | "in"
+            | "is"
+    )
+}
+
+fn is_binary_assign_tok(tok: &str) -> bool {
+    matches!(
+        tok,
+        "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>="
+    )
+}
+
+fn verify_vyper_simple_stmt(tokens: &[VyTok], fallback_ln: usize) -> Result<(), String> {
+    if tokens.is_empty() {
+        return Err(format!("SyntaxError at L{fallback_ln}: empty statement"));
+    }
+    let mut start = 0usize;
+    for (idx, t) in tokens.iter().enumerate() {
+        if t.depth == 0 && t.text == ";" {
+            if idx == start {
+                return Err(format!(
+                    "SyntaxError at L{}: empty statement before `;`",
+                    t.line
+                ));
+            }
+            verify_vyper_single_simple_stmt(&tokens[start..idx])?;
+            start = idx + 1;
+        }
+    }
+    if start < tokens.len() {
+        verify_vyper_single_simple_stmt(&tokens[start..])?;
+    }
+    Ok(())
+}
+
+fn verify_vyper_single_simple_stmt(tokens: &[VyTok]) -> Result<(), String> {
+    let ln = tokens[0].line;
+    let first = tokens[0].text.as_str();
+    if matches!(first, "contract" | "function" | "pragma")
+        && tokens[0].depth == 0
+        && tokens
+            .get(1)
+            .is_some_and(|t| is_vy_ident(&t.text) || first == "pragma")
+    {
+        return Err(format!(
+            "SyntaxError at L{ln}: invalid Vyper statement keyword `{first}`"
+        ));
+    }
+    let last_top = tokens
+        .iter()
+        .rev()
+        .find(|t| t.depth == 0)
+        .unwrap_or(&tokens[tokens.len() - 1]);
+    if last_top.depth == 0 && is_dangling_vyper_tail_op(&last_top.text) {
+        return Err(format!(
+            "SyntaxError at L{}: incomplete expression after `{}`",
+            last_top.line, last_top.text
+        ));
+    }
+    for pair in tokens.windows(2) {
+        if pair[0].depth == 0
+            && pair[1].depth == 0
+            && is_binary_assign_tok(&pair[0].text)
+            && is_binary_assign_tok(&pair[1].text)
+        {
+            return Err(format!(
+                "SyntaxError at L{}: unexpected `{}`",
+                pair[1].line, pair[1].text
+            ));
+        }
+    }
+    if let Some(colon_pos) = tokens.iter().position(|t| t.depth == 0 && t.text == ":") {
+        if colon_pos == 0 || colon_pos + 1 >= tokens.len() {
+            return Err(format!(
+                "SyntaxError at L{ln}: invalid type annotation or directive around `:`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn find_vyper_block_colon_idx(tokens: &[VyTok]) -> Result<Option<usize>, String> {
+    if tokens.is_empty() || tokens[0].depth != 0 {
+        return Ok(None);
+    }
+    let ln = tokens[0].line;
+    let kw = tokens[0].text.as_str();
+    match kw {
+        "def" => {
+            let Some(name_tok) = tokens.get(1) else {
+                return Err(format!(
+                    "SyntaxError at L{ln}: missing function name after `def`"
+                ));
+            };
+            if !is_vy_ident(&name_tok.text) {
+                return Err(format!(
+                    "SyntaxError at L{ln}: invalid function name `{}`",
+                    name_tok.text
+                ));
+            }
+            if tokens.get(2).map(|t| t.text.as_str()) != Some("(") {
+                return Err(format!(
+                    "SyntaxError at L{ln}: expected `(` after `def {}`",
+                    name_tok.text
+                ));
+            }
+            let Some(close_paren) = tokens
+                .iter()
+                .enumerate()
+                .skip(3)
+                .find(|(_, t)| t.depth == 0 && t.text == ")")
+                .map(|(idx, _)| idx)
+            else {
+                return Err(format!(
+                    "SyntaxError at L{ln}: unclosed parameter list in `def {}`",
+                    name_tok.text
+                ));
+            };
+            let Some(colon_idx) = tokens
+                .iter()
+                .enumerate()
+                .skip(close_paren + 1)
+                .find(|(_, t)| t.depth == 0 && t.text == ":")
+                .map(|(idx, _)| idx)
+            else {
+                return Err(format!(
+                    "SyntaxError at L{ln}: missing `:` in `def {}` header",
+                    name_tok.text
+                ));
+            };
+            if let Some(arrow_rel) = tokens[close_paren + 1..colon_idx]
+                .iter()
+                .position(|t| t.depth == 0 && t.text == "->")
+            {
+                let arrow_idx = close_paren + 1 + arrow_rel;
+                if arrow_idx + 1 >= colon_idx {
+                    return Err(format!(
+                        "SyntaxError at L{ln}: missing return type after `->`"
+                    ));
+                }
+            }
+            Ok(Some(colon_idx))
+        }
+        "interface" | "struct" | "event" | "enum" | "flag" => {
+            let Some(name_tok) = tokens.get(1) else {
+                return Err(format!("SyntaxError at L{ln}: missing name after `{kw}`"));
+            };
+            if !is_vy_ident(&name_tok.text) {
+                return Err(format!(
+                    "SyntaxError at L{ln}: invalid `{kw}` identifier `{}`",
+                    name_tok.text
+                ));
+            }
+            let Some(colon_idx) = tokens
+                .iter()
+                .enumerate()
+                .skip(2)
+                .find(|(_, t)| t.depth == 0 && t.text == ":")
+                .map(|(idx, _)| idx)
+            else {
+                return Err(format!(
+                    "SyntaxError at L{ln}: missing `:` after `{kw} {}`",
+                    name_tok.text
+                ));
+            };
+            Ok(Some(colon_idx))
+        }
+        "for" => {
+            let Some(in_idx) = tokens
+                .iter()
+                .enumerate()
+                .skip(1)
+                .find(|(_, t)| t.depth == 0 && t.text == "in")
+                .map(|(idx, _)| idx)
+            else {
+                return Err(format!("SyntaxError at L{ln}: missing `in` in `for` loop"));
+            };
+            if in_idx <= 1 {
+                return Err(format!(
+                    "SyntaxError at L{ln}: missing loop target in `for`"
+                ));
+            }
+            let Some(colon_idx) = tokens
+                .iter()
+                .enumerate()
+                .skip(in_idx + 1)
+                .find(|(_, t)| t.depth == 0 && t.text == ":")
+                .map(|(idx, _)| idx)
+            else {
+                return Err(format!("SyntaxError at L{ln}: missing `:` in `for` loop"));
+            };
+            if colon_idx == in_idx + 1 {
+                return Err(format!(
+                    "SyntaxError at L{ln}: missing iterable in `for` loop"
+                ));
+            }
+            Ok(Some(colon_idx))
+        }
+        "if" | "elif" => {
+            let Some(colon_idx) = tokens
+                .iter()
+                .enumerate()
+                .skip(1)
+                .find(|(_, t)| t.depth == 0 && t.text == ":")
+                .map(|(idx, _)| idx)
+            else {
+                return Err(format!(
+                    "SyntaxError at L{ln}: missing `:` in `{kw}` statement"
+                ));
+            };
+            if colon_idx == 1 {
+                return Err(format!(
+                    "SyntaxError at L{ln}: missing condition after `{kw}`"
+                ));
+            }
+            Ok(Some(colon_idx))
+        }
+        "else" => {
+            if tokens.get(1).map(|t| (t.depth, t.text.as_str())) != Some((0, ":")) {
+                return Err(format!("SyntaxError at L{ln}: expected `:` after `else`"));
+            }
+            Ok(Some(1))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn verify_vyper_syntax(source: &str) -> Result<(), String> {
+    let (logical_lines, _, lex_err) = lex_vyper_source(source);
+    if let Some(err) = lex_err {
+        return Err(err);
+    }
+
+    let mut indent_stack: Vec<usize> = vec![0];
+    let mut expect_indent = false;
+    let mut pending_decorator: Option<(usize, usize)> = None;
+
+    for ll in &logical_lines {
+        let ln = ll.start_line;
+        let cur_top = *indent_stack.last().unwrap_or(&0);
+        if expect_indent {
+            if ll.indent <= cur_top {
+                return Err(format!("SyntaxError at L{ln}: expected an indented block"));
+            }
+            indent_stack.push(ll.indent);
+            expect_indent = false;
+        } else if ll.indent > cur_top {
+            return Err(format!("SyntaxError at L{ln}: unexpected indent"));
+        } else if ll.indent < cur_top {
+            while indent_stack.last().copied().unwrap_or(0) > ll.indent {
+                indent_stack.pop();
+            }
+            if indent_stack.last().copied().unwrap_or(0) != ll.indent {
+                return Err(format!(
+                    "SyntaxError at L{ln}: unindent does not match any outer indentation level"
+                ));
+            }
+        }
+
+        if ll.tokens[0].depth == 0 && ll.tokens[0].text == "@" {
+            let Some(dec_name) = ll.tokens.get(1) else {
+                return Err(format!("SyntaxError at L{ln}: empty `@` decorator"));
+            };
+            if !is_vy_ident(&dec_name.text) {
+                return Err(format!(
+                    "SyntaxError at L{ln}: invalid decorator name `{}`",
+                    dec_name.text
+                ));
+            }
+            if ll.tokens.iter().any(|t| t.depth == 0 && t.text == ":") {
+                return Err(format!("SyntaxError at L{ln}: unexpected `:` in decorator"));
+            }
+            let last_tok = &ll.tokens[ll.tokens.len() - 1];
+            if last_tok.depth == 0 && is_dangling_vyper_tail_op(&last_tok.text) {
+                return Err(format!(
+                    "SyntaxError at L{}: incomplete decorator expression",
+                    last_tok.line
+                ));
+            }
+            if let Some((prev_ln, prev_ind)) = pending_decorator {
+                if prev_ind != ll.indent {
+                    return Err(format!(
+                        "SyntaxError at L{ln}: misaligned decorator following L{prev_ln}"
+                    ));
+                }
+            } else {
+                pending_decorator = Some((ln, ll.indent));
+            }
+            continue;
+        }
+
+        if let Some((dec_ln, dec_ind)) = pending_decorator.take() {
+            if ll.indent != dec_ind || ll.tokens[0].text != "def" {
+                return Err(format!(
+                    "SyntaxError at L{dec_ln}: decorator must be followed by `def` at matching indentation"
+                ));
+            }
+        }
+
+        if let Some(colon_idx) = find_vyper_block_colon_idx(&ll.tokens)? {
+            if colon_idx + 1 == ll.tokens.len() {
+                expect_indent = true;
+            } else {
+                verify_vyper_simple_stmt(&ll.tokens[colon_idx + 1..], ln)?;
+                expect_indent = false;
+            }
+        } else {
+            verify_vyper_simple_stmt(&ll.tokens, ln)?;
+        }
+    }
+
+    if let Some((dec_ln, _)) = pending_decorator {
+        return Err(format!(
+            "SyntaxError at L{dec_ln}: dangling decorator at end of file"
+        ));
+    }
+    if expect_indent {
+        let last_ln = logical_lines.last().map(|l| l.end_line).unwrap_or(1);
+        return Err(format!(
+            "SyntaxError at L{last_ln}: expected an indented block at end of file"
+        ));
+    }
+    Ok(())
+}
+
+fn has_inline_suite_after_colon(tokens: &[VyTok]) -> bool {
+    if let Ok(Some(colon_idx)) = find_vyper_block_colon_idx(tokens) {
+        return colon_idx + 1 < tokens.len();
+    }
+    if let Some(colon_idx) = tokens.iter().rposition(|t| t.depth == 0 && t.text == ":") {
+        return colon_idx + 1 < tokens.len();
+    }
+    false
+}
+
+fn scan_vyper_symbols(source: &str) -> Vec<SymbolSpan> {
+    let (lls, _, _) = lex_vyper_source(source);
+    let mut items = Vec::new();
+    let mut pending_dec_start: Option<usize> = None;
+    let mut idx = 0usize;
+
+    while idx < lls.len() {
+        let ll = &lls[idx];
+        if ll.indent != 0 {
+            idx += 1;
+            continue;
+        }
+        let first = ll.tokens[0].text.as_str();
+        if ll.tokens[0].depth == 0 && first == "@" {
+            pending_dec_start.get_or_insert(ll.start_line);
+            idx += 1;
+            continue;
+        }
+
+        let dec_start = pending_dec_start.take();
+        if matches!(
+            first,
+            "def" | "interface" | "struct" | "event" | "enum" | "flag"
+        ) {
+            if let Some(name_tok) = ll.tokens.get(1).filter(|t| is_vy_ident(&t.text)) {
+                let name = name_tok.text.clone();
+                let start_line = dec_start.unwrap_or(ll.start_line);
+                let inline_suite = has_inline_suite_after_colon(&ll.tokens);
+                let mut end_line = ll.end_line;
+                let mut body_end_idx = idx;
+                if !inline_suite {
+                    let mut j = idx + 1;
+                    while j < lls.len() && lls[j].indent > 0 {
+                        end_line = lls[j].end_line;
+                        body_end_idx = j;
+                        j += 1;
+                    }
+                }
+                items.push(SymbolSpan {
+                    qual: name.clone(),
+                    short: name.clone(),
+                    kind: first.to_string(),
+                    start_line,
+                    end_line,
+                    indent_col: 0,
+                });
+
+                if first == "interface" && body_end_idx > idx {
+                    let mut m_dec_start: Option<(usize, usize)> = None;
+                    let mut m_idx = idx + 1;
+                    while m_idx <= body_end_idx {
+                        let m_ll = &lls[m_idx];
+                        let m_first = m_ll.tokens[0].text.as_str();
+                        if m_ll.tokens[0].depth == 0 && m_first == "@" {
+                            m_dec_start.get_or_insert((m_ll.start_line, m_ll.indent));
+                            m_idx += 1;
+                            continue;
+                        }
+                        let m_dec = m_dec_start.take();
+                        if m_first == "def" {
+                            if let Some(mn_tok) =
+                                m_ll.tokens.get(1).filter(|t| is_vy_ident(&t.text))
+                            {
+                                let mname = mn_tok.text.clone();
+                                let (m_start, m_indent) =
+                                    m_dec.unwrap_or((m_ll.start_line, m_ll.indent));
+                                let m_inline = has_inline_suite_after_colon(&m_ll.tokens);
+                                let mut m_end = m_ll.end_line;
+                                if !m_inline {
+                                    let mut k = m_idx + 1;
+                                    while k <= body_end_idx && lls[k].indent > m_ll.indent {
+                                        m_end = lls[k].end_line;
+                                        k += 1;
+                                    }
+                                }
+                                items.push(SymbolSpan {
+                                    qual: format!("{name}.{mname}"),
+                                    short: mname,
+                                    kind: "fn_decl".to_string(),
+                                    start_line: m_start,
+                                    end_line: m_end,
+                                    indent_col: m_indent,
+                                });
+                            }
+                        }
+                        m_idx += 1;
+                    }
+                }
+            }
+        }
+        idx += 1;
+    }
+
+    items
+}
+
+fn collect_vyper_non_code_ranges(source: &str) -> Vec<(usize, usize)> {
+    let (_, non_code, _) = lex_vyper_source(source);
+    non_code
+}
+
+fn collect_vyper_test_block_ranges(source: &str) -> Vec<(usize, usize)> {
+    let syms = scan_vyper_symbols(source);
+    if syms.is_empty() {
+        return Vec::new();
+    }
+    let mut line_offsets: Vec<(usize, usize)> = Vec::new();
+    let mut off = 0usize;
+    for raw_ln in source.split('\n') {
+        let end_off = (off + raw_ln.len() + 1).min(source.len());
+        line_offsets.push((off, end_off));
+        off += raw_ln.len() + 1;
+    }
+    let mut ranges = Vec::new();
+    for s in syms {
+        if s.kind == "def"
+            && (s.short.starts_with("test_") || s.short.starts_with("invariant_"))
+            && s.start_line >= 1
+            && s.end_line >= s.start_line
+            && s.start_line <= line_offsets.len()
+        {
+            let sb = line_offsets[s.start_line - 1].0;
+            let eb = line_offsets[s.end_line.min(line_offsets.len()) - 1].1;
+            if sb < eb {
+                ranges.push((sb, eb));
+            }
+        }
+    }
+    merge_byte_ranges(ranges)
+}
+
 fn merge_byte_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     if ranges.is_empty() {
         return ranges;
@@ -964,9 +2163,13 @@ fn merge_byte_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
 }
 
 /// Returns sorted, non-overlapping UTF-8 byte ranges for comments and string literals
-/// across Python, TypeScript/TSX, JavaScript, Go, Rust, C, and Solidity.
+/// across Python, Vyper, TypeScript/TSX, JavaScript, Go, Rust, C, and Solidity.
 pub fn collect_non_code_ranges(source: &str, ext: &str) -> Vec<(usize, usize)> {
-    let Some(lang) = language_for_ext(ext) else {
+    let ext_l = ext.trim_start_matches('.').to_ascii_lowercase();
+    if is_vyper_ext(&ext_l) {
+        return collect_vyper_non_code_ranges(source);
+    }
+    let Some(lang) = language_for_ext(&ext_l) else {
         return Vec::new();
     };
     let mut parser = Parser::new();
@@ -1014,7 +2217,11 @@ pub fn collect_non_code_ranges(source: &str, ext: &str) -> Vec<(usize, usize)> {
 /// Returns sorted, non-overlapping UTF-8 byte ranges for inline test modules/functions
 /// (e.g. Rust `#[cfg(test)] mod ...` / `#[test] fn ...`, Python `def test_*` / `class Test*`).
 pub fn collect_test_block_ranges(source: &str, ext: &str) -> Vec<(usize, usize)> {
-    let Some(lang) = language_for_ext(ext) else {
+    let ext_low = ext.trim_start_matches('.').to_ascii_lowercase();
+    if is_vyper_ext(&ext_low) {
+        return collect_vyper_test_block_ranges(source);
+    }
+    let Some(lang) = language_for_ext(&ext_low) else {
         return Vec::new();
     };
     let mut parser = Parser::new();
@@ -1025,7 +2232,6 @@ pub fn collect_test_block_ranges(source: &str, ext: &str) -> Vec<(usize, usize)>
         return Vec::new();
     };
     let src = source.as_bytes();
-    let ext_low = ext.to_ascii_lowercase();
     let mut ranges = Vec::new();
     let mut stack = vec![tree.root_node()];
 
@@ -1413,5 +2619,318 @@ contract ERC4626Vault is IERC4626, ReentrancyBase {
 
         let non_code = collect_non_code_ranges(sol, "sol");
         assert!(!non_code.is_empty());
+    }
+
+    #[test]
+    fn scans_vyper_03_and_04_vault_and_vyi_symbols_decorators_syntax_and_non_code() {
+        let vy_04 = r#"# pragma version ^0.4.0
+"""
+@title Yearn-Style ERC-4626 Vault
+@notice Vyper 0.4 contract exercising modules, flags, structs, events, interfaces & extcall
+"""
+from ethereum.ercs import IERC20
+import ownable
+
+uses: ownable
+exports: ownable.__interface__
+
+interface IERC4626:
+    def deposit(assets: uint256, receiver: address) -> uint256: nonpayable
+    def totalAssets() -> uint256: view
+
+implements: IERC4626
+
+flag VaultRoles:
+    STRATEGY_MANAGER
+    DEBT_ALLOCATOR
+
+enum VaultMode:
+    ACTIVE
+    PAUSED
+
+struct VaultConfig:
+    fee_bps: uint256
+    deposit_cap: uint256
+
+event Deposit:
+    sender: indexed(address)
+    owner: indexed(address)
+    assets: uint256
+    shares: uint256
+
+ASSET: public(immutable(address))
+config: public(VaultConfig)
+balances: public(HashMap[address, uint256])
+
+@deploy
+def __init__(asset_: address, fee_bps_: uint256):
+    ownable.__init__()
+    ASSET = asset_
+    self.config = VaultConfig(fee_bps=fee_bps_, deposit_cap=max_value(uint256))
+
+@internal
+@view
+def _preview_deposit(assets: uint256) -> uint256:
+    # inline comment inside body
+    fee: uint256 = (assets * self.config.fee_bps) // 10_000
+    return assets - fee
+
+@external
+@nonreentrant
+def deposit(
+    assets: uint256,
+    receiver: address = msg.sender,
+) -> uint256:
+    assert assets > 0, "zero assets"
+    shares: uint256 = self._preview_deposit(assets)
+    for i: uint256 in range(2):
+        if i == 1:
+            self.balances[receiver] += shares
+    ok: bool = extcall IERC20(ASSET).transferFrom(msg.sender, self, assets, default_return_value=True)
+    assert ok
+    cur_bal: uint256 = staticcall IERC20(ASSET).balanceOf(self)
+    assert cur_bal >= assets
+    log Deposit(sender=msg.sender, owner=receiver, assets=assets, shares=shares)
+    return shares
+
+@external
+@payable
+@raw_return
+def __default__() -> Bytes[32]:
+    return x"0001"
+"#;
+
+        let vy_03 = r#"# @version ^0.3.10
+interface IOracle:
+    def latestAnswer() -> int128: view
+
+event Rebalanced:
+    caller: indexed(address)
+    delta: uint256
+
+@external
+@nonreentrant("lock")
+def rebalance(oracle: address) -> int128:
+    '''Single-quoted docstring in Vyper 0.3'''
+    ans: int128 = IOracle(oracle).latestAnswer()
+    log Rebalanced(msg.sender, convert(ans, uint256))
+    return ans
+"#;
+
+        let vyi = r#"# pragma version ^0.4.0
+struct ShareSnapshot:
+    price: uint256
+
+event SnapshotTaken:
+    epoch: indexed(uint256)
+
+@external
+@view
+def convertToShares(assets: uint256) -> uint256:
+    ...
+"#;
+
+        assert!(
+            verify_syntax(vy_04, "vy").is_ok(),
+            "{:?}",
+            verify_syntax(vy_04, "vy")
+        );
+        assert!(
+            verify_syntax(vy_03, "vy").is_ok(),
+            "{:?}",
+            verify_syntax(vy_03, "vy")
+        );
+        assert!(
+            verify_syntax(vyi, "vyi").is_ok(),
+            "{:?}",
+            verify_syntax(vyi, "vyi")
+        );
+
+        // Broken syntax cases must fail cleanly
+        assert!(verify_syntax("def broken(x: uint256\n    return x\n", "vy").is_err());
+        assert!(verify_syntax("def broken(x: uint256) -> uint256\n    return x\n", "vy").is_err());
+        assert!(verify_syntax("def broken(x: uint256) -> uint256:\nreturn x\n", "vy").is_err());
+        assert!(verify_syntax(
+            "def broken(x: uint256) -> uint256:\n    y: uint256 =\n",
+            "vy"
+        )
+        .is_err());
+        assert!(
+            verify_syntax("def broken():\n        x: uint256 = 1\n    return\n", "vy").is_err()
+        );
+        assert!(verify_syntax("\"\"\"unterminated docstring\n", "vy").is_err());
+        assert!(verify_syntax("@external\nx: public(uint256)\n", "vy").is_err());
+
+        // Normalized tree-sitter parse must produce 0 ERROR nodes
+        let tree = parse_source_tree(vy_04, "vy").expect("vy tree");
+        assert!(
+            !tree.root_node().has_error(),
+            "unexpected TS error in normalized Vyper AST"
+        );
+
+        let syms = scan_symbols(vy_04, "vy");
+        let pairs: Vec<(&str, &str)> = syms
+            .iter()
+            .map(|s| (s.kind.as_str(), s.qual.as_str()))
+            .collect();
+        for expected in [
+            ("interface", "IERC4626"),
+            ("fn_decl", "IERC4626.deposit"),
+            ("fn_decl", "IERC4626.totalAssets"),
+            ("flag", "VaultRoles"),
+            ("enum", "VaultMode"),
+            ("struct", "VaultConfig"),
+            ("event", "Deposit"),
+            ("def", "__init__"),
+            ("def", "_preview_deposit"),
+            ("def", "deposit"),
+            ("def", "__default__"),
+        ] {
+            assert!(
+                pairs.contains(&expected),
+                "missing {expected:?} in {pairs:?}"
+            );
+        }
+
+        // Verify leading decorators (`@external`, `@nonreentrant`) are included in `def` span!
+        let dep_span = find_symbol_span(vy_04, "vy", "deposit").expect("concrete deposit");
+        assert_eq!(dep_span.kind, "def");
+        let lines_04: Vec<&str> = vy_04.lines().collect();
+        assert_eq!(lines_04[dep_span.start_line - 1].trim(), "@external");
+        assert_eq!(lines_04[dep_span.start_line].trim(), "@nonreentrant");
+        assert!(lines_04[dep_span.end_line - 1].contains("return shares"));
+
+        // Qualified interface lookup vs bare concrete preference + bare interface-only lookup
+        assert_eq!(
+            find_symbol_span(vy_04, "vy", "IERC4626.deposit")
+                .unwrap()
+                .kind,
+            "fn_decl"
+        );
+        assert_eq!(
+            find_symbol_span(vy_04, "vy", "totalAssets").unwrap().qual,
+            "IERC4626.totalAssets"
+        );
+
+        // `.vyi` interface file spans include `@external` decorator
+        let vyi_span = find_symbol_span(vyi, "vyi", "convertToShares").expect("vyi def");
+        let vyi_lines: Vec<&str> = vyi.lines().collect();
+        assert_eq!(vyi_lines[vyi_span.start_line - 1].trim(), "@external");
+
+        // Non-code ranges cover `#` comments and `"""` / `'''` docstrings
+        let nc_04 = collect_non_code_ranges(vy_04, "vy");
+        let doc_pos = vy_04.find("@title Yearn-Style").unwrap();
+        let cmt_pos = vy_04.find("# inline comment").unwrap();
+        assert!(range_is_covered(&nc_04, doc_pos, doc_pos + 10));
+        assert!(range_is_covered(&nc_04, cmt_pos, cmt_pos + 16));
+
+        let nc_03 = collect_non_code_ranges(vy_03, "vy");
+        let sq_doc_pos = vy_03.find("Single-quoted docstring").unwrap();
+        assert!(range_is_covered(&nc_03, sq_doc_pos, sq_doc_pos + 15));
+    }
+
+    #[test]
+    fn vyper_p1_regressions_multiline_norm_contract_var_and_raw_string_escapes() {
+        // P1-1: multiline parenthesized expressions & explicit `\` continuations must NOT
+        // corrupt `flag in mask` / `event in seen` / `log and ok`, while cross-newline `extcall`
+        // / `staticcall` and module `log erc20.Transfer(...)` MUST still normalize cleanly.
+        let vy_p1_1 = r#"# pragma version ^0.4.0
+flag VaultRoles:
+    ADMIN
+
+@external
+@view
+def has_role(flag: VaultRoles, mask: VaultRoles, event: uint256, seen: DynArray[uint256, 4], log: bool, ok: bool) -> bool:
+    a: bool = (
+        flag in mask
+    )
+    b: bool = \
+        event in seen
+    c: bool = (
+        log and ok
+    )
+    bal: uint256 = (
+        staticcall
+        IERC20(msg.sender).balanceOf(self)
+    )
+    sent: bool = extcall \
+        IERC20(msg.sender).transfer(self, bal)
+    return a and b and c and sent
+"#;
+        let norm = normalize_vyper_for_ts(vy_p1_1);
+        assert_eq!(norm.len(), vy_p1_1.len());
+        assert!(
+            norm.contains("flag in mask"),
+            "must not rewrite `flag in mask` inside parens: {norm}"
+        );
+        assert!(
+            norm.contains("event in seen"),
+            "must not rewrite `event in seen` after `\\` continuation: {norm}"
+        );
+        assert!(
+            norm.contains("log and ok"),
+            "must not rewrite `log and ok`: {norm}"
+        );
+        assert!(
+            !norm.contains("staticcall") && !norm.contains("extcall"),
+            "cross-newline staticcall/extcall must normalize to await: {norm}"
+        );
+        assert!(
+            verify_syntax(vy_p1_1, "vy").is_ok(),
+            "{:?}",
+            verify_syntax(vy_p1_1, "vy")
+        );
+        let tree = parse_source_tree(vy_p1_1, "vy").expect("vy tree");
+        assert!(
+            !tree.root_node().has_error(),
+            "multiline Vyper expression must produce 0 TS ERROR nodes"
+        );
+
+        // P1-2: `contract` & `function` as Vyper variable names must pass syntax check,
+        // while Solidity `contract Foo {` / `function f()` / `pragma solidity` must fail.
+        let vy_p1_2 = r#"# pragma version ^0.4.0
+contract: public(address)
+
+@external
+def deploy(bp: address) -> address:
+    contract: address = create_from_blueprint(bp)
+    self.contract = contract
+    return contract
+"#;
+        assert!(
+            verify_syntax(vy_p1_2, "vy").is_ok(),
+            "valid Vyper `contract` variable must pass: {:?}",
+            verify_syntax(vy_p1_2, "vy")
+        );
+        assert!(verify_syntax("contract Foo:\n    pass\n", "vy").is_err());
+        assert!(verify_syntax("function deposit():\n    pass\n", "vy").is_err());
+        assert!(verify_syntax("pragma solidity ^0.8.24\n", "vy").is_err());
+
+        // P1-3: raw string `r"a\"b"` & `r"a\"#b"` must skip `\"` without false unterminated error
+        // or bogus `#` comment split swallowing trailing code, and preserve line counts across `\\\n` / `\\\r\n`.
+        let vy_p1_3 = concat!(
+            "# pragma version ^0.4.0\n",
+            "s1: constant(String[16]) = r\"a\\\"b\"\n",
+            "s2: constant(String[16]) = r\"a\\\"#b\"; after_raw: uint256 = 1\n",
+            "s3: constant(String[16]) = r\"a\\\\\"\n",
+            "s4: constant(String[32]) = r\"line1\\\nline2\"\n",
+            "s5: constant(String[32]) = r\"line3\\\r\nline4\"\n",
+            "# real trailing comment\n",
+        );
+        assert!(
+            verify_syntax(vy_p1_3, "vy").is_ok(),
+            "raw string escapes must pass verify_syntax: {:?}",
+            verify_syntax(vy_p1_3, "vy")
+        );
+        let nc = collect_non_code_ranges(vy_p1_3, "vy");
+        let real_cmt = vy_p1_3.find("# real trailing comment").unwrap();
+        assert!(range_is_covered(&nc, real_cmt, real_cmt + 10));
+        // Code AFTER `r"a\"#b"` on the same line must remain real code (NOT swallowed by bogus `#b` comment)!
+        let after_raw = vy_p1_3.find("after_raw").unwrap();
+        assert!(
+            !range_is_covered(&nc, after_raw, after_raw + 9),
+            "`after_raw` following `r\"a\\\"#b\"` must not be swallowed into a comment range"
+        );
+        assert!(verify_syntax("bad: String[8] = r\"a\\\"\n", "vy").is_err());
     }
 }

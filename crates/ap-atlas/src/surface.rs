@@ -22,6 +22,16 @@ pub const ALL_AXES: &[&str] = &[
     "service_priv_acl",
 ];
 
+pub const VYPER_AXES: &[&str] = &[
+    "vy_raw_call",
+    "vy_external_call",
+    "vy_unsafe_math",
+    "vy_value_transfer",
+    "vy_proxy_create",
+    "vy_sig_auth",
+    "vy_low_level_abi",
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SurfaceItem {
     pub id: String,
@@ -203,7 +213,7 @@ pub(crate) fn guard_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)\b(?:startsWith|commonpath|path\.relative|realpath|canonical|normalize|verify|authenticate|authorize|checkPermission|hasPermission|isTrusted|isWorkspaceTrusted|allowlist|whitelist|csrf|hmac|signature|validate|sanitize|escapeHtml|isSafe|sameOrigin|checkOrigin|requireAuth|onlyOwner|onlyRole|onlyAdmin|onlyGovernance|requiresAuth|nonReentrant|whenNotPaused|_checkOwner|_checkRole|forbidden|403|401)\b",
+            r"(?i)(?:@nonreentrant\b|@internal\b|\bassert\b[^\r\n#;]*\bmsg\.sender\b|\b(?:startsWith|commonpath|path\.relative|realpath|canonical|normalize|verify|authenticate|authorize|checkPermission|hasPermission|isTrusted|isWorkspaceTrusted|allowlist|whitelist|csrf|hmac|signature|validate|sanitize|escapeHtml|isSafe|sameOrigin|checkOrigin|requireAuth|onlyOwner|onlyRole|onlyAdmin|onlyGovernance|requiresAuth|nonReentrant|whenNotPaused|_checkOwner|_checkRole|_check_owner|_check_role|access_control|_require_not_paused|forbidden|403|401)\b)",
         )
         .unwrap()
     })
@@ -216,6 +226,175 @@ fn is_fn_boundary_line(trimmed: &str) -> bool {
         || trimmed.starts_with("receive(")
         || trimmed.starts_with("fallback(")
         || trimmed.starts_with("modifier ")
+        || trimmed.starts_with("def ")
+        || trimmed.starts_with("async def ")
+}
+
+fn mask_guard_window<'a>(
+    text: &'a str,
+    w_start: usize,
+    w_end: usize,
+    is_vy: bool,
+    vy_non_code_ranges: &[(usize, usize)],
+) -> std::borrow::Cow<'a, str> {
+    let slice = text.get(w_start..w_end).unwrap_or("");
+    if slice.is_empty() {
+        return std::borrow::Cow::Borrowed("");
+    }
+    if is_vy {
+        if !vy_non_code_ranges.is_empty() {
+            let mut has_overlap = false;
+            for &(s, e) in vy_non_code_ranges {
+                if s < w_end && e > w_start {
+                    has_overlap = true;
+                    break;
+                }
+            }
+            if !has_overlap {
+                return std::borrow::Cow::Borrowed(slice);
+            }
+            let mut buf = slice.as_bytes().to_vec();
+            for &(s, e) in vy_non_code_ranges {
+                if s < w_end && e > w_start {
+                    let lo = s.max(w_start) - w_start;
+                    let hi = e.min(w_end) - w_start;
+                    for slot in &mut buf[lo..hi] {
+                        if *slot != b'\n' {
+                            *slot = b' ';
+                        }
+                    }
+                }
+            }
+            return std::borrow::Cow::Owned(
+                String::from_utf8(buf).unwrap_or_else(|_| slice.to_string()),
+            );
+        }
+        let local_ranges = collect_vyper_comment_and_string_ranges(slice);
+        if local_ranges.is_empty() {
+            return std::borrow::Cow::Borrowed(slice);
+        }
+        let mut buf = slice.as_bytes().to_vec();
+        let blen = buf.len();
+        for (s, e) in local_ranges {
+            for slot in &mut buf[s..e.min(blen)] {
+                if *slot != b'\n' {
+                    *slot = b' ';
+                }
+            }
+        }
+        return std::borrow::Cow::Owned(
+            String::from_utf8(buf).unwrap_or_else(|_| slice.to_string()),
+        );
+    }
+
+    let b = slice.as_bytes();
+    let n = b.len();
+    let mut out = b.to_vec();
+    let mut modified = false;
+    let mut i = 0usize;
+    while i < n {
+        if (b[i] == b'"' || b[i] == b'\'') && i + 2 < n && b[i + 1] == b[i] && b[i + 2] == b[i] {
+            let q = b[i];
+            let s = i;
+            i += 3;
+            while i < n {
+                if b[i] == b'\\' {
+                    let adv = if i + 1 < n {
+                        1 + slice[i + 1..]
+                            .chars()
+                            .next()
+                            .map(char::len_utf8)
+                            .unwrap_or(1)
+                    } else {
+                        1
+                    };
+                    i = (i + adv).min(n);
+                    continue;
+                }
+                if i + 2 < n && b[i] == q && b[i + 1] == q && b[i + 2] == q {
+                    i += 3;
+                    break;
+                }
+                i += 1;
+            }
+            for slot in &mut out[s..i] {
+                if *slot != b'\n' {
+                    *slot = b' ';
+                }
+            }
+            modified = true;
+            continue;
+        }
+        if b[i] == b'"' || b[i] == b'\'' || b[i] == b'`' {
+            let q = b[i];
+            let mut j = i + 1;
+            let mut found_close = false;
+            while j < n {
+                if b[j] == b'\\' {
+                    j = (j + 2).min(n);
+                    continue;
+                }
+                if b[j] == q {
+                    j += 1;
+                    found_close = true;
+                    break;
+                }
+                if q != b'`' && b[j] == b'\n' {
+                    break;
+                }
+                j += 1;
+            }
+            if found_close {
+                i = j;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if b[i] == b'/' && i + 1 < n && b[i + 1] == b'*' {
+            let s = i;
+            i += 2;
+            while i + 1 < n && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            i = if i + 1 < n { i + 2 } else { n };
+            for slot in &mut out[s..i] {
+                if *slot != b'\n' {
+                    *slot = b' ';
+                }
+            }
+            modified = true;
+            continue;
+        }
+        if b[i] == b'/' && i + 1 < n && b[i + 1] == b'/' {
+            let s = i;
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            for slot in &mut out[s..i] {
+                *slot = b' ';
+            }
+            modified = true;
+            continue;
+        }
+        if b[i] == b'#' && !(i + 1 < n && (b[i + 1] == b'[' || b[i + 1] == b'!')) {
+            let s = i;
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            for slot in &mut out[s..i] {
+                *slot = b' ';
+            }
+            modified = true;
+            continue;
+        }
+        i += 1;
+    }
+    if !modified {
+        std::borrow::Cow::Borrowed(slice)
+    } else {
+        std::borrow::Cow::Owned(String::from_utf8(out).unwrap_or_else(|_| slice.to_string()))
+    }
 }
 
 fn classify_guard_proximity(
@@ -223,6 +402,8 @@ fn classify_guard_proximity(
     byte_start: usize,
     byte_end: usize,
     is_sol: bool,
+    is_vy: bool,
+    vy_non_code_ranges: &[(usize, usize)],
 ) -> (&'static str, i32) {
     // Minified single-line bundles (>400 chars on the match line): scan +-320 byte window
     let line_start = text[..byte_start].rfind('\n').map(|i| i + 1).unwrap_or(0);
@@ -230,8 +411,10 @@ fn classify_guard_proximity(
         .find('\n')
         .map(|i| byte_end + i)
         .unwrap_or(text.len());
+    let cur_trimmed = text[line_start..line_end].trim_start();
+    let on_decorator_line = cur_trimmed.starts_with('@');
     let gre = guard_re();
-    let (before, after) = if line_end.saturating_sub(line_start) > 400 {
+    let (b0, a1) = if line_end.saturating_sub(line_start) > 400 {
         let mut b0 = byte_start.saturating_sub(320).max(line_start);
         while b0 < byte_start && !text.is_char_boundary(b0) {
             b0 += 1;
@@ -240,23 +423,34 @@ fn classify_guard_proximity(
         while a1 > byte_end && !text.is_char_boundary(a1) {
             a1 -= 1;
         }
-        (&text[b0..byte_start], &text[byte_end..a1])
+        (b0, a1)
     } else {
         // Walk up to 12 lines before and 6 lines after, stopping at sibling function headers
+        // while including a function's own contiguous leading `@...` decorators (`@nonreentrant`, `@internal`).
         let mut b0 = line_start;
         let mut back = 0usize;
-        let mut at_fn_header = is_fn_boundary_line(text[line_start..line_end].trim_start());
-        while !at_fn_header && b0 > 0 && back < 12 {
+        let mut in_leading_decorators = on_decorator_line || is_fn_boundary_line(cur_trimmed);
+        while b0 > 0 && back < 12 {
             let prev_end = b0 - 1;
             let new_b0 = text[..prev_end].rfind('\n').map(|i| i + 1).unwrap_or(0);
-            b0 = new_b0;
-            back += 1;
-            if is_fn_boundary_line(text[b0..prev_end].trim_start()) {
-                at_fn_header = true;
+            let prev_trimmed = text[new_b0..prev_end].trim_start();
+            if in_leading_decorators {
+                if !prev_trimmed.starts_with('@') && !prev_trimmed.starts_with('#') {
+                    break;
+                }
+                b0 = new_b0;
+                back += 1;
+            } else {
+                b0 = new_b0;
+                back += 1;
+                if is_fn_boundary_line(prev_trimmed) {
+                    in_leading_decorators = true;
+                }
             }
         }
         let mut a1 = line_end;
         let mut fwd = 0usize;
+        let mut seen_own_def_from_dec = !on_decorator_line;
         while a1 < text.len() && fwd < 6 {
             let next_start = (a1 + 1).min(text.len());
             let next_end = text[next_start..]
@@ -264,19 +458,35 @@ fn classify_guard_proximity(
                 .map(|rel_nl| next_start + rel_nl)
                 .unwrap_or(text.len());
             let next_trimmed = text[next_start..next_end].trim_start();
-            if is_fn_boundary_line(next_trimmed)
-                || next_trimmed.starts_with("def ")
+            if !seen_own_def_from_dec {
+                if is_fn_boundary_line(next_trimmed) {
+                    seen_own_def_from_dec = true;
+                } else if !next_trimmed.starts_with('@') && !next_trimmed.starts_with('#') {
+                    break;
+                }
+            } else if is_fn_boundary_line(next_trimmed)
+                || next_trimmed.starts_with('@')
                 || next_trimmed.starts_with("pub fn ")
                 || next_trimmed.starts_with("fn ")
                 || next_trimmed.starts_with("async fn ")
+                || next_trimmed.starts_with("interface ")
+                || next_trimmed.starts_with("struct ")
+                || next_trimmed.starts_with("event ")
+                || next_trimmed.starts_with("enum ")
+                || next_trimmed.starts_with("flag ")
             {
                 break;
             }
             a1 = next_end;
             fwd += 1;
         }
-        (&text[b0..byte_start], &text[byte_end..a1])
+        (b0, a1)
     };
+
+    let before_clean = mask_guard_window(text, b0, byte_start, is_vy, vy_non_code_ranges);
+    let after_clean = mask_guard_window(text, byte_end, a1, is_vy, vy_non_code_ranges);
+    let before = before_clean.as_ref();
+    let after = after_clean.as_ref();
 
     let mut has_before = gre.is_match(before);
     // In Solidity, modifiers on the function signature (`function upgradeTo(...) external onlyOwner {`)
@@ -287,6 +497,11 @@ fn classify_guard_proximity(
                 has_before = true;
             }
         }
+    }
+    // In Vyper, a guard on an adjacent decorator or function entry (`assert msg.sender ...`) executes
+    // before `@raw_return` encodes the function return payload.
+    if !has_before && is_vy && on_decorator_line && gre.is_match(after) {
+        has_before = true;
     }
     let has_after = !has_before && gre.is_match(after);
     if has_before {
@@ -365,10 +580,17 @@ fn extract_binary_strings(raw: &[u8]) -> String {
     out
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RuleGate {
+    Any,
+    SolOnly,
+    VyOnly,
+}
+
 struct AxisRule {
     axis: &'static str,
     base_score: u32,
-    sol_only: bool,
+    gate: RuleGate,
     re: Regex,
 }
 
@@ -379,7 +601,7 @@ fn axis_rules() -> &'static [AxisRule] {
             AxisRule {
                 axis: "exec_spawn",
                 base_score: 90,
-                sol_only: false,
+                gate: RuleGate::Any,
                 re: Regex::new(
                     r"\b(?:child_process|execFileSync|execFile|execSync|spawnSync|spawn|CreateProcess[AW]?|ShellExecute(?:Ex)?[AW]?|WinExec|ProcessBuilder|Runtime\.getRuntime\(\)\.exec|subprocess\.(?:Popen|run|call|check_output)|os\.system|os/exec|exec\.Command|Command::new)\b",
                 )
@@ -388,7 +610,7 @@ fn axis_rules() -> &'static [AxisRule] {
             AxisRule {
                 axis: "net_listen_rpc",
                 base_score: 92,
-                sol_only: false,
+                gate: RuleGate::Any,
                 re: Regex::new(
                     r"\b(?:createServer|ServerSocket|TcpListener::bind|net\.Listen|WebSocketServer|http\.HandleFunc|ListenAndServe|uvicorn\.run|FastAPI|JsonRpc|LanguageServer|DebugAdapter|startServer|bind\s*\(\s*\(?['\x22]?(?:0\.0\.0\.0|127\.0\.0\.1|localhost)|\.listen\s*\()",
                 )
@@ -397,7 +619,7 @@ fn axis_rules() -> &'static [AxisRule] {
             AxisRule {
                 axis: "net_listen_rpc",
                 base_score: 83,
-                sol_only: false,
+                gate: RuleGate::Any,
                 re: Regex::new(
                     r"['\x22`](/[a-zA-Z0-9_-]{2,24}/(?:v[1-9]|api|rest|graphql|rpc|admin|console|internal|auth|oauth|upload|download|export|import|file|files|proxy|webhook)/[a-zA-Z0-9_./{}$:-]{2,80})['\x22`]|['\x22`](/(?:api|rest|v[1-9]|graphql|rpc|admin|console|internal)/[a-zA-Z0-9_./{}$:-]{3,80})['\x22`]",
                 )
@@ -406,7 +628,7 @@ fn axis_rules() -> &'static [AxisRule] {
             AxisRule {
                 axis: "ipc_pipe_proto",
                 base_score: 88,
-                sol_only: false,
+                gate: RuleGate::Any,
                 re: Regex::new(
                     r"\b(?:ipcMain\.(?:handle|on)|contextBridge\.exposeInMainWorld|setAsDefaultProtocolClient|register(?:File|Http|Buffer|Stream|String)?Protocol|protocol\.handle|CreateNamedPipe[AW]?|ConnectNamedPipe|CallNamedPipe|DeviceIoControl|IoCreateDevice|IoCreateSymbolicLink|METHOD_NEITHER|OnRemoteRequest|ReadFileDescriptor|\\\\\.\\pipe\\|postMessage|addEventListener\s*\(\s*['\x22]message['\x22]|registerUriHandler|open-url|second-instance)\b",
                 )
@@ -415,7 +637,7 @@ fn axis_rules() -> &'static [AxisRule] {
             AxisRule {
                 axis: "fs_path_io",
                 base_score: 82,
-                sol_only: false,
+                gate: RuleGate::Any,
                 re: Regex::new(
                     r"\b(?:Files\.newBufferedReader|Files\.readAllBytes|Files\.write|File\.delete|ZipInputStream|ZipFile|extractAllTo|extractTo|tar\.extract|shutil\.(?:unpack_archive|copy|rmtree)|writeFileSync|readFileSync|createWriteStream|createReadStream|fs\.unlink|fs\.rmSync|fs::write|fs::copy|symlinkSync|MoveFileEx[AW]?|CopyFile[AW]?|PutObject|GetObject|CreatePresigned|presign(?:ed)?Url|downloadUrl|previewUrl|response-content-type)\b",
                 )
@@ -424,7 +646,7 @@ fn axis_rules() -> &'static [AxisRule] {
             AxisRule {
                 axis: "deserialize_parse",
                 base_score: 86,
-                sol_only: false,
+                gate: RuleGate::Any,
                 re: Regex::new(
                     r"\b(?:ObjectInputStream|readObject|yaml\.load|pickle\.loads?|marshal\.loads?|vm\.runIn(?:New|This)?Context|new\s+Function\s*\(|\beval\s*\(|DocumentBuilderFactory|SAXParserFactory|XMLDecoder|XStream|BinaryFormatter|innerHTML|outerHTML|dangerouslySetInnerHTML|insertAdjacentHTML|DOMParser|memcpy_s|memmove_s|ReadBuffer|ReadRawData|ProbeForRead|ProbeForWrite|copy_from_user|copy_to_user)\b",
                 )
@@ -433,7 +655,7 @@ fn axis_rules() -> &'static [AxisRule] {
             AxisRule {
                 axis: "loader_plugin_ext",
                 base_score: 84,
-                sol_only: false,
+                gate: RuleGate::Any,
                 re: Regex::new(
                     r"\b(?:LoadLibrary(?:Ex)?[AW]?|dlopen|URLClassLoader|importlib\.import_module|__import__|require\.resolve|contributes|extensionPath|pluginDir|loadPlugin|executablePath|commandLineArguments|settings\.json)\b",
                 )
@@ -442,7 +664,7 @@ fn axis_rules() -> &'static [AxisRule] {
             AxisRule {
                 axis: "auth_token_cred",
                 base_score: 80,
-                sol_only: false,
+                gate: RuleGate::Any,
                 re: Regex::new(
                     r"\b(?:rejectUnauthorized\s*:\s*false|InsecureSkipVerify|X509TrustManager|checkServerTrusted|NODE_TLS_REJECT_UNAUTHORIZED|CredRead[AW]?|CryptUnprotectData|Authorization|X-Auth-Token|cookie|sessionToken|refreshToken|accessToken|jwt\.decode)\b",
                 )
@@ -451,7 +673,7 @@ fn axis_rules() -> &'static [AxisRule] {
             AxisRule {
                 axis: "webview_browser",
                 base_score: 85,
-                sol_only: false,
+                gate: RuleGate::Any,
                 re: Regex::new(
                     r"\b(?:BrowserWindow|webPreferences|nodeIntegration|contextIsolation|sandbox\s*:\s*false|webSecurity\s*:\s*false|allowRunningInsecureContent|setWindowOpenHandler|will-navigate|shell\.openExternal|createWebviewPanel|asWebviewUri|preload)\b",
                 )
@@ -460,7 +682,7 @@ fn axis_rules() -> &'static [AxisRule] {
             AxisRule {
                 axis: "service_priv_acl",
                 base_score: 87,
-                sol_only: false,
+                gate: RuleGate::Any,
                 re: Regex::new(
                     r"\b(?:CreateService[AW]?|ChangeServiceConfig|StartService[AW]?|RegSetValue(?:Ex)?[AW]?|RegCreateKey(?:Ex)?[AW]?|SetNamedSecurityInfo|ConvertStringSecurityDescriptorToSecurityDescriptor|icacls|schtasks|sudo\b|setuid|chmod\s+777|runas|ShellExecute.*runas|NETWORK SERVICE|LOCAL SYSTEM)\b",
                 )
@@ -470,50 +692,50 @@ fn axis_rules() -> &'static [AxisRule] {
             AxisRule {
                 axis: "exec_spawn",
                 base_score: 94,
-                sol_only: true,
+                gate: RuleGate::SolOnly,
                 re: Regex::new(r"\.delegatecall\s*(?:\{[^}\r\n]*\}\s*)?\(|\bselfdestruct\s*\(")
                     .unwrap(),
             },
             AxisRule {
                 axis: "exec_spawn",
                 base_score: 89,
-                sol_only: true,
+                gate: RuleGate::SolOnly,
                 re: Regex::new(r"\bassembly\s*(?:\([^)\r\n]*\)\s*)?\{|\bcreate2\s*\(").unwrap(),
             },
             AxisRule {
                 axis: "ipc_pipe_proto",
                 base_score: 93,
-                sol_only: true,
+                gate: RuleGate::SolOnly,
                 re: Regex::new(r"\.call\s*\{\s*value\s*:").unwrap(),
             },
             AxisRule {
                 axis: "ipc_pipe_proto",
                 base_score: 88,
-                sol_only: true,
+                gate: RuleGate::SolOnly,
                 re: Regex::new(r"\.call\s*\(|\.staticcall\s*(?:\{[^}\r\n]*\}\s*)?\(").unwrap(),
             },
             AxisRule {
                 axis: "loader_plugin_ext",
                 base_score: 92,
-                sol_only: true,
+                gate: RuleGate::SolOnly,
                 re: Regex::new(r"\b(?:upgradeTo(?:AndCall)?|_authorizeUpgrade)\b").unwrap(),
             },
             AxisRule {
                 axis: "auth_token_cred",
                 base_score: 91,
-                sol_only: true,
+                gate: RuleGate::SolOnly,
                 re: Regex::new(r"\btx\.origin\b|\becrecover\s*\(").unwrap(),
             },
             AxisRule {
                 axis: "deserialize_parse",
                 base_score: 85,
-                sol_only: true,
+                gate: RuleGate::SolOnly,
                 re: Regex::new(r"\bunchecked\s*\{").unwrap(),
             },
             AxisRule {
                 axis: "net_listen_rpc",
                 base_score: 91,
-                sol_only: true,
+                gate: RuleGate::SolOnly,
                 re: Regex::new(
                     r"\breceive\s*\(\s*\)|\bfallback\s*\(\s*\)?|\b(?:flashLoan(?:Simple)?|onFlashLoan)\b",
                 )
@@ -522,19 +744,19 @@ fn axis_rules() -> &'static [AxisRule] {
             AxisRule {
                 axis: "net_listen_rpc",
                 base_score: 86,
-                sol_only: true,
+                gate: RuleGate::SolOnly,
                 re: Regex::new(r"\bpayable\b").unwrap(),
             },
             AxisRule {
                 axis: "net_listen_rpc",
                 base_score: 81,
-                sol_only: true,
+                gate: RuleGate::SolOnly,
                 re: Regex::new(r"\bexternal\b").unwrap(),
             },
             AxisRule {
                 axis: "service_priv_acl",
                 base_score: 86,
-                sol_only: true,
+                gate: RuleGate::SolOnly,
                 re: Regex::new(
                     r"\b(?:onlyOwner|onlyRole|onlyAdmin|onlyGovernance|requiresAuth)\b",
                 )
@@ -543,8 +765,60 @@ fn axis_rules() -> &'static [AxisRule] {
             AxisRule {
                 axis: "service_priv_acl",
                 base_score: 82,
-                sol_only: true,
+                gate: RuleGate::SolOnly,
                 re: Regex::new(r"\b(?:nonReentrant|whenNotPaused|(?:re)?initializer)\b").unwrap(),
+            },
+            // Vyper smart-contract 7-axis security surfaces (strictly gated to `.vy`/`.vyi` files)
+            AxisRule {
+                axis: "vy_raw_call",
+                base_score: 94,
+                gate: RuleGate::VyOnly,
+                re: Regex::new(r"\braw_call\s*\(|\bis_delegate_call\b").unwrap(),
+            },
+            AxisRule {
+                axis: "vy_external_call",
+                base_score: 90,
+                gate: RuleGate::VyOnly,
+                re: Regex::new(r"\b(?:extcall|staticcall)(?:\s+|\s*\()").unwrap(),
+            },
+            AxisRule {
+                axis: "vy_unsafe_math",
+                base_score: 88,
+                gate: RuleGate::VyOnly,
+                re: Regex::new(r"\bunsafe_(?:add|sub|mul|div)\s*\(").unwrap(),
+            },
+            AxisRule {
+                axis: "vy_value_transfer",
+                base_score: 93,
+                gate: RuleGate::VyOnly,
+                re: Regex::new(
+                    r"\b(?:send|selfdestruct|raw_revert)\s*\(|\braw_call\s*\((?:[^()]|\([^()]*\))*?\bvalue\s*=|\bextcall\b[^\r\n;#]*?\bvalue\s*=",
+                )
+                .unwrap(),
+            },
+            AxisRule {
+                axis: "vy_proxy_create",
+                base_score: 92,
+                gate: RuleGate::VyOnly,
+                re: Regex::new(
+                    r"\b(?:create_minimal_proxy_to|create_copy_of|create_from_blueprint|raw_create)\s*\(",
+                )
+                .unwrap(),
+            },
+            AxisRule {
+                axis: "vy_sig_auth",
+                base_score: 91,
+                gate: RuleGate::VyOnly,
+                re: Regex::new(r"\becrecover\s*\(|\btx\.origin\b").unwrap(),
+            },
+            AxisRule {
+                axis: "vy_low_level_abi",
+                base_score: 89,
+                gate: RuleGate::VyOnly,
+                re: Regex::new(
+                    r"@raw_return\b|\b(?:raw_log|extract32|_?abi_decode|_?abi_encode)\s*\(",
+                )
+                .unwrap(),
             },
         ]
     })
@@ -639,6 +913,8 @@ fn is_scannable_text_ext(ext: &str, file_name: &str) -> bool {
             | "h"
             | "hpp"
             | "sol"
+            | "vy"
+            | "vyi"
             | "java"
             | "kt"
             | "cs"
@@ -661,6 +937,7 @@ struct ScanAcc {
     axis_files: HashMap<String, HashSet<String>>,
     axis_modules: HashMap<String, HashSet<String>>,
     candidates: Vec<SurfaceItem>,
+    saw_vyper: bool,
 }
 
 impl ScanAcc {
@@ -670,8 +947,54 @@ impl ScanAcc {
             axis_files: HashMap::new(),
             axis_modules: HashMap::new(),
             candidates: Vec::new(),
+            saw_vyper: false,
         }
     }
+}
+
+fn collect_vyper_comment_and_string_ranges(text: &str) -> Vec<(usize, usize)> {
+    let b = text.as_bytes();
+    let n = b.len();
+    let mut ranges = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        if b[i] == b'#' {
+            let s = i;
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            ranges.push((s, i));
+            continue;
+        }
+        if b[i] == b'"' || b[i] == b'\'' {
+            let s = i;
+            let q = b[i];
+            let triple = i + 2 < n && b[i + 1] == q && b[i + 2] == q;
+            i += if triple { 3 } else { 1 };
+            while i < n {
+                if b[i] == b'\\' {
+                    i = (i + 2).min(n);
+                    continue;
+                }
+                if triple {
+                    if i + 2 < n && b[i] == q && b[i + 1] == q && b[i + 2] == q {
+                        i += 3;
+                        break;
+                    }
+                } else if b[i] == q || b[i] == b'\n' {
+                    if b[i] == q {
+                        i += 1;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            ranges.push((s, i));
+            continue;
+        }
+        i += 1;
+    }
+    ranges
 }
 
 fn normalize_surface_target(raw: &str) -> String {
@@ -809,6 +1132,8 @@ fn scan_text_into(
         || rel_target.ends_with("plugin.xml");
     let low_rel = rel_target.to_ascii_lowercase();
     let is_sol = !is_binary_strings && low_rel.ends_with(".sol");
+    let is_vy = !is_binary_strings && (low_rel.ends_with(".vy") || low_rel.ends_with(".vyi"));
+    let fname = low_rel.rsplit('/').next().unwrap_or(low_rel.as_str());
     let is_test = low_rel.contains("/test/")
         || low_rel.contains("/tests/")
         || low_rel.starts_with("test/")
@@ -816,11 +1141,22 @@ fn scan_text_into(
         || low_rel.contains(".test.")
         || low_rel.contains(".spec.")
         || low_rel.contains("_test.")
-        || low_rel.ends_with(".t.sol");
+        || low_rel.ends_with(".t.sol")
+        || low_rel.ends_with(".t.vy")
+        || (is_vy && fname.starts_with("test_"));
     if is_test {
         return;
     }
+    if is_vy {
+        acc.saw_vyper = true;
+    }
+    let vy_non_code_ranges = if is_vy && text.len() <= 512_000 {
+        collect_vyper_comment_and_string_ranges(text)
+    } else {
+        Vec::new()
+    };
     let multiline_import_ranges = if !is_binary_strings
+        && !is_vy
         && text.len() <= 512_000
         && (text.contains("import") || text.contains("export"))
     {
@@ -830,8 +1166,10 @@ fn scan_text_into(
     };
 
     for rule in rules {
-        if rule.sol_only && !is_sol {
-            continue;
+        match rule.gate {
+            RuleGate::SolOnly if !is_sol => continue,
+            RuleGate::VyOnly if !is_vy => continue,
+            _ => {}
         }
         let mut seen_symbols: HashMap<String, usize> = HashMap::new();
         let mut file_axis_hits = 0usize;
@@ -851,12 +1189,19 @@ fn scan_text_into(
                 {
                     continue;
                 }
+                if is_vy
+                    && vy_non_code_ranges
+                        .iter()
+                        .any(|&(s, e)| m.start() >= s && m.start() < e)
+                {
+                    continue;
+                }
                 let line_start = text[..m.start()].rfind('\n').map(|i| i + 1).unwrap_or(0);
                 let line_end = text[m.end()..]
                     .find('\n')
                     .map(|i| m.end() + i)
                     .unwrap_or(text.len());
-                if rule.sol_only {
+                if rule.gate == RuleGate::SolOnly {
                     let before_on_line = &text[line_start..m.start()];
                     if before_on_line.contains("//") {
                         continue;
@@ -864,6 +1209,14 @@ fn scan_text_into(
                     // Skip `address payable` type annotations so `payable` pinpoints ETH entrypoints/casts
                     if m.as_str().trim() == "payable"
                         && before_on_line.trim_end().ends_with("address")
+                    {
+                        continue;
+                    }
+                }
+                if rule.gate == RuleGate::VyOnly {
+                    let before_on_line = &text[line_start..m.start()];
+                    if m.as_str().trim_start().starts_with("send")
+                        && before_on_line.trim_end().ends_with('.')
                     {
                         continue;
                     }
@@ -902,7 +1255,14 @@ fn scan_text_into(
             let (guard_hint, guard_delta) = if is_binary_strings {
                 ("binary_import_str", 6i32)
             } else {
-                classify_guard_proximity(text, m.start(), m.end(), is_sol)
+                classify_guard_proximity(
+                    text,
+                    m.start(),
+                    m.end(),
+                    is_sol,
+                    is_vy,
+                    &vy_non_code_ranges,
+                )
             };
 
             // Scale pure static surface hits cleanly into [10..=85] to avoid ceiling saturation at 100
@@ -931,7 +1291,11 @@ fn scan_text_into(
                 }
                 continue;
             }
-            let per_rule_cap = if rule.base_score == 83 { 6 } else { 3 };
+            let per_rule_cap = if rule.base_score == 83 || rule.gate == RuleGate::VyOnly {
+                6
+            } else {
+                3
+            };
             if file_axis_hits >= per_rule_cap {
                 continue;
             }
@@ -1361,6 +1725,7 @@ pub fn try_build_surface_map_with_excludes(
         axis_files,
         axis_modules,
         candidates,
+        saw_vyper,
     } = acc;
 
     // Rank & diversify per axis (module diversity first, then score)
@@ -1369,7 +1734,7 @@ pub fn try_build_surface_map_with_excludes(
         by_axis.entry(item.axis.clone()).or_default().push(item);
     }
     let mut final_items: Vec<SurfaceItem> = Vec::new();
-    for ax in ALL_AXES {
+    for ax in ALL_AXES.iter().chain(VYPER_AXES.iter()) {
         let Some(mut list) = by_axis.remove(*ax) else {
             continue;
         };
@@ -1439,6 +1804,27 @@ pub fn try_build_surface_map_with_excludes(
         }
     }
 
+    for ax in VYPER_AXES {
+        let hits = *axis_hits.get(*ax).unwrap_or(&0);
+        if hits > 0 {
+            axes_present.push((*ax).to_string());
+            let mut mods: Vec<String> = axis_modules
+                .get(*ax)
+                .map(|s| s.iter().cloned().collect())
+                .unwrap_or_default();
+            mods.sort();
+            mods.truncate(8);
+            axis_summaries.push(AxisSummary {
+                axis: (*ax).to_string(),
+                total_hits: hits,
+                distinct_files: axis_files.get(*ax).map(|s| s.len()).unwrap_or(0),
+                distinct_modules: mods,
+            });
+        } else if saw_vyper {
+            axes_absent.push((*ax).to_string());
+        }
+    }
+
     Ok(SurfaceMap {
         root: root.to_string_lossy().to_string(),
         elapsed_ms: (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0,
@@ -1460,10 +1846,11 @@ pub fn render_surface_md(map: &SurfaceMap) -> String {
         map.scanned_files, map.scanned_archives, map.scanned_binaries, map.elapsed_ms
     ));
     out.push(format!("**Root**: `{}`", map.root));
+    let total_axes = (map.axes_present.len() + map.axes_absent.len()).max(ALL_AXES.len());
     out.push(format!(
         "**Axes Present ({}/{})**: {}",
         map.axes_present.len(),
-        ALL_AXES.len(),
+        total_axes,
         if map.axes_present.is_empty() {
             "(none)".to_string()
         } else {
@@ -2078,5 +2465,288 @@ contract VulnProxy {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vyper_seven_axis_security_surface_guards_and_zero_non_vyper_false_positives() {
+        let dir = std::env::temp_dir().join(format!("ap_surface_vy_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        // 1. `.py`, `.rs`, `.ts`, `.sol` files containing Vyper-like tokens must emit ZERO `vy_*` hits!
+        let non_vy_dir = dir.join("non_vy");
+        fs::create_dir_all(&non_vy_dir).unwrap();
+        fs::write(
+            non_vy_dir.join("sim.py"),
+            "def demo():\n    raw_call(a, b)\n    unsafe_add(1, 2)\n    send(u, 1)\n    create_minimal_proxy_to(t)\n    raw_log([], b'')\n",
+        )
+        .unwrap();
+        fs::write(
+            non_vy_dir.join("vm.rs"),
+            "pub fn unsafe_sub(a: u64, b: u64) -> u64 { a - b }\npub fn extract32() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            non_vy_dir.join("sdk.ts"),
+            "export function create_from_blueprint(x: string) { return raw_revert(x); }\n",
+        )
+        .unwrap();
+        fs::write(
+            non_vy_dir.join("Token.sol"),
+            "pragma solidity ^0.8.24;\ncontract Token { function f() internal { /* raw_call( */ } }\n",
+        )
+        .unwrap();
+        let non_vy_map = build_surface_map(&non_vy_dir, 100, 20, false, false);
+        assert_eq!(non_vy_map.scanned_files, 4);
+        assert!(
+            !non_vy_map.items.iter().any(|i| i.axis.starts_with("vy_")),
+            "Vyper 7-axis rules must emit ZERO hits on .py/.rs/.ts/.sol: {:?}",
+            non_vy_map.items
+        );
+        assert!(
+            !non_vy_map.axes_absent.iter().any(|a| a.starts_with("vy_")),
+            "non-Vyper repos must not pollute axes_absent with vy_* axes: {:?}",
+            non_vy_map.axes_absent
+        );
+
+        // 2. Realistic Vyper 0.4 DeFi Router/Factory exercising all 7 Vyper axes & guard ranking
+        let vy_dir = dir.join("vy_defi");
+        fs::create_dir_all(vy_dir.join("contracts")).unwrap();
+        fs::create_dir_all(vy_dir.join("tests")).unwrap();
+        fs::write(
+            vy_dir.join("contracts/StrategyRouter.vy"),
+            r#"# pragma version ^0.4.0
+"""
+Docstring mentioning raw_call(x) and selfdestruct(y) must never match!
+"""
+from ethereum.ercs import IERC20
+
+owner: public(address)
+
+@external
+def unguarded_withdraw(to: address, amount: uint256):
+    # comment mentioning ecrecover(h, v, r, s) must never match!
+    send(to, amount)
+
+@external
+@nonreentrant
+def guarded_withdraw(to: address, amount: uint256):
+    assert msg.sender == self.owner
+    send(to, amount)
+
+@external
+@nonreentrant
+def guarded_exec(target: address, data: Bytes[256]):
+    self._check_owner()
+    raw_call(target, data, is_delegate_call=True)
+
+@external
+def unguarded_exec(target: address, data: Bytes[256]):
+    raw_call(target, data)
+
+@internal
+def _math_and_abi(buf: Bytes[64], x: uint256, y: uint256) -> uint256:
+    acc: uint256 = unsafe_add(unsafe_sub(x, 1), unsafe_mul(unsafe_div(y, 2), 3))
+    word: bytes32 = extract32(buf, 0)
+    dec: uint256 = _abi_decode(buf, uint256)
+    enc: Bytes[64] = _abi_encode(acc, dec)
+    raw_log([word], enc)
+    return acc
+
+@external
+def rebalance_and_clone(asset: address, blueprint: address, digest: bytes32, v: uint256, r: uint256, s: uint256):
+    assert msg.sender != tx.origin
+    signer: address = ecrecover(digest, v, r, s)
+    if signer == empty(address):
+        raw_revert(x"deadbeef")
+    bal: uint256 = staticcall IERC20(asset).balanceOf(self)
+    ok: bool = extcall IERC20(asset).transfer(signer, bal)
+    assert ok
+    clone_a: address = create_minimal_proxy_to(blueprint)
+    clone_b: address = create_copy_of(clone_a)
+    clone_c: address = create_from_blueprint(blueprint, signer)
+    assert clone_b != clone_c
+
+@external
+@nonreentrant
+@raw_return
+def guarded_proxy_fallback() -> Bytes[32]:
+    return x"01"
+
+@external
+def sunset(sink: address):
+    selfdestruct(sink)
+"#,
+        )
+        .unwrap();
+        fs::write(
+            vy_dir.join("tests/test_router.vy"),
+            "@external\ndef test_kill():\n    selfdestruct(msg.sender)\n",
+        )
+        .unwrap();
+
+        let map = build_surface_map(&vy_dir, 100, 20, false, false);
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            !map.items
+                .iter()
+                .any(|i| i.target.contains("test_router.vy")),
+            "Vyper test files must be skipped: {:?}",
+            map.items
+        );
+        for ax in VYPER_AXES {
+            assert!(
+                map.axes_present.iter().any(|a| a == ax),
+                "missing Vyper security axis `{ax}` in {:?}",
+                map.axes_present
+            );
+        }
+
+        // Verify unguarded `send(` & `raw_call(` win over guarded siblings AND neighbor `@nonreentrant` never bleeds upward!
+        let send_hit = map
+            .items
+            .iter()
+            .find(|i| i.axis == "vy_value_transfer" && i.symbol == "send(")
+            .expect("send( item");
+        assert_eq!(
+            send_hit.guard_hint, "none_nearby",
+            "unguarded_withdraw right above @nonreentrant guarded_withdraw must stay none_nearby: {send_hit:?}"
+        );
+
+        let raw_call_hit = map
+            .items
+            .iter()
+            .find(|i| i.axis == "vy_raw_call" && i.symbol == "raw_call(")
+            .expect("raw_call( item");
+        let deleg_hit = map
+            .items
+            .iter()
+            .find(|i| i.axis == "vy_raw_call" && i.symbol == "is_delegate_call")
+            .expect("is_delegate_call item");
+        assert_eq!(raw_call_hit.guard_hint, "none_nearby");
+        assert_eq!(deleg_hit.guard_hint, "guard_before");
+        assert!(
+            raw_call_hit.score > deleg_hit.score,
+            "unguarded raw_call( ({}) must outrank guarded is_delegate_call ({})",
+            raw_call_hit.score,
+            deleg_hit.score
+        );
+
+        // `@internal` and `@nonreentrant` decorators classify as `guard_before`!
+        let unsafe_add_hit = map
+            .items
+            .iter()
+            .find(|i| i.axis == "vy_unsafe_math" && i.symbol == "unsafe_add(")
+            .expect("unsafe_add( item");
+        assert_eq!(
+            unsafe_add_hit.guard_hint, "guard_before",
+            "`@internal` decorator must classify as guard_before: {unsafe_add_hit:?}"
+        );
+        let raw_ret_hit = map
+            .items
+            .iter()
+            .find(|i| i.axis == "vy_low_level_abi" && i.symbol == "@raw_return")
+            .expect("@raw_return item");
+        assert_eq!(raw_ret_hit.guard_hint, "guard_before");
+    }
+
+    #[test]
+    fn vyper_p1_regressions_guard_comment_stripping_decorator_walk_and_value_extcall() {
+        let dir = std::env::temp_dir().join(format!("ap_surface_vy_p1_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("contracts")).unwrap();
+
+        // P1-4: comments/docstrings containing guard words must NEVER spoof `guard_before`;
+        // `#` comment lines between `@nonreentrant` and `@external` must NOT break decorator walk.
+        // P1-5: `raw_call(..., value=...)`, `extcall ... value=`, and paren-adjacent `extcall(` / `staticcall(`.
+        fs::write(
+            dir.join("contracts/VaultEdges.vy"),
+            r#"# pragma version ^0.4.0
+from ethereum.ercs import IERC20
+
+@external
+def spoofed_delegate(target: address, data: Bytes[256]):
+    """
+    @notice Caller should verify signature and _check_owner before calling.
+    """
+    # TODO: add @nonreentrant and _check_owner before mainnet!
+    raw_call(target, data, is_delegate_call=True)
+
+@nonreentrant
+# @notice safe withdrawal with comment between decorators
+@external
+def comment_between_decorators(to: address, amt: uint256):
+    send(to, amt)
+
+@external
+def sweep_eth(to: address, amt: uint256, asset: address, oracle: address) -> uint256:
+    raw_call(to, b"", value=amt)
+    ok: bool = extcall(IERC20(asset)).transfer(to, amt)
+    assert ok
+    return staticcall(IOracle(oracle)).price()
+
+@external
+def paid_extcall(vault: address, amt: uint256):
+    extcall IVault(vault).deposit(amt, value=amt)
+"#,
+        )
+        .unwrap();
+
+        let map = build_surface_map(&dir, 100, 20, false, false);
+        let _ = fs::remove_dir_all(&dir);
+
+        // P1-4a: spoofed_delegate MUST be `none_nearby`, NOT `guard_before`!
+        let deleg = map
+            .items
+            .iter()
+            .find(|i| i.axis == "vy_raw_call" && i.symbol == "is_delegate_call")
+            .expect("is_delegate_call hit");
+        assert_eq!(
+            deleg.guard_hint, "none_nearby",
+            "comments/docstrings must not spoof guard_before: {deleg:?}"
+        );
+
+        // P1-4b: comment_between_decorators MUST keep `@nonreentrant` -> `guard_before`!
+        let send_hit = map
+            .items
+            .iter()
+            .find(|i| i.axis == "vy_value_transfer" && i.symbol == "send(")
+            .expect("send( hit");
+        assert_eq!(
+            send_hit.guard_hint, "guard_before",
+            "# comment between @nonreentrant and @external must preserve guard_before: {send_hit:?}"
+        );
+
+        // P1-5a: `raw_call(to, b"", value=amt)` AND `extcall ... value=amt` hit `vy_value_transfer`
+        assert!(
+            map.items.iter().any(|i| i.axis == "vy_value_transfer"
+                && i.symbol.contains("raw_call")
+                && i.symbol.contains("value=")),
+            "raw_call(..., value=...) must trigger vy_value_transfer: {:?}",
+            map.items
+        );
+        assert!(
+            map.items.iter().any(|i| i.axis == "vy_value_transfer"
+                && i.symbol.contains("extcall")
+                && i.symbol.contains("value=")),
+            "extcall ... value= must trigger vy_value_transfer: {:?}",
+            map.items
+        );
+
+        // P1-5b: space-less `extcall(` and `staticcall(` hit `vy_external_call`
+        assert!(
+            map.items
+                .iter()
+                .any(|i| i.axis == "vy_external_call" && i.symbol == "extcall("),
+            "space-less extcall( must trigger vy_external_call: {:?}",
+            map.items
+        );
+        assert!(
+            map.items
+                .iter()
+                .any(|i| i.axis == "vy_external_call" && i.symbol == "staticcall("),
+            "space-less staticcall( must trigger vy_external_call: {:?}",
+            map.items
+        );
     }
 }

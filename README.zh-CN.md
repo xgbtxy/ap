@@ -24,16 +24,13 @@
 不需要装 `Python`、不需要装 `Node`、不需要装 400MB `Playwright`，**更不需要你背任何新命令**。复制一行执行，自动识别并接好你电脑上的通用桌面助手、AI 编辑器与终端 Agent（`Claude Desktop`、`OpenClaw`、`Hermes`、`Cursor`、`Windsurf`、`VS Code`、`Claude Code`、`Codex`、`OpenCode`、`Gemini CLI`、`Qwen Code`、`Pi`、`Goose`、`Antigravity`、`Grok`）：
 
 **固定版本、可校验（推荐）：**
-- **官方 MCP Registry：** `io.github.xgbtxy/ap`（[搜索](https://registry.modelcontextprotocol.io/v0/servers?search=io.github.xgbtxy/ap)）—— 五平台 `.mcpb` 包，SHA-256 已固化在 `server.json`。
+- **官方 MCP Registry：** `io.github.xgbtxy/ap`（[搜索](https://registry.modelcontextprotocol.io/v0/servers?search=io.github.xgbtxy/ap)）—— 双轨分发：五平台 `.mcpb` 包（SHA-256 固化）+ 多架构 `oci` 镜像（`ghcr.io/xgbtxy/ap`），统一声明在 `server.json`。
 - **在线试用与检视（Glama）：** 在 [glama.ai/mcp/servers/xgbtxy/ap](https://glama.ai/mcp/servers/xgbtxy/ap) 浏览全部 37 个工具、查看质量评分，或用 [MCP Inspector](https://glama.ai/mcp/inspector) 在线测试。
 - **Scoop（Windows）：** `scoop install https://raw.githubusercontent.com/xgbtxy/ap/main/packaging/scoop/ap.json`
 - **Homebrew（macOS/Linux）：** `brew install --formula https://raw.githubusercontent.com/xgbtxy/ap/main/packaging/homebrew/ap.rb`
-- **Docker MCP（免编译多架构 `amd64`/`arm64` GHCR 镜像，含 `glama.json` + 根目录 `Dockerfile`，37 个工具）：**
-  ```bash
-  docker run -i --rm -v "$PWD:/workspace:ro" ghcr.io/xgbtxy/ap:latest
-  ```
-- **Cargo：** `cargo install --git https://github.com/xgbtxy/ap --tag v2.100.0 --locked`
-- **发布二进制 + 校验和：** 从 [v2.100.0](https://github.com/xgbtxy/ap/releases/tag/v2.100.0) 下载，对照 `SHA256SUMS` 校验（`sha256sum -c SHA256SUMS --ignore-missing`，Windows 用 `Get-FileHash -Algorithm SHA256`）。
+- **Docker / GHCR MCP（`linux/amd64` + `linux/arm64`，37 个工具）：** `docker run -i --rm ghcr.io/xgbtxy/ap:latest`（挂载本地仓库可附加 `-v "$PWD:/workspace:ro"`）。
+- **Cargo：** `cargo install --git https://github.com/xgbtxy/ap --tag v2.101.0 --locked`
+- **发布二进制 + 校验和：** 从 [v2.101.0](https://github.com/xgbtxy/ap/releases/tag/v2.101.0) 下载，对照 `SHA256SUMS` 校验（`sha256sum -c SHA256SUMS --ignore-missing`，Windows 用 `Get-FileHash -Algorithm SHA256`）。
 - **Antigravity：** 复制自包含 [`plugin/`](./plugin/plugin.json) 包并运行 `plugin/install.ps1` / `plugin/install.sh`。
 
 **一行快装（跟随 `main`，未固定版本）：**
@@ -49,6 +46,8 @@ curl -fsSL https://raw.githubusercontent.com/xgbtxy/ap/main/install.sh | sh
 ```
 
 > **喜欢直接下载单文件？** 点击直链下载（**[Windows 64位 `ap.exe` (.zip)](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-pc-windows-msvc.zip)** · **[macOS M芯片](https://github.com/xgbtxy/ap/releases/latest/download/ap-aarch64-apple-darwin.tar.gz)** · **[macOS Intel](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-apple-darwin.tar.gz)** · **[Linux x64](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-unknown-linux-musl.tar.gz)** · **[Linux ARM64](https://github.com/xgbtxy/ap/releases/latest/download/ap-aarch64-unknown-linux-gnu.tar.gz)**），解压运行 `ap init` 即可。随时可用 `ap uninstall` 一键干净还原。
+
+> **v2.101.0 智能合约 AST 与双轨 MCP 分发：** 统一支持 **Solidity（`.sol`）+ Vyper（`.vy`/`.vyi`）** 智能合约 AST 符号提取、接口/模块依赖解析与 7 轴 DeFi 安全攻击面分析（含权限守卫邻近度排序），并在官方 MCP Registry 实现 `.mcpb` + 多架构 `oci`（`ghcr.io/xgbtxy/ap`）双轨分发。
 
 > **v2.97.0 官方 Antigravity 插件包：** 新增自包含 [`plugin/`](./plugin/plugin.json) 插件包（`mcp_config.json` `--profile core`、`<15ms` `SessionStart` 仓库快照钩子、`rules/AGENTS.md`、`skills/ap-primitives` 与一键 [`plugin/install.ps1`](./plugin/install.ps1) / [`plugin/install.sh`](./plugin/install.sh) 安装脚本），并为 `ap-winjob` 同步 `--max-mem-mb` / `--max-ram-mb` 内存上限别名。
 
@@ -172,7 +171,7 @@ ap audit --maintainer
 
 <br/>
 
-- **纯 Rust 零耦合单文件架构**：1 个原生二进制内聚 7 个物理隔离 crate（`crates/ap-{atlas,splice,probe,sieve,guard,recall,baton}`），子 crate 之间 `0` 相互依赖，内置 SQLite FTS5 与 7 语言编译态 Tree-sitter C 语法树（Py/TS/JS/Go/Rust/C/Solidity），常驻提示词仅 `390` Tokens。
+- **纯 Rust 零耦合单文件架构**：1 个原生二进制内聚 7 个物理隔离 crate（`crates/ap-{atlas,splice,probe,sieve,guard,recall,baton}`），子 crate 之间 `0` 相互依赖，内置 SQLite FTS5、7 语言编译态 Tree-sitter C 语法树（Py/TS/JS/Go/Rust/C/Solidity）与原生零依赖 Vyper（`.vy`/`.vyi`）智能合约 AST 及 7 轴 DeFi 安全攻击面分析，常驻提示词仅 `390` Tokens。
 - **一键复现底层微基准**：运行 `ap bench`（详见 [`bench/results.json`](./bench/results.json)）。
 - **深度工程文档**：
   - [四源递归共维护指南与一键提示词 (`CONTRIBUTING.zh-CN.md`)](./CONTRIBUTING.zh-CN.md) | [Contributing (`CONTRIBUTING.md`)](./CONTRIBUTING.md) | [PR 交付规范 (`.github/PULL_REQUEST_TEMPLATE.md`)](./.github/PULL_REQUEST_TEMPLATE.md)

@@ -24,16 +24,13 @@
 No `Python`, no `Node`, no `Playwright`, no `Docker`, and **zero new commands to memorize**. One line installs the native `ap` binary and automatically wires your AI Desktop Assistants, IDEs &amp; CLIs (`Claude Desktop`, `OpenClaw`, `Hermes`, `Cursor`, `Windsurf`, `VS Code`, `Claude Code`, `Codex`, `OpenCode`, `Gemini CLI`, `Qwen Code`, `Pi`, `Goose`, `Antigravity`, `Grok`):
 
 **Pinned & verifiable (recommended):**
-- **Official MCP Registry:** `io.github.xgbtxy/ap` ([search](https://registry.modelcontextprotocol.io/v0/servers?search=io.github.xgbtxy/ap)) — five cross-platform `.mcpb` bundles with SHA-256 pinned in `server.json`.
+- **Official MCP Registry:** `io.github.xgbtxy/ap` ([search](https://registry.modelcontextprotocol.io/v0/servers?search=io.github.xgbtxy/ap)) — dual distribution via five cross-platform `.mcpb` bundles (SHA-256 pinned) and the multi-arch `oci` image (`ghcr.io/xgbtxy/ap`) in `server.json`.
 - **Try & Inspect Online (Glama):** browse all 37 tools, check the quality score and test the server in the browser at [glama.ai/mcp/servers/xgbtxy/ap](https://glama.ai/mcp/servers/xgbtxy/ap) or with the [MCP Inspector](https://glama.ai/mcp/inspector).
 - **Scoop (Windows):** `scoop install https://raw.githubusercontent.com/xgbtxy/ap/main/packaging/scoop/ap.json`
 - **Homebrew (macOS/Linux):** `brew install --formula https://raw.githubusercontent.com/xgbtxy/ap/main/packaging/homebrew/ap.rb`
-- **Docker MCP (zero-build GHCR multi-arch `amd64`/`arm64` or local `Dockerfile`, 37 tools):**
-  ```bash
-  docker run -i --rm -v "$PWD:/workspace:ro" ghcr.io/xgbtxy/ap:latest
-  ```
-- **Cargo:** `cargo install --git https://github.com/xgbtxy/ap --tag v2.100.0 --locked`
-- **Release binary + checksum:** download from [v2.100.0](https://github.com/xgbtxy/ap/releases/tag/v2.100.0), then verify against `SHA256SUMS` (`sha256sum -c SHA256SUMS --ignore-missing`, or `Get-FileHash -Algorithm SHA256` on Windows).
+- **Docker / GHCR MCP (`linux/amd64` + `linux/arm64`, 37 tools):** `docker run -i --rm ghcr.io/xgbtxy/ap:latest` (add `-v "$PWD:/workspace:ro"` to inspect a local repository).
+- **Cargo:** `cargo install --git https://github.com/xgbtxy/ap --tag v2.101.0 --locked`
+- **Release binary + checksum:** download from [v2.101.0](https://github.com/xgbtxy/ap/releases/tag/v2.101.0), then verify against `SHA256SUMS` (`sha256sum -c SHA256SUMS --ignore-missing`, or `Get-FileHash -Algorithm SHA256` on Windows).
 - **Antigravity:** copy the self-contained [`plugin/`](./plugin/plugin.json) bundle and run `plugin/install.ps1` / `plugin/install.sh`.
 
 **Quick one-liner (tracks `main`, unpinned):**
@@ -49,6 +46,8 @@ curl -fsSL https://raw.githubusercontent.com/xgbtxy/ap/main/install.sh | sh
 ```
 
 > **Prefer direct download?** Grab the standalone binary (**[Windows x64 `.zip`](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-pc-windows-msvc.zip)** · **[macOS Apple Silicon](https://github.com/xgbtxy/ap/releases/latest/download/ap-aarch64-apple-darwin.tar.gz)** · **[macOS Intel](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-apple-darwin.tar.gz)** · **[Linux x64](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-unknown-linux-musl.tar.gz)** · **[Linux ARM64](https://github.com/xgbtxy/ap/releases/latest/download/ap-aarch64-unknown-linux-gnu.tar.gz)**) and run `ap init`. Remove cleanly anytime via `ap uninstall`.
+
+> **v2.101.0 Smart-Contract AST & Dual MCP Registry Distribution:** Unified **Solidity (`.sol`) + Vyper (`.vy`/`.vyi`)** smart-contract AST symbol extraction, dependency/interface resolution, and 7-axis DeFi security attack-surface analysis with guard-proximity ranking, plus Official MCP Registry dual distribution (`.mcpb` + multi-arch `oci` `ghcr.io/xgbtxy/ap`).
 
 > **v2.97.0 Official Antigravity Plugin Bundle:** Install the self-contained [`plugin/`](./plugin/plugin.json) bundle (`mcp_config.json` `--profile core`, `<15ms` `SessionStart` repo snapshot hook, `rules/AGENTS.md`, `skills/ap-primitives`, and 1-command [`plugin/install.ps1`](./plugin/install.ps1) / [`plugin/install.sh`](./plugin/install.sh)), plus `--max-mem-mb` / `--max-ram-mb` aliases in `ap-winjob`.
 
@@ -173,7 +172,7 @@ ap audit --maintainer
 
 <br/>
 
-- **Zero-Coupling Single Binary**: 1 native Rust binary backed by 7 isolated crates (`crates/ap-{atlas,splice,probe,sieve,guard,recall,baton}`) with `0` sibling crate dependencies, bundled SQLite FTS5, 7 compiled Tree-sitter C grammars (Py/TS/JS/Go/Rust/C/Solidity), and `390` total idle frontmatter tokens.
+- **Zero-Coupling Single Binary**: 1 native Rust binary backed by 7 isolated crates (`crates/ap-{atlas,splice,probe,sieve,guard,recall,baton}`) with `0` sibling crate dependencies, bundled SQLite FTS5, 7 compiled Tree-sitter C grammars (Py/TS/JS/Go/Rust/C/Solidity) + native Vyper (`.vy`/`.vyi`) smart-contract AST & 7-axis DeFi security attack-surface analysis, and `390` total idle frontmatter tokens.
 - **Reproduce Micro-Benchmarks**: Run `ap bench` (see [`bench/results.json`](./bench/results.json)).
 - **Engineering Docs**:
   - [Co-Maintaining `ap` &amp; 4-Source Recursive Prompt (`CONTRIBUTING.md`)](./CONTRIBUTING.md) | [共同维护指南 (`CONTRIBUTING.zh-CN.md`)](./CONTRIBUTING.zh-CN.md) | [PR Spec (`.github/PULL_REQUEST_TEMPLATE.md`)](./.github/PULL_REQUEST_TEMPLATE.md)

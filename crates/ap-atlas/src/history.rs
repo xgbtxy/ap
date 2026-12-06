@@ -80,7 +80,7 @@ fn resolve_symbol_range_in_str(
     let lang = lang_for_ext(ext)?;
     let mut parser = Parser::new();
     parser.set_language(&lang).ok()?;
-    let tree = parser.parse(body, None)?;
+    let tree = crate::changes::parse_with_parser(&mut parser, ext, body)?;
     let mut spans = Vec::new();
     collect_symbol_spans(tree.root_node(), body.as_bytes(), &mut spans);
     if spans.is_empty() {

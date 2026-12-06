@@ -66,16 +66,40 @@ jobs:
       - name: Validate server.json, glama.json and Scoop manifest
         run: |
           python3 - <<'PY'
-          import json
-          s = json.load(open("server.json")); assert s["name"] and s["version"]
-          g = json.load(open("glama.json")); assert g.get("maintainers")
-          m = json.load(open("packaging/scoop/ap.json"))
+          import json, re
+          s = json.load(open("server.json", encoding="utf-8"))
+          assert s.get("$schema") == "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json", s.get("$schema")
+          assert s.get("name") == "io.github.xgbtxy/ap", s.get("name")
+          ver = s.get("version", "")
+          assert re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", ver), ver
+          pkgs = s.get("packages")
+          assert isinstance(pkgs, list) and pkgs, "packages missing"
+          mcpb_count = 0
+          oci_count = 0
+          for p in pkgs:
+              rtype = p.get("registryType")
+              assert p.get("transport") == {"type": "stdio"}, p
+              if rtype == "mcpb":
+                  mcpb_count += 1
+                  assert p["identifier"].startswith(f"https://github.com/xgbtxy/ap/releases/download/v{ver}/") and p["identifier"].endswith(".mcpb"), p
+                  assert p.get("version") == ver, p
+                  assert re.fullmatch(r"[0-9a-f]{64}", p.get("fileSha256", "")), p
+              elif rtype == "oci":
+                  oci_count += 1
+                  assert p.get("identifier") == f"ghcr.io/xgbtxy/ap:{ver}", p
+                  forbidden = {"version", "registryBaseUrl", "fileSha256"} & set(p.keys())
+                  assert not forbidden, f"OCI package must not contain {forbidden}"
+              else:
+                  raise AssertionError(f"Unexpected registryType: {rtype!r}")
+          assert mcpb_count == 5 and oci_count == 1, (mcpb_count, oci_count)
+          g = json.load(open("glama.json", encoding="utf-8")); assert g.get("maintainers")
+          m = json.load(open("packaging/scoop/ap.json", encoding="utf-8"))
           for k in ("version", "homepage", "license", "bin", "checkver", "autoupdate"):
               assert k in m, k
           a = m["architecture"]["64bit"]
           assert len(a["hash"]) == 64 and a["url"].endswith(".zip")
           assert m["version"] in a["url"]
-          print("manifests ok", m["version"])
+          print("manifests ok", ver, f"mcpb={mcpb_count}", f"oci={oci_count}", f"scoop={m['version']}")
           PY
       - name: Homebrew formula sanity
         run: |

@@ -111,7 +111,7 @@ jobs:
             artifacts/SHA256SUMS
 
   publish-mcp-registry:
-    needs: publish-release
+    needs: [publish-release, publish-ghcr]
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -130,24 +130,40 @@ jobs:
           python3 - "$TAG" <<'PY'
           import json, sys
           tag = sys.argv[1]
-          ver = tag.lstrip("v")
+          ver = tag[1:] if tag.startswith("v") else tag
           sums = {}
-          for line in open("sums/SHA256SUMS"):
-              h, n = line.split()
-              sums[n.lstrip("*")] = h
-          d = json.load(open("server.json"))
+          with open("sums/SHA256SUMS", encoding="utf-8") as fh:
+              for line in fh:
+                  line = line.strip()
+                  if not line:
+                      continue
+                  h, n = line.split(None, 1)
+                  sums[n.lstrip("*")] = h
+          with open("server.json", encoding="utf-8") as fh:
+              d = json.load(fh)
           d["version"] = ver
           for p in d["packages"]:
-              name = p["identifier"].rsplit("/", 1)[1]
-              p["identifier"] = f"https://github.com/xgbtxy/ap/releases/download/{tag}/{name}"
-              p["version"] = ver
-              p["fileSha256"] = sums[name]
-          json.dump(d, open("server.json", "w"), indent=2)
+              rtype = p.get("registryType")
+              if rtype == "mcpb":
+                  name = p["identifier"].rsplit("/", 1)[1]
+                  p["identifier"] = f"https://github.com/xgbtxy/ap/releases/download/{tag}/{name}"
+                  p["version"] = ver
+                  p["fileSha256"] = sums[name]
+              elif rtype == "oci":
+                  p["identifier"] = f"ghcr.io/xgbtxy/ap:{ver}"
+                  for forbidden in ("version", "registryBaseUrl", "fileSha256"):
+                      p.pop(forbidden, None)
+              else:
+                  raise ValueError(f"Unsupported registryType in server.json: {rtype!r}")
+          with open("server.json", "w", encoding="utf-8") as fh:
+              json.dump(d, fh, indent=2)
+              fh.write("\n")
           print(json.dumps(d, indent=2))
           PY
       - name: Wait for release assets
         run: |
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
           for p in windows-x64 darwin-arm64 darwin-x64 linux-x64 linux-arm64; do
             url="https://github.com/xgbtxy/ap/releases/download/${TAG}/ap-mcp-${p}.mcpb"
             for i in $(seq 1 20); do
@@ -158,6 +174,21 @@ jobs:
             echo "$p -> $code"
             [ "$code" = "200" ]
           done
+          ghcr_code="000"
+          for i in $(seq 1 20); do
+            tok_json=$(curl -fsSL "https://ghcr.io/token?scope=repository:xgbtxy/ap:pull" || true)
+            token=$(printf '%s' "$tok_json" | python3 -c 'import json,sys; s=sys.stdin.read().strip(); print(json.loads(s).get("token","") if s else "")' 2>/dev/null || true)
+            if [ -n "$token" ]; then
+              ghcr_code=$(curl -s -o /dev/null -w '%{http_code}' -I \
+                -H "Authorization: Bearer ${token}" \
+                -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
+                "https://ghcr.io/v2/xgbtxy/ap/manifests/${VER}" || true)
+              [ "$ghcr_code" = "200" ] && break
+            fi
+            sleep 3
+          done
+          echo "ghcr:${VER} -> ${ghcr_code}"
+          [ "$ghcr_code" = "200" ]
       - uses: sigstore/cosign-installer@v3.8.2
       - name: Install verified mcp-publisher
         run: |
@@ -219,7 +250,7 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${INPUT_TAG}"
-          if ! [[ "${TAG}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+          if ! [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "Invalid release tag: ${TAG}" >&2
             exit 1
           fi

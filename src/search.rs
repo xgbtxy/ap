@@ -133,7 +133,7 @@ struct SearchCli {
     /// Exclude matching relative paths or glob suffixes (repeatable: `-x fixtures -x *.gen.ts`)
     #[arg(short = 'x', long = "exclude")]
     exclude: Vec<String>,
-    /// Structural Tree-sitter AST query across Py/TS/JS/Go/Rust/C/Solidity (`kind:call`, `kind:fn`, `fetch($URL, $$$)`, `$X == $X`, `Command::new($BIN)`)
+    /// Structural Tree-sitter AST query across Py/TS/JS/Go/Rust/C/Solidity/Vyper (`kind:call`, `kind:fn`, `fetch($URL, $$$)`, `$X == $X`, `Command::new($BIN)`)
     #[arg(long, default_value = "")]
     ast: String,
     /// Maximum characters per returned snippet line (0 = keep default snippet)
@@ -302,6 +302,7 @@ fn is_test_rel_path(rel: &str) -> bool {
         || fname.ends_with("_test.ts")
         || fname.ends_with("_test.js")
         || fname.ends_with(".t.sol")
+        || fname.ends_with(".t.vy")
         || (fname.starts_with("test_") && fname.ends_with(".py"))
 }
 
@@ -1322,6 +1323,8 @@ pub fn run_cli(args: &[String]) -> i32 {
                                 | "xml"
                                 | "py"
                                 | "sol"
+                                | "vy"
+                                | "vyi"
                                 | "txt"
                                 | "md"
                                 | "yml"

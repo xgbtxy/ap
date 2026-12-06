@@ -57,6 +57,11 @@ pub(crate) const NOTABLE_SINKS: &[&str] = &[
     "dangerouslySetInnerHTML",
     "delegatecall",
     "selfdestruct",
+    "raw_call",
+    "create_minimal_proxy_to",
+    "create_copy_of",
+    "create_from_blueprint",
+    "raw_create",
 ];
 
 fn is_false(b: &bool) -> bool {
@@ -185,7 +190,7 @@ pub struct TraceReport {
 fn parser_for_ext(ext: &str) -> Option<Parser> {
     let mut p = Parser::new();
     let lang = match ext {
-        "py" => tree_sitter_python::LANGUAGE.into(),
+        "py" | "vy" | "vyi" => tree_sitter_python::LANGUAGE.into(),
         "ts" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
         "tsx" => tree_sitter_typescript::LANGUAGE_TSX.into(),
         "js" | "jsx" | "mjs" | "cjs" => tree_sitter_javascript::LANGUAGE.into(),
@@ -240,7 +245,10 @@ pub(crate) fn strip_guard_comment_line(raw: &str, in_block: &mut bool) -> String
             i += 2;
             continue;
         }
-        if b == b'#' && out.trim().is_empty() && !raw[i..].trim_start().starts_with("#[") {
+        if b == b'#'
+            && (out.trim().is_empty() || (i > 0 && bytes[i - 1].is_ascii_whitespace()))
+            && !raw[i..].trim_start().starts_with("#[")
+        {
             break;
         }
         if b == b'"' || b == b'\'' || b == b'`' {
@@ -253,19 +261,31 @@ pub(crate) fn strip_guard_comment_line(raw: &str, in_block: &mut bool) -> String
     out
 }
 
-fn extract_guard_lines(
+fn extract_guard_lines_with_decorators(
     src_lines: &[&str],
+    decorator_start_line: usize,
     start_line: usize,
     end_line: usize,
 ) -> Vec<(usize, String)> {
     let gre = crate::surface::guard_re();
+    let mut out = Vec::new();
+    let mut in_block = false;
+    if decorator_start_line < start_line {
+        for ln in decorator_start_line..start_line {
+            if let Some(raw) = src_lines.get(ln.saturating_sub(1)) {
+                let code = strip_guard_comment_line(raw, &mut in_block);
+                let trimmed = code.trim();
+                if !trimmed.is_empty() && gre.is_match(trimmed) {
+                    out.push((ln, trimmed.chars().take(90).collect()));
+                }
+            }
+        }
+    }
     let scan_start = if end_line > start_line {
         start_line + 1
     } else {
         start_line
     };
-    let mut out = Vec::new();
-    let mut in_block = false;
     for ln in scan_start..=end_line {
         if let Some(raw) = src_lines.get(ln.saturating_sub(1)) {
             let code = strip_guard_comment_line(raw, &mut in_block);
@@ -276,6 +296,14 @@ fn extract_guard_lines(
         }
     }
     out
+}
+
+fn extract_guard_lines(
+    src_lines: &[&str],
+    start_line: usize,
+    end_line: usize,
+) -> Vec<(usize, String)> {
+    extract_guard_lines_with_decorators(src_lines, start_line, start_line, end_line)
 }
 
 pub(crate) fn clean_fn_name(raw: &str) -> String {
@@ -1299,24 +1327,62 @@ fn extract_fns(node: Node, src: &str, src_lines: &[&str], rel: &str, out: &mut V
             | "fallback_receive_definition"
             | "modifier_definition"
     );
-    let skip_bodyless_sol = rel.to_ascii_lowercase().ends_with(".sol")
+    let rel_low = rel.to_ascii_lowercase();
+    let skip_bodyless_sol = rel_low.ends_with(".sol")
         && matches!(
             node.kind(),
             "function_definition" | "fallback_receive_definition" | "modifier_definition"
         )
         && node.child_by_field_name("body").is_none();
-    if is_fn && !skip_bodyless_sol {
+    let skip_stub_vy = rel_low.ends_with(".vyi")
+        || (rel_low.ends_with(".vy")
+            && node.kind() == "function_definition"
+            && ({
+                let mut in_iface = false;
+                let mut anc = node.parent();
+                while let Some(p) = anc {
+                    if p.kind() == "class_definition"
+                        && src.get(p.start_byte().min(src.len())..).is_some_and(|s| {
+                            s.starts_with("interface ") || s.starts_with("interface\t")
+                        })
+                    {
+                        in_iface = true;
+                        break;
+                    }
+                    anc = p.parent();
+                }
+                in_iface
+                    || node.child_by_field_name("body").is_some_and(|b| {
+                        matches!(
+                            src.get(b.start_byte().min(src.len())..b.end_byte().min(src.len()))
+                                .unwrap_or("")
+                                .trim(),
+                            "..." | "nonpayable" | "view" | "pure" | "payable"
+                        )
+                    })
+            }));
+    if is_fn && !skip_bodyless_sol && !skip_stub_vy {
         if let Some(name) = node_name(node, src.as_bytes()) {
             let facts = collect_fn_body_facts(node, src.as_bytes());
+            let dec_start_line = node
+                .parent()
+                .filter(|p| p.kind() == "decorated_definition")
+                .map(|p| p.start_position().row + 1)
+                .unwrap_or_else(|| node.start_position().row + 1);
             let start_line = node.start_position().row + 1;
             let end_line = node.end_position().row + 1;
             out.push(FnDef {
                 name,
                 file: rel.to_string(),
-                start_line,
+                start_line: dec_start_line,
                 end_line,
                 called_idents: facts.idents,
-                guard_lines: extract_guard_lines(src_lines, start_line, end_line),
+                guard_lines: extract_guard_lines_with_decorators(
+                    src_lines,
+                    dec_start_line,
+                    start_line,
+                    end_line,
+                ),
                 call_args: facts.call_args,
                 params: facts.params,
                 return_param_mask: facts.return_param_mask,
@@ -1630,7 +1696,7 @@ pub(crate) fn collect_project_fns(root: &Path) -> Vec<FnDef> {
             let Ok(src) = fs::read_to_string(p) else {
                 return WalkState::Continue;
             };
-            let Some(tree) = parser.parse(&src, None) else {
+            let Some(tree) = crate::changes::parse_with_parser(parser, &ext_key, &src) else {
                 return WalkState::Continue;
             };
             let src_lines: Vec<&str> = src.lines().collect();

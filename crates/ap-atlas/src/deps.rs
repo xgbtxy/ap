@@ -97,6 +97,8 @@ fn is_source_ext(ext: &str) -> bool {
             | "c"
             | "h"
             | "sol"
+            | "vy"
+            | "vyi"
     )
 }
 
@@ -233,6 +235,300 @@ fn resolve_rust_mod(base_dir: &str, name: &str, known: &HashSet<String>) -> Opti
     ]
     .into_iter()
     .find(|cand| known.contains(cand))
+}
+
+pub(crate) fn strip_vyper_comments_and_docstrings(source: &str) -> String {
+    let b = source.as_bytes();
+    let n = b.len();
+    let mut out = String::with_capacity(n);
+    let mut i = 0usize;
+    while i < n {
+        if b[i] == b'#' {
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b[i] == b'"' || b[i] == b'\'' {
+            let q = b[i];
+            let triple = i + 2 < n && b[i + 1] == q && b[i + 2] == q;
+            i += if triple { 3 } else { 1 };
+            while i < n {
+                if b[i] == b'\\' {
+                    if i + 1 < n && b[i + 1] == b'\n' {
+                        out.push('\n');
+                        i += 2;
+                    } else if i + 1 < n && b[i + 1] == b'\r' && i + 2 < n && b[i + 2] == b'\n' {
+                        out.push('\n');
+                        i += 3;
+                    } else if i + 1 < n {
+                        let adv = source[i + 1..]
+                            .chars()
+                            .next()
+                            .map(char::len_utf8)
+                            .unwrap_or(1);
+                        i = (i + 1 + adv).min(n);
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if triple {
+                    if i + 2 < n && b[i] == q && b[i + 1] == q && b[i + 2] == q {
+                        i += 3;
+                        break;
+                    }
+                    if b[i] == b'\n' {
+                        out.push('\n');
+                    }
+                    i += 1;
+                } else {
+                    if b[i] == q {
+                        i += 1;
+                        break;
+                    }
+                    if b[i] == b'\n' {
+                        out.push('\n');
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        let ch = source[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn resolve_vyper_spec(base_dir: &str, raw_spec: &str, known: &HashSet<String>) -> Option<String> {
+    let trimmed = raw_spec
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'' || c == '(' || c == ')');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let dots = trimmed.bytes().take_while(|&b| b == b'.').count();
+    let rest = trimmed[dots..]
+        .trim_end_matches(".vyi")
+        .trim_end_matches(".vy")
+        .replace('.', "/");
+    if rest.is_empty() {
+        return None;
+    }
+
+    let try_base = |prefix: &str, rel_mod: &str| -> Option<String> {
+        let joined = if prefix.is_empty() {
+            rel_mod.to_string()
+        } else {
+            format!("{}/{}", prefix.trim_end_matches('/'), rel_mod)
+        };
+        for ext in ["vyi", "vy"] {
+            if let Some(norm) = norm_rel_join("", &format!("{joined}.{ext}")) {
+                if known.contains(&norm) {
+                    return Some(norm);
+                }
+            }
+        }
+        None
+    };
+
+    if dots > 0 {
+        let mut rel_base = base_dir.to_string();
+        for _ in 1..dots {
+            if rel_base.is_empty() {
+                return None;
+            }
+            rel_base = parent_rel(&rel_base).to_string();
+        }
+        if let Some(hit) = try_base(&rel_base, &rest) {
+            return Some(hit);
+        }
+        if let Some((parent_mod, _)) = rest.rsplit_once('/') {
+            if let Some(hit) = try_base(&rel_base, parent_mod) {
+                return Some(hit);
+            }
+        }
+        return None;
+    }
+
+    let search_roots = [
+        base_dir,
+        "",
+        "src",
+        "contracts",
+        "interfaces",
+        "src/interfaces",
+        "contracts/interfaces",
+        "modules",
+        "src/modules",
+        "contracts/modules",
+        "lib",
+    ];
+    for sr in search_roots {
+        if let Some(hit) = try_base(sr, &rest) {
+            return Some(hit);
+        }
+    }
+    if let Some((parent_mod, _)) = rest.rsplit_once('/') {
+        for sr in search_roots {
+            if let Some(hit) = try_base(sr, parent_mod) {
+                return Some(hit);
+            }
+        }
+    }
+    None
+}
+
+fn collect_vyper_edges(
+    dir: &str,
+    rel: &str,
+    text: &str,
+    known: &HashSet<String>,
+) -> Vec<(String, String)> {
+    static FROM_MULTI_RE: OnceLock<Regex> = OnceLock::new();
+    static FROM_LINE_RE: OnceLock<Regex> = OnceLock::new();
+    static IMP_LINE_RE: OnceLock<Regex> = OnceLock::new();
+    static DIR_RE: OnceLock<Regex> = OnceLock::new();
+
+    let from_multi = FROM_MULTI_RE.get_or_init(|| {
+        Regex::new(r"(?m)^\s*from\s+(\.*)([A-Za-z0-9_.]*)\s+import\s*\(([^)]*)\)").unwrap()
+    });
+    let from_line = FROM_LINE_RE.get_or_init(|| {
+        Regex::new(r"(?m)^\s*from\s+(\.*)([A-Za-z0-9_.]*)\s+import\s+([^\r\n#(]+)").unwrap()
+    });
+    let imp_line = IMP_LINE_RE.get_or_init(|| Regex::new(r"(?m)^\s*import\s+([^\r\n#]+)").unwrap());
+    let dir_re = DIR_RE.get_or_init(|| {
+        Regex::new(
+            r"(?m)^\s*(implements|uses|exports|initializes)\s*:\s*(?:\(([^)]*)\)|([^\r\n#]+))",
+        )
+        .unwrap()
+    });
+
+    let clean = strip_vyper_comments_and_docstrings(text);
+    let mut edges: Vec<(String, String)> = Vec::new();
+    let mut idx_by_target: HashMap<String, usize> = HashMap::new();
+    let mut alias_map: HashMap<String, String> = HashMap::new();
+
+    let mut add_or_enrich = |target: String, via: String| {
+        if target == rel {
+            return;
+        }
+        if let Some(&pos) = idx_by_target.get(&target) {
+            if !edges[pos].1.contains(&via) {
+                edges[pos].1.push_str(", ");
+                edges[pos].1.push_str(&via);
+            }
+        } else {
+            idx_by_target.insert(target.clone(), edges.len());
+            edges.push((target, via));
+        }
+    };
+
+    let mut handle_from_clause = |dots: &str, mod_name: &str, items_raw: &str| {
+        for raw_part in items_raw.split(',') {
+            let part = raw_part.trim();
+            if part.is_empty() || part == "*" {
+                continue;
+            }
+            let (item_name, alias_opt) = if let Some((lhs, rhs)) = part.split_once(" as ") {
+                (lhs.trim(), Some(rhs.trim()))
+            } else {
+                (part.split_whitespace().next().unwrap_or(""), None)
+            };
+            if item_name.is_empty() {
+                continue;
+            }
+            let combined_spec = if mod_name.is_empty() {
+                format!("{dots}{item_name}")
+            } else {
+                format!("{dots}{mod_name}.{item_name}")
+            };
+            let base_spec = format!("{dots}{mod_name}");
+            let resolved = resolve_vyper_spec(dir, &combined_spec, known).or_else(|| {
+                if !mod_name.is_empty() {
+                    resolve_vyper_spec(dir, &base_spec, known)
+                } else {
+                    None
+                }
+            });
+            if let Some(t) = resolved {
+                alias_map.insert(alias_opt.unwrap_or(item_name).to_string(), t.clone());
+                alias_map.insert(item_name.to_string(), t.clone());
+                add_or_enrich(t, format!("from {dots}{mod_name} import {item_name}"));
+            }
+        }
+    };
+
+    for cap in from_multi.captures_iter(&clean) {
+        handle_from_clause(&cap[1], cap[2].trim(), &cap[3]);
+    }
+    for cap in from_line.captures_iter(&clean) {
+        handle_from_clause(&cap[1], cap[2].trim(), &cap[3]);
+    }
+    for cap in imp_line.captures_iter(&clean) {
+        for raw_part in cap[1].split(',') {
+            let part = raw_part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let (mod_spec, alias_opt) = if let Some((lhs, rhs)) = part.split_once(" as ") {
+                (lhs.trim(), Some(rhs.trim()))
+            } else {
+                (part.split_whitespace().next().unwrap_or(""), None)
+            };
+            if mod_spec.is_empty() {
+                continue;
+            }
+            if let Some(t) = resolve_vyper_spec(dir, mod_spec, known) {
+                let default_alias = mod_spec.rsplit('.').next().unwrap_or(mod_spec);
+                alias_map.insert(alias_opt.unwrap_or(default_alias).to_string(), t.clone());
+                add_or_enrich(t, format!("import {mod_spec}"));
+            }
+        }
+    }
+    for cap in dir_re.captures_iter(&clean) {
+        let kw = &cap[1];
+        let body = cap
+            .get(2)
+            .or_else(|| cap.get(3))
+            .map(|m| m.as_str())
+            .unwrap_or("");
+        for raw_item in body.split(',') {
+            let label = raw_item
+                .trim()
+                .trim_matches(|c| c == '(' || c == ')' || c == '[' || c == ']');
+            if label.is_empty() || label.contains(":=") {
+                if let Some((outer_mod, _)) = raw_item.trim().split_once('[') {
+                    let om = outer_mod.trim();
+                    let resolved = alias_map
+                        .get(om)
+                        .cloned()
+                        .or_else(|| resolve_vyper_spec(dir, om, known));
+                    if let Some(t) = resolved {
+                        add_or_enrich(t, format!("{kw} {om}"));
+                    }
+                }
+                continue;
+            }
+            let head = label.split('[').next().unwrap_or(label).trim();
+            let root_ident = head.split('.').next().unwrap_or(head).trim();
+            let resolved = alias_map
+                .get(head)
+                .cloned()
+                .or_else(|| alias_map.get(root_ident).cloned())
+                .or_else(|| resolve_vyper_spec(dir, head, known))
+                .or_else(|| resolve_vyper_spec(dir, root_ident, known));
+            if let Some(t) = resolved {
+                add_or_enrich(t, format!("{kw} {label}"));
+            }
+        }
+    }
+
+    edges
 }
 
 fn load_solidity_remappings(root: &Path) -> Vec<(String, String)> {
@@ -550,6 +846,11 @@ fn collect_file_edges(
                 }
             }
         }
+        "vy" | "vyi" => {
+            for (t, via) in collect_vyper_edges(dir, rel, text, known) {
+                push_edge(t, via);
+            }
+        }
         _ => {}
     }
 
@@ -689,7 +990,7 @@ fn extract_exported_symbols(full_path: &Path, ext: &str) -> Vec<String> {
     if parser.set_language(&lang).is_err() {
         return Vec::new();
     }
-    let Some(tree) = parser.parse(body.as_ref(), None) else {
+    let Some(tree) = crate::changes::parse_with_parser(&mut parser, ext, body.as_ref()) else {
         return Vec::new();
     };
     let mut spans = Vec::new();
@@ -728,6 +1029,7 @@ fn is_test_or_entry_rel(rel: &str) -> bool {
         || fname.ends_with("_test.py")
         || fname.ends_with(".t.sol")
         || fname.ends_with(".s.sol")
+        || fname.ends_with(".t.vy")
         || matches!(
             stem,
             "main"
@@ -753,6 +1055,8 @@ fn load_manifest_blob(root: &Path) -> String {
         "Cargo.toml",
         "pyproject.toml",
         "foundry.toml",
+        "moccasin.toml",
+        "ape-config.yaml",
         "index.html",
     ] {
         let p = root.join(cand);
@@ -768,7 +1072,7 @@ fn load_manifest_blob(root: &Path) -> String {
 fn collect_code_ident_counts(text: &str, ext: &str) -> HashMap<String, usize> {
     let b = text.as_bytes();
     let mut counts: HashMap<String, usize> = HashMap::new();
-    let is_py = ext == "py";
+    let is_py = matches!(ext, "py" | "vy" | "vyi");
     let mut i = 0usize;
     while i < b.len() {
         if b[i] == b'/' && b.get(i + 1) == Some(&b'/') {
@@ -836,7 +1140,7 @@ fn extract_symbol_lines(full_path: &Path, ext: &str) -> Vec<(String, usize)> {
     if parser.set_language(&lang).is_err() {
         return Vec::new();
     }
-    let Some(tree) = parser.parse(body.as_ref(), None) else {
+    let Some(tree) = crate::changes::parse_with_parser(&mut parser, ext, body.as_ref()) else {
         return Vec::new();
     };
     let mut spans = Vec::new();
@@ -897,6 +1201,8 @@ fn collect_dead_code(
         "constructor",
         "fallback",
         "receive",
+        "__init__",
+        "__default__",
         "toString",
         "valueOf",
         "serialize",
@@ -1496,6 +1802,93 @@ mod tests {
                 .iter()
                 .any(|h| h.depth == 1 && h.file == "src/ManagedVault.sol"),
             "expected inbound blast radius from Ownable.sol to ManagedVault.sol: {inbound:?}"
+        );
+    }
+
+    #[test]
+    fn vyper_deps_extracts_imports_implements_uses_and_exports_across_vy_and_vyi() {
+        let td = mk_tmp("vyper_deps_hierarchy");
+        fs::create_dir_all(td.0.join("src/interfaces")).unwrap();
+        fs::create_dir_all(td.0.join("src/modules")).unwrap();
+        fs::create_dir_all(td.0.join("src/libraries")).unwrap();
+
+        fs::write(
+            td.0.join("src/interfaces/IERC4626.vyi"),
+            "# pragma version ^0.4.0\n@external\ndef deposit(assets: uint256, receiver: address) -> uint256:\n    ...\n",
+        )
+        .unwrap();
+        fs::write(
+            td.0.join("src/modules/ownable.vy"),
+            "# pragma version ^0.4.0\nowner: public(address)\n@internal\ndef _check_owner():\n    assert msg.sender == self.owner\n",
+        )
+        .unwrap();
+        fs::write(
+            td.0.join("src/libraries/VaultMath.vy"),
+            "# pragma version ^0.4.0\n@internal\n@pure\ndef mul_div(x: uint256, y: uint256, d: uint256) -> uint256:\n    return (x * y) // d\n",
+        )
+        .unwrap();
+        fs::write(
+            td.0.join("src/Vault.vy"),
+            "# pragma version ^0.4.0\n\
+             \"\"\"\n\
+             from fake_doc import Ghost\n\
+             \"\"\"\n\
+             # import commented_out\n\
+             from .interfaces import IERC4626\n\
+             from .modules import ownable\n\
+             import libraries.VaultMath as math\n\
+             \n\
+             implements: IERC4626\n\
+             uses: ownable\n\
+             exports: ownable.__interface__\n\
+             \n\
+             flag VaultFlags:\n\
+                 PAUSED\n\
+             \n\
+             @external\n\
+             def deposit(assets: uint256, receiver: address) -> uint256:\n\
+                 ownable._check_owner()\n\
+                 return math.mul_div(assets, 9970, 10000)\n",
+        )
+        .unwrap();
+
+        let rep = analyze_module_deps(&td.0, "src/Vault.vy", 2, crate::SKIP_DIRS);
+        let by_file: HashMap<&str, &str> = rep
+            .outbound_imports
+            .iter()
+            .map(|h| (h.file.as_str(), h.via.as_str()))
+            .collect();
+        assert!(
+            by_file
+                .get("src/interfaces/IERC4626.vyi")
+                .is_some_and(|v| v.contains("implements IERC4626")),
+            "expected IERC4626.vyi with implements via: {:?}",
+            rep.outbound_imports
+        );
+        assert!(
+            by_file.get("src/modules/ownable.vy").is_some_and(|v| {
+                v.contains("uses ownable") && v.contains("exports ownable.__interface__")
+            }),
+            "expected ownable.vy with uses & exports via: {:?}",
+            rep.outbound_imports
+        );
+        assert!(
+            by_file
+                .get("src/libraries/VaultMath.vy")
+                .is_some_and(|v| v.contains("import libraries.VaultMath")),
+            "expected VaultMath.vy import edge: {:?}",
+            rep.outbound_imports
+        );
+        assert!(rep.exported_symbols.contains(&"VaultFlags".to_string()));
+        assert!(rep.exported_symbols.contains(&"deposit".to_string()));
+
+        let inbound = analyze_module_deps(&td.0, "src/modules/ownable.vy", 2, crate::SKIP_DIRS);
+        assert!(
+            inbound
+                .inbound_importers
+                .iter()
+                .any(|h| h.depth == 1 && h.file == "src/Vault.vy"),
+            "expected inbound blast radius from ownable.vy to Vault.vy: {inbound:?}"
         );
     }
 }

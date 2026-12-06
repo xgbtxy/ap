@@ -1,7 +1,7 @@
-use crate::ast::{language_for_ext, scan_symbols, SymbolSpan};
+use crate::ast::{is_vyper_ext, parse_source_tree, scan_symbols, SymbolSpan};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
-use tree_sitter::{Node, Parser};
+use tree_sitter::Node;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AstSearchMatch {
@@ -66,8 +66,12 @@ fn expand_kind_alias(raw: &str) -> Vec<&'static str> {
             "library_declaration",
             "struct_declaration",
             "enum_declaration",
+            "flag_declaration",
             "user_defined_type_definition",
         ],
+        "interface" | "interfaces" => vec!["interface_declaration"],
+        "enum" | "enums" => vec!["enum_declaration", "enum_specifier", "enum_item"],
+        "flag" | "flags" => vec!["flag_declaration"],
         "contract" | "contracts" => vec![
             "contract_declaration",
             "abstract_contract_declaration",
@@ -277,7 +281,49 @@ fn is_atomic_literal_kind(kind: &str) -> bool {
     )
 }
 
-fn collect_leaves(root: Node, src: &[u8]) -> Vec<AstLeaf> {
+fn has_vy_kw_prefix(slice: &str, kw: &str) -> bool {
+    slice
+        .strip_prefix(kw)
+        .is_some_and(|rest| rest.starts_with(' ') || rest.starts_with('\t'))
+}
+
+fn effective_node_kind<'a>(node: Node<'a>, orig_src: &str, is_vy: bool) -> &'a str {
+    let k = node.kind();
+    if !is_vy {
+        return k;
+    }
+    let sb = node.start_byte().min(orig_src.len());
+    let eb = node.end_byte().min(orig_src.len());
+    let Some(slice) = orig_src.get(sb..eb) else {
+        return k;
+    };
+    match k {
+        "class_definition" => {
+            if has_vy_kw_prefix(slice, "interface") {
+                "interface_declaration"
+            } else if has_vy_kw_prefix(slice, "struct") {
+                "struct_declaration"
+            } else if has_vy_kw_prefix(slice, "event") {
+                "event_definition"
+            } else {
+                k
+            }
+        }
+        "with_statement" => {
+            if has_vy_kw_prefix(slice, "enum") {
+                "enum_declaration"
+            } else if has_vy_kw_prefix(slice, "flag") {
+                "flag_declaration"
+            } else {
+                k
+            }
+        }
+        "not_operator" | "unary_operator" if has_vy_kw_prefix(slice, "log") => "emit_statement",
+        _ => k,
+    }
+}
+
+fn collect_leaves(root: Node, src: &[u8], is_vy: bool) -> Vec<AstLeaf> {
     let mut leaves = Vec::new();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
@@ -286,13 +332,26 @@ fn collect_leaves(root: Node, src: &[u8]) -> Vec<AstLeaf> {
             continue;
         }
         if node.child_count() == 0 || is_atomic_literal_kind(kind) {
-            if let Ok(txt) = node.utf8_text(src) {
+            let s_byte = node.start_byte().min(src.len());
+            let mut e_byte = node.end_byte().min(src.len());
+            if is_vy
+                && node.child_count() == 0
+                && matches!(kind, "class" | "with" | "await" | "not")
+            {
+                while e_byte < src.len() && src[e_byte].is_ascii_alphabetic() {
+                    e_byte += 1;
+                }
+            }
+            if let Some(txt) = src
+                .get(s_byte..e_byte)
+                .and_then(|sl| std::str::from_utf8(sl).ok())
+            {
                 let trimmed = txt.trim();
                 if !trimmed.is_empty() {
                     leaves.push(AstLeaf {
                         text: trimmed.to_string(),
-                        start_byte: node.start_byte(),
-                        end_byte: node.end_byte(),
+                        start_byte: s_byte,
+                        end_byte: e_byte,
                         start_line: node.start_position().row + 1,
                         end_line: (node.end_position().row + 1).max(node.start_position().row + 1),
                         is_comment: false,
@@ -516,16 +575,10 @@ pub fn search_ast_source(
     if source.len() > 2 * 1024 * 1024 {
         return Vec::new();
     }
-    let Some(lang) = language_for_ext(ext) else {
+    let Some(tree) = parse_source_tree(source, ext) else {
         return Vec::new();
     };
-    let mut parser = Parser::new();
-    if parser.set_language(&lang).is_err() {
-        return Vec::new();
-    }
-    let Some(tree) = parser.parse(source, None) else {
-        return Vec::new();
-    };
+    let is_vy = is_vyper_ext(ext);
     let src = source.as_bytes();
     let spans = scan_symbols(source, ext);
     let mut results = Vec::new();
@@ -535,16 +588,17 @@ pub fn search_ast_source(
             let kind_set: HashSet<&str> = kinds.iter().map(String::as_str).collect();
             let mut stack = vec![tree.root_node()];
             while let Some(node) = stack.pop() {
-                let k = node.kind();
-                if is_comment_kind(k) {
+                let raw_k = node.kind();
+                if is_comment_kind(raw_k) {
                     continue;
                 }
+                let k = effective_node_kind(node, source, is_vy);
                 if kind_set.contains(k) {
                     let s_byte = node.start_byte();
                     let e_byte = node.end_byte().min(source.len());
                     let s_line = node.start_position().row + 1;
                     let e_line = (node.end_position().row + 1).max(s_line);
-                    let raw_slice = &source[s_byte..e_byte];
+                    let raw_slice = source.get(s_byte..e_byte).unwrap_or("");
                     results.push(AstSearchMatch {
                         line: s_line,
                         end_line: e_line,
@@ -568,7 +622,7 @@ pub fn search_ast_source(
             }
         }
         AstQuery::Pattern(pats) => {
-            let leaves = collect_leaves(tree.root_node(), src);
+            let leaves = collect_leaves(tree.root_node(), src, is_vy);
             let mut idx = 0usize;
             while idx < leaves.len() {
                 let mut bindings = BTreeMap::new();
@@ -581,7 +635,7 @@ pub fn search_ast_source(
                         let e_byte = leaves[end_leaf_idx - 1].end_byte.min(source.len());
                         let s_line = leaves[idx].start_line;
                         let e_line = leaves[end_leaf_idx - 1].end_line.max(s_line);
-                        let raw_slice = &source[s_byte..e_byte];
+                        let raw_slice = source.get(s_byte..e_byte).unwrap_or("");
                         let mut captures = BTreeMap::new();
                         let mut raw_captures = BTreeMap::new();
                         for (k, (norm_val, sl, el)) in bindings {
@@ -774,6 +828,84 @@ contract Vault {
             mhits[0].scope.contains("Vault.deposit"),
             "{}",
             mhits[0].scope
+        );
+    }
+
+    #[test]
+    fn vyper_ast_search_matches_interface_event_flag_extcall_and_patterns() {
+        let vy = r#"# pragma version ^0.4.0
+from ethereum.ercs import IERC20
+
+interface IVault:
+    def deposit(assets: uint256) -> uint256: nonpayable
+
+flag Roles:
+    ADMIN
+
+event Deposit:
+    user: indexed(address)
+    assets: uint256
+
+@external
+@nonreentrant
+def deposit(assets: uint256) -> uint256:
+    # extcall IERC20(msg.sender).transfer(self, 0) in comment ignored
+    ok: bool = extcall IERC20(msg.sender).transferFrom(msg.sender, self, assets)
+    assert ok
+    log Deposit(user=msg.sender, assets=assets)
+    return assets
+"#;
+        assert_eq!(
+            search_ast_source(vy, "vy", &AstQuery::parse("kind:import").unwrap(), 10).len(),
+            1
+        );
+        assert_eq!(
+            search_ast_source(vy, "vy", &AstQuery::parse("kind:interface").unwrap(), 10).len(),
+            1
+        );
+        assert_eq!(
+            search_ast_source(vy, "vy", &AstQuery::parse("kind:flag").unwrap(), 10).len(),
+            1
+        );
+        assert_eq!(
+            search_ast_source(vy, "vy", &AstQuery::parse("kind:event").unwrap(), 10).len(),
+            2
+        );
+        let chits = search_ast_source(
+            vy,
+            "vy",
+            &AstQuery::parse("extcall IERC20($T).transferFrom($F, $TO, $A)").unwrap(),
+            10,
+        );
+        assert_eq!(chits.len(), 1, "{chits:?}");
+        assert_eq!(
+            chits[0].captures.get("A").map(String::as_str),
+            Some("assets")
+        );
+        assert!(chits[0].scope.contains("deposit"), "{}", chits[0].scope);
+
+        // P0-1 & P2-1 regression: `kind:event` must match `event_definition` + `emit_statement`
+        // (both bare `log Deposit(...)` and module-qualified `log erc20.Transfer(...)`), while
+        // ignoring non-event `log and ok` expressions.
+        let vy_edge = r#"# pragma version ^0.4.0
+event Deposit:
+    user: indexed(address)
+
+@external
+def emit_all(log: bool, ok: bool) -> bool:
+    check: bool = (
+        log and ok
+    )
+    log Deposit(user=msg.sender)
+    log erc20.Transfer(msg.sender, self, 1)
+    return check
+"#;
+        let ev_hits = search_ast_source(vy_edge, "vy", &AstQuery::parse("kind:event").unwrap(), 10);
+        let ev_kinds: Vec<&str> = ev_hits.iter().map(|h| h.kind.as_str()).collect();
+        assert_eq!(
+            ev_kinds,
+            vec!["event_definition", "emit_statement", "emit_statement"],
+            "expected event_definition + 2 emit_statement hits: {ev_hits:?}"
         );
     }
 }

@@ -300,6 +300,9 @@ fn detect_test_command(
     if root.join("foundry.toml").is_file() && which_exists("forge") {
         return Some(vec!["forge".into(), "test".into()]);
     }
+    if root.join("moccasin.toml").is_file() && which_exists("mox") {
+        return Some(vec!["mox".into(), "test".into()]);
+    }
 
     let py_tests: Vec<&PathBuf> = py_files
         .iter()
@@ -483,6 +486,8 @@ pub fn collect_check_payload(
                 | "c"
                 | "h"
                 | "sol"
+                | "vy"
+                | "vyi"
                 | "ts"
                 | "tsx"
                 | "js"
@@ -519,6 +524,8 @@ pub fn collect_check_payload(
                 | "c"
                 | "h"
                 | "sol"
+                | "vy"
+                | "vyi"
                 | "ts"
                 | "tsx"
                 | "js"
@@ -563,7 +570,7 @@ pub fn collect_check_payload(
             "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" if !fname.ends_with(".d.ts") => {
                 ts_js_files.push(p);
             }
-            "rs" | "go" | "c" | "h" | "sol" => {
+            "rs" | "go" | "c" | "h" | "sol" | "vy" | "vyi" => {
                 rs_go_c_files += 1;
             }
             _ => {}
