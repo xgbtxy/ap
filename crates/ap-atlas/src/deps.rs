@@ -262,7 +262,10 @@ fn load_solidity_remappings(root: &Path) -> Vec<(String, String)> {
         if let Ok(re) = Regex::new(r#"["']([^"'\r\n]+?=[^"'\r\n]+?)["']"#) {
             let mut in_remap = false;
             for line in text.lines() {
-                let l = line.trim();
+                let l = line.split('#').next().unwrap_or("").trim();
+                if l.is_empty() {
+                    continue;
+                }
                 if l.starts_with("remappings") && l.contains('=') {
                     in_remap = true;
                 }
@@ -1346,5 +1349,153 @@ mod tests {
             "{rep:?}"
         );
         assert!(!rep.unused_exports.iter().any(|u| u.symbol == "liveHelper"));
+    }
+
+    #[test]
+    fn foundry_remappings_txt_and_foundry_toml_resolve_openzeppelin_and_context_imports() {
+        // 1. Verify `remappings.txt` (including `#` comments, context prefix `src/:...`, and longest-prefix match)
+        let td_txt = mk_tmp("foundry_remap_txt");
+        fs::create_dir_all(td_txt.0.join("src")).unwrap();
+        fs::create_dir_all(
+            td_txt
+                .0
+                .join("lib/openzeppelin-contracts/contracts/token/ERC20"),
+        )
+        .unwrap();
+        fs::create_dir_all(
+            td_txt
+                .0
+                .join("lib/openzeppelin-contracts-upgradeable/contracts/proxy/utils"),
+        )
+        .unwrap();
+        fs::create_dir_all(td_txt.0.join("lib/solady/src/utils")).unwrap();
+        fs::write(
+            td_txt.0.join("remappings.txt"),
+            "# Foundry remappings\n\
+             @openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/\n\
+             @openzeppelin/contracts-upgradeable/=lib/openzeppelin-contracts-upgradeable/contracts/\n\
+             src/:@solady/=lib/solady/src/\n",
+        )
+        .unwrap();
+        fs::write(
+            td_txt
+                .0
+                .join("lib/openzeppelin-contracts/contracts/token/ERC20/IERC20.sol"),
+            "pragma solidity ^0.8.24;\ninterface IERC20 { function totalSupply() external view returns (uint256); }\n",
+        )
+        .unwrap();
+        fs::write(
+            td_txt.0.join(
+                "lib/openzeppelin-contracts-upgradeable/contracts/proxy/utils/UUPSUpgradeable.sol",
+            ),
+            "pragma solidity ^0.8.24;\nabstract contract UUPSUpgradeable {}\n",
+        )
+        .unwrap();
+        fs::write(
+            td_txt.0.join("lib/solady/src/utils/SafeTransferLib.sol"),
+            "pragma solidity ^0.8.24;\nlibrary SafeTransferLib {}\n",
+        )
+        .unwrap();
+        fs::write(
+            td_txt.0.join("src/StakingPool.sol"),
+            "pragma solidity ^0.8.24;\n\
+             import { IERC20 } from \"@openzeppelin/contracts/token/ERC20/IERC20.sol\";\n\
+             import \"@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol\";\n\
+             import { SafeTransferLib } from \"@solady/utils/SafeTransferLib.sol\";\n\
+             contract StakingPool is UUPSUpgradeable {}\n",
+        )
+        .unwrap();
+
+        let rep_txt = analyze_module_deps(&td_txt.0, "src/StakingPool.sol", 2, crate::SKIP_DIRS);
+        let out_txt: Vec<&str> = rep_txt
+            .outbound_imports
+            .iter()
+            .map(|h| h.file.as_str())
+            .collect();
+        assert!(
+            out_txt.contains(&"lib/openzeppelin-contracts/contracts/token/ERC20/IERC20.sol"),
+            "expected @openzeppelin/contracts remapping via remappings.txt: {out_txt:?}"
+        );
+        assert!(
+            out_txt.contains(
+                &"lib/openzeppelin-contracts-upgradeable/contracts/proxy/utils/UUPSUpgradeable.sol"
+            ),
+            "expected longest-prefix @openzeppelin/contracts-upgradeable remapping: {out_txt:?}"
+        );
+        assert!(
+            out_txt.contains(&"lib/solady/src/utils/SafeTransferLib.sol"),
+            "expected context-prefixed src/:@solady/ remapping: {out_txt:?}"
+        );
+
+        // 2. Verify `foundry.toml` multi-line `remappings = [...]` + inbound importer blast radius
+        let td_toml = mk_tmp("foundry_remap_toml");
+        fs::create_dir_all(td_toml.0.join("src")).unwrap();
+        fs::create_dir_all(
+            td_toml
+                .0
+                .join("lib/openzeppelin-contracts/contracts/access"),
+        )
+        .unwrap();
+        fs::create_dir_all(td_toml.0.join("lib/solmate/src/tokens")).unwrap();
+        fs::write(
+            td_toml.0.join("foundry.toml"),
+            "[profile.default]\n\
+             src = \"src\"\n\
+             remappings = [\n\
+                 # \"@openzeppelin/contracts/=lib/commented-out/contracts/\",\n\
+                 \"@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/\",\n\
+                 \"solmate/=lib/solmate/src/\",\n\
+             ]\n",
+        )
+        .unwrap();
+        fs::write(
+            td_toml
+                .0
+                .join("lib/openzeppelin-contracts/contracts/access/Ownable.sol"),
+            "pragma solidity ^0.8.24;\nabstract contract Ownable {}\n",
+        )
+        .unwrap();
+        fs::write(
+            td_toml.0.join("lib/solmate/src/tokens/ERC4626.sol"),
+            "pragma solidity ^0.8.24;\nabstract contract ERC4626 {}\n",
+        )
+        .unwrap();
+        fs::write(
+            td_toml.0.join("src/ManagedVault.sol"),
+            "pragma solidity ^0.8.24;\n\
+             import { Ownable } from \"@openzeppelin/contracts/access/Ownable.sol\";\n\
+             import { ERC4626 } from \"solmate/tokens/ERC4626.sol\";\n\
+             contract ManagedVault is Ownable, ERC4626 {}\n",
+        )
+        .unwrap();
+
+        let rep_toml = analyze_module_deps(&td_toml.0, "src/ManagedVault.sol", 2, crate::SKIP_DIRS);
+        let out_toml: Vec<&str> = rep_toml
+            .outbound_imports
+            .iter()
+            .map(|h| h.file.as_str())
+            .collect();
+        assert!(
+            out_toml.contains(&"lib/openzeppelin-contracts/contracts/access/Ownable.sol"),
+            "expected @openzeppelin/contracts remapping via foundry.toml: {out_toml:?}"
+        );
+        assert!(
+            out_toml.contains(&"lib/solmate/src/tokens/ERC4626.sol"),
+            "expected solmate/ remapping via foundry.toml: {out_toml:?}"
+        );
+
+        let inbound = analyze_module_deps(
+            &td_toml.0,
+            "lib/openzeppelin-contracts/contracts/access/Ownable.sol",
+            2,
+            crate::SKIP_DIRS,
+        );
+        assert!(
+            inbound
+                .inbound_importers
+                .iter()
+                .any(|h| h.depth == 1 && h.file == "src/ManagedVault.sol"),
+            "expected inbound blast radius from Ownable.sol to ManagedVault.sol: {inbound:?}"
+        );
     }
 }

@@ -203,13 +203,27 @@ pub(crate) fn guard_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)\b(?:startsWith|commonpath|path\.relative|realpath|canonical|normalize|verify|authenticate|authorize|checkPermission|hasPermission|isTrusted|isWorkspaceTrusted|allowlist|whitelist|csrf|hmac|signature|validate|sanitize|escapeHtml|isSafe|sameOrigin|checkOrigin|requireAuth|forbidden|403|401)\b",
+            r"(?i)\b(?:startsWith|commonpath|path\.relative|realpath|canonical|normalize|verify|authenticate|authorize|checkPermission|hasPermission|isTrusted|isWorkspaceTrusted|allowlist|whitelist|csrf|hmac|signature|validate|sanitize|escapeHtml|isSafe|sameOrigin|checkOrigin|requireAuth|onlyOwner|onlyRole|onlyAdmin|onlyGovernance|requiresAuth|nonReentrant|whenNotPaused|_checkOwner|_checkRole|forbidden|403|401)\b",
         )
         .unwrap()
     })
 }
 
-fn classify_guard_proximity(text: &str, byte_start: usize, byte_end: usize) -> (&'static str, i32) {
+fn is_fn_boundary_line(trimmed: &str) -> bool {
+    trimmed.starts_with("function ")
+        || trimmed.starts_with("constructor(")
+        || trimmed.starts_with("constructor ")
+        || trimmed.starts_with("receive(")
+        || trimmed.starts_with("fallback(")
+        || trimmed.starts_with("modifier ")
+}
+
+fn classify_guard_proximity(
+    text: &str,
+    byte_start: usize,
+    byte_end: usize,
+    is_sol: bool,
+) -> (&'static str, i32) {
     // Minified single-line bundles (>400 chars on the match line): scan +-320 byte window
     let line_start = text[..byte_start].rfind('\n').map(|i| i + 1).unwrap_or(0);
     let line_end = text[byte_end..]
@@ -228,35 +242,53 @@ fn classify_guard_proximity(text: &str, byte_start: usize, byte_end: usize) -> (
         }
         (&text[b0..byte_start], &text[byte_end..a1])
     } else {
-        // Walk up to 12 lines before and 6 lines after
+        // Walk up to 12 lines before and 6 lines after, stopping at sibling function headers
         let mut b0 = line_start;
         let mut back = 0usize;
-        while b0 > 0 && back < 12 {
-            if let Some(prev_nl) = text[..b0.saturating_sub(1)].rfind('\n') {
-                b0 = prev_nl + 1;
-                back += 1;
-            } else {
-                b0 = 0;
-                break;
+        let mut at_fn_header = is_fn_boundary_line(text[line_start..line_end].trim_start());
+        while !at_fn_header && b0 > 0 && back < 12 {
+            let prev_end = b0 - 1;
+            let new_b0 = text[..prev_end].rfind('\n').map(|i| i + 1).unwrap_or(0);
+            b0 = new_b0;
+            back += 1;
+            if is_fn_boundary_line(text[b0..prev_end].trim_start()) {
+                at_fn_header = true;
             }
         }
         let mut a1 = line_end;
         let mut fwd = 0usize;
         while a1 < text.len() && fwd < 6 {
             let next_start = (a1 + 1).min(text.len());
-            if let Some(rel_nl) = text[next_start..].find('\n') {
-                a1 = next_start + rel_nl;
-                fwd += 1;
-            } else {
-                a1 = text.len();
+            let next_end = text[next_start..]
+                .find('\n')
+                .map(|rel_nl| next_start + rel_nl)
+                .unwrap_or(text.len());
+            let next_trimmed = text[next_start..next_end].trim_start();
+            if is_fn_boundary_line(next_trimmed)
+                || next_trimmed.starts_with("def ")
+                || next_trimmed.starts_with("pub fn ")
+                || next_trimmed.starts_with("fn ")
+                || next_trimmed.starts_with("async fn ")
+            {
                 break;
             }
+            a1 = next_end;
+            fwd += 1;
         }
         (&text[b0..byte_start], &text[byte_end..a1])
     };
 
-    let has_before = gre.is_match(before);
-    let has_after = gre.is_match(after);
+    let mut has_before = gre.is_match(before);
+    // In Solidity, modifiers on the function signature (`function upgradeTo(...) external onlyOwner {`)
+    // appear syntactically after the function name but execute before the function body.
+    if !has_before && is_sol && !before.contains('{') {
+        if let Some((sig_tail, _)) = after.split_once('{') {
+            if gre.is_match(sig_tail) {
+                has_before = true;
+            }
+        }
+    }
+    let has_after = !has_before && gre.is_match(after);
     if has_before {
         ("guard_before", -10)
     } else if has_after {
@@ -336,6 +368,7 @@ fn extract_binary_strings(raw: &[u8]) -> String {
 struct AxisRule {
     axis: &'static str,
     base_score: u32,
+    sol_only: bool,
     re: Regex,
 }
 
@@ -346,6 +379,7 @@ fn axis_rules() -> &'static [AxisRule] {
             AxisRule {
                 axis: "exec_spawn",
                 base_score: 90,
+                sol_only: false,
                 re: Regex::new(
                     r"\b(?:child_process|execFileSync|execFile|execSync|spawnSync|spawn|CreateProcess[AW]?|ShellExecute(?:Ex)?[AW]?|WinExec|ProcessBuilder|Runtime\.getRuntime\(\)\.exec|subprocess\.(?:Popen|run|call|check_output)|os\.system|os/exec|exec\.Command|Command::new)\b",
                 )
@@ -354,6 +388,7 @@ fn axis_rules() -> &'static [AxisRule] {
             AxisRule {
                 axis: "net_listen_rpc",
                 base_score: 92,
+                sol_only: false,
                 re: Regex::new(
                     r"\b(?:createServer|ServerSocket|TcpListener::bind|net\.Listen|WebSocketServer|http\.HandleFunc|ListenAndServe|uvicorn\.run|FastAPI|JsonRpc|LanguageServer|DebugAdapter|startServer|bind\s*\(\s*\(?['\x22]?(?:0\.0\.0\.0|127\.0\.0\.1|localhost)|\.listen\s*\()",
                 )
@@ -362,6 +397,7 @@ fn axis_rules() -> &'static [AxisRule] {
             AxisRule {
                 axis: "net_listen_rpc",
                 base_score: 83,
+                sol_only: false,
                 re: Regex::new(
                     r"['\x22`](/[a-zA-Z0-9_-]{2,24}/(?:v[1-9]|api|rest|graphql|rpc|admin|console|internal|auth|oauth|upload|download|export|import|file|files|proxy|webhook)/[a-zA-Z0-9_./{}$:-]{2,80})['\x22`]|['\x22`](/(?:api|rest|v[1-9]|graphql|rpc|admin|console|internal)/[a-zA-Z0-9_./{}$:-]{3,80})['\x22`]",
                 )
@@ -370,6 +406,7 @@ fn axis_rules() -> &'static [AxisRule] {
             AxisRule {
                 axis: "ipc_pipe_proto",
                 base_score: 88,
+                sol_only: false,
                 re: Regex::new(
                     r"\b(?:ipcMain\.(?:handle|on)|contextBridge\.exposeInMainWorld|setAsDefaultProtocolClient|register(?:File|Http|Buffer|Stream|String)?Protocol|protocol\.handle|CreateNamedPipe[AW]?|ConnectNamedPipe|CallNamedPipe|DeviceIoControl|IoCreateDevice|IoCreateSymbolicLink|METHOD_NEITHER|OnRemoteRequest|ReadFileDescriptor|\\\\\.\\pipe\\|postMessage|addEventListener\s*\(\s*['\x22]message['\x22]|registerUriHandler|open-url|second-instance)\b",
                 )
@@ -378,6 +415,7 @@ fn axis_rules() -> &'static [AxisRule] {
             AxisRule {
                 axis: "fs_path_io",
                 base_score: 82,
+                sol_only: false,
                 re: Regex::new(
                     r"\b(?:Files\.newBufferedReader|Files\.readAllBytes|Files\.write|File\.delete|ZipInputStream|ZipFile|extractAllTo|extractTo|tar\.extract|shutil\.(?:unpack_archive|copy|rmtree)|writeFileSync|readFileSync|createWriteStream|createReadStream|fs\.unlink|fs\.rmSync|fs::write|fs::copy|symlinkSync|MoveFileEx[AW]?|CopyFile[AW]?|PutObject|GetObject|CreatePresigned|presign(?:ed)?Url|downloadUrl|previewUrl|response-content-type)\b",
                 )
@@ -386,6 +424,7 @@ fn axis_rules() -> &'static [AxisRule] {
             AxisRule {
                 axis: "deserialize_parse",
                 base_score: 86,
+                sol_only: false,
                 re: Regex::new(
                     r"\b(?:ObjectInputStream|readObject|yaml\.load|pickle\.loads?|marshal\.loads?|vm\.runIn(?:New|This)?Context|new\s+Function\s*\(|\beval\s*\(|DocumentBuilderFactory|SAXParserFactory|XMLDecoder|XStream|BinaryFormatter|innerHTML|outerHTML|dangerouslySetInnerHTML|insertAdjacentHTML|DOMParser|memcpy_s|memmove_s|ReadBuffer|ReadRawData|ProbeForRead|ProbeForWrite|copy_from_user|copy_to_user)\b",
                 )
@@ -394,6 +433,7 @@ fn axis_rules() -> &'static [AxisRule] {
             AxisRule {
                 axis: "loader_plugin_ext",
                 base_score: 84,
+                sol_only: false,
                 re: Regex::new(
                     r"\b(?:LoadLibrary(?:Ex)?[AW]?|dlopen|URLClassLoader|importlib\.import_module|__import__|require\.resolve|contributes|extensionPath|pluginDir|loadPlugin|executablePath|commandLineArguments|settings\.json)\b",
                 )
@@ -402,6 +442,7 @@ fn axis_rules() -> &'static [AxisRule] {
             AxisRule {
                 axis: "auth_token_cred",
                 base_score: 80,
+                sol_only: false,
                 re: Regex::new(
                     r"\b(?:rejectUnauthorized\s*:\s*false|InsecureSkipVerify|X509TrustManager|checkServerTrusted|NODE_TLS_REJECT_UNAUTHORIZED|CredRead[AW]?|CryptUnprotectData|Authorization|X-Auth-Token|cookie|sessionToken|refreshToken|accessToken|jwt\.decode)\b",
                 )
@@ -410,6 +451,7 @@ fn axis_rules() -> &'static [AxisRule] {
             AxisRule {
                 axis: "webview_browser",
                 base_score: 85,
+                sol_only: false,
                 re: Regex::new(
                     r"\b(?:BrowserWindow|webPreferences|nodeIntegration|contextIsolation|sandbox\s*:\s*false|webSecurity\s*:\s*false|allowRunningInsecureContent|setWindowOpenHandler|will-navigate|shell\.openExternal|createWebviewPanel|asWebviewUri|preload)\b",
                 )
@@ -418,10 +460,91 @@ fn axis_rules() -> &'static [AxisRule] {
             AxisRule {
                 axis: "service_priv_acl",
                 base_score: 87,
+                sol_only: false,
                 re: Regex::new(
                     r"\b(?:CreateService[AW]?|ChangeServiceConfig|StartService[AW]?|RegSetValue(?:Ex)?[AW]?|RegCreateKey(?:Ex)?[AW]?|SetNamedSecurityInfo|ConvertStringSecurityDescriptorToSecurityDescriptor|icacls|schtasks|sudo\b|setuid|chmod\s+777|runas|ShellExecute.*runas|NETWORK SERVICE|LOCAL SYSTEM)\b",
                 )
                 .unwrap(),
+            },
+            // Solidity smart-contract security surfaces (strictly gated to `.sol` source files)
+            AxisRule {
+                axis: "exec_spawn",
+                base_score: 94,
+                sol_only: true,
+                re: Regex::new(r"\.delegatecall\s*(?:\{[^}\r\n]*\}\s*)?\(|\bselfdestruct\s*\(")
+                    .unwrap(),
+            },
+            AxisRule {
+                axis: "exec_spawn",
+                base_score: 89,
+                sol_only: true,
+                re: Regex::new(r"\bassembly\s*(?:\([^)\r\n]*\)\s*)?\{|\bcreate2\s*\(").unwrap(),
+            },
+            AxisRule {
+                axis: "ipc_pipe_proto",
+                base_score: 93,
+                sol_only: true,
+                re: Regex::new(r"\.call\s*\{\s*value\s*:").unwrap(),
+            },
+            AxisRule {
+                axis: "ipc_pipe_proto",
+                base_score: 88,
+                sol_only: true,
+                re: Regex::new(r"\.call\s*\(|\.staticcall\s*(?:\{[^}\r\n]*\}\s*)?\(").unwrap(),
+            },
+            AxisRule {
+                axis: "loader_plugin_ext",
+                base_score: 92,
+                sol_only: true,
+                re: Regex::new(r"\b(?:upgradeTo(?:AndCall)?|_authorizeUpgrade)\b").unwrap(),
+            },
+            AxisRule {
+                axis: "auth_token_cred",
+                base_score: 91,
+                sol_only: true,
+                re: Regex::new(r"\btx\.origin\b|\becrecover\s*\(").unwrap(),
+            },
+            AxisRule {
+                axis: "deserialize_parse",
+                base_score: 85,
+                sol_only: true,
+                re: Regex::new(r"\bunchecked\s*\{").unwrap(),
+            },
+            AxisRule {
+                axis: "net_listen_rpc",
+                base_score: 91,
+                sol_only: true,
+                re: Regex::new(
+                    r"\breceive\s*\(\s*\)|\bfallback\s*\(\s*\)?|\b(?:flashLoan(?:Simple)?|onFlashLoan)\b",
+                )
+                .unwrap(),
+            },
+            AxisRule {
+                axis: "net_listen_rpc",
+                base_score: 86,
+                sol_only: true,
+                re: Regex::new(r"\bpayable\b").unwrap(),
+            },
+            AxisRule {
+                axis: "net_listen_rpc",
+                base_score: 81,
+                sol_only: true,
+                re: Regex::new(r"\bexternal\b").unwrap(),
+            },
+            AxisRule {
+                axis: "service_priv_acl",
+                base_score: 86,
+                sol_only: true,
+                re: Regex::new(
+                    r"\b(?:onlyOwner|onlyRole|onlyAdmin|onlyGovernance|requiresAuth)\b",
+                )
+                .unwrap(),
+            },
+            AxisRule {
+                axis: "service_priv_acl",
+                base_score: 82,
+                sol_only: true,
+                re: Regex::new(r"\b(?:nonReentrant|whenNotPaused|(?:re)?initializer)\b").unwrap(),
             },
         ]
     })
@@ -685,8 +808,11 @@ fn scan_text_into(
         || rel_target.ends_with("manifest.json")
         || rel_target.ends_with("plugin.xml");
     let low_rel = rel_target.to_ascii_lowercase();
+    let is_sol = !is_binary_strings && low_rel.ends_with(".sol");
     let is_test = low_rel.contains("/test/")
         || low_rel.contains("/tests/")
+        || low_rel.starts_with("test/")
+        || low_rel.starts_with("tests/")
         || low_rel.contains(".test.")
         || low_rel.contains(".spec.")
         || low_rel.contains("_test.")
@@ -704,7 +830,10 @@ fn scan_text_into(
     };
 
     for rule in rules {
-        let mut seen_symbols: HashSet<String> = HashSet::new();
+        if rule.sol_only && !is_sol {
+            continue;
+        }
+        let mut seen_symbols: HashMap<String, usize> = HashMap::new();
         let mut file_axis_hits = 0usize;
         for m in rule.re.find_iter(text) {
             // Skip obvious comment-only, bare/multiline ES import/export, and legal/docs URL prose lines
@@ -715,6 +844,7 @@ fn scan_text_into(
                     .any(|&(s, e)| m.start() >= s && m.start() < e);
                 if in_ml_import
                     || snippet.starts_with("//")
+                    || snippet.starts_with("/*")
                     || snippet.starts_with('#')
                     || snippet.starts_with('*')
                     || is_legal_doc_url_prose(rule.axis, &snippet)
@@ -726,6 +856,18 @@ fn scan_text_into(
                     .find('\n')
                     .map(|i| m.end() + i)
                     .unwrap_or(text.len());
+                if rule.sol_only {
+                    let before_on_line = &text[line_start..m.start()];
+                    if before_on_line.contains("//") {
+                        continue;
+                    }
+                    // Skip `address payable` type annotations so `payable` pinpoints ETH entrypoints/casts
+                    if m.as_str().trim() == "payable"
+                        && before_on_line.trim_end().ends_with("address")
+                    {
+                        continue;
+                    }
+                }
                 // Evaluate single-line ES import/export ONLY on the `;`-delimited statement slice
                 // containing `m.start()` so `import { a } from 'x'; execSync(y);` keeps `execSync`.
                 let stmt_start = text[line_start..m.start()]
@@ -757,16 +899,10 @@ fn scan_text_into(
                 .or_default()
                 .insert(module.clone());
 
-            file_axis_hits += 1;
-            let per_rule_cap = if rule.base_score == 83 { 6 } else { 3 };
-            if file_axis_hits > per_rule_cap || !seen_symbols.insert(sym.to_ascii_lowercase()) {
-                continue;
-            }
-
             let (guard_hint, guard_delta) = if is_binary_strings {
                 ("binary_import_str", 6i32)
             } else {
-                classify_guard_proximity(text, m.start(), m.end())
+                classify_guard_proximity(text, m.start(), m.end(), is_sol)
             };
 
             // Scale pure static surface hits cleanly into [10..=85] to avoid ceiling saturation at 100
@@ -783,8 +919,26 @@ fn scan_text_into(
                 score = score.saturating_sub(18);
             }
             score = score.clamp(10, 85);
-            let key = format!("{}|{}|{}", rule.axis, rel_target, sym.to_ascii_lowercase());
+
+            let sym_low = sym.to_ascii_lowercase();
+            if let Some(&cand_idx) = seen_symbols.get(&sym_low) {
+                if score > acc.candidates[cand_idx].score {
+                    acc.candidates[cand_idx].line = if is_binary_strings { 0 } else { line_no };
+                    acc.candidates[cand_idx].symbol = sym;
+                    acc.candidates[cand_idx].snippet = snippet;
+                    acc.candidates[cand_idx].guard_hint = guard_hint.to_string();
+                    acc.candidates[cand_idx].score = score;
+                }
+                continue;
+            }
+            let per_rule_cap = if rule.base_score == 83 { 6 } else { 3 };
+            if file_axis_hits >= per_rule_cap {
+                continue;
+            }
+            file_axis_hits += 1;
+            let key = format!("{}|{}|{}", rule.axis, rel_target, sym_low);
             let id = format!("{}:{}", rule.axis, fnv1a_hex(&key));
+            seen_symbols.insert(sym_low, acc.candidates.len());
             acc.candidates.push(SurfaceItem {
                 id,
                 axis: rule.axis.to_string(),
@@ -1697,6 +1851,230 @@ export function runCmd(arg: string) { return execSync(arg); }\n",
                 .any(|i| i.target == "ml_close.ts" && i.line == 3 && i.symbol == "spawnSync"),
             "multiline import closing line + semicolon call must keep spawnSync: {:?}",
             sl_map.items
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn solidity_security_surface_hotspots_guard_ranking_and_zero_non_sol_false_positives() {
+        let dir = std::env::temp_dir().join(format!("ap_surface_sol_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        // 1. Non-Solidity files containing Solidity-like tokens must produce ZERO false positives
+        let non_sol_dir = dir.join("non_sol");
+        fs::create_dir_all(&non_sol_dir).unwrap();
+        fs::write(
+            non_sol_dir.join("app.js"),
+            "function receive() {}\nfunction fallback() {}\nconst r = fn.call(this, arg);\nconst u = upgradeTo(x);\nconst f = flashLoan(y);\n",
+        )
+        .unwrap();
+        fs::write(
+            non_sol_dir.join("math.cs"),
+            "public class Demo { void Run() { unchecked { int x = 1; } } }\n",
+        )
+        .unwrap();
+        fs::write(
+            non_sol_dir.join("ffi.rs"),
+            "extern \"C\" { fn external_fn(); }\npub fn onlyOwner() {}\n",
+        )
+        .unwrap();
+        let non_sol_map = build_surface_map(&non_sol_dir, 100, 20, false, false);
+        assert_eq!(non_sol_map.scanned_files, 3);
+        assert!(
+            non_sol_map.items.is_empty(),
+            "Solidity-only rules must emit 0 hits on non-.sol files: {:?}",
+            non_sol_map.items
+        );
+
+        // 2. Comprehensive DeFi/UUPS `.sol` contracts + `.t.sol` test (must skip test!)
+        let sol_dir = dir.join("defi_repo");
+        fs::create_dir_all(sol_dir.join("src")).unwrap();
+        fs::create_dir_all(sol_dir.join("test")).unwrap();
+        fs::write(
+            sol_dir.join("src/DeFiRouter.sol"),
+            r#"// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+contract DeFiRouter {
+    address payable public treasury; // address payable type annotation must not shadow payable fn
+
+    function initialize(address admin) external initializer {
+        treasury = payable(admin);
+    }
+
+    function flashLoan(address receiver, uint256 amount, bytes calldata data)
+        external
+        whenNotPaused
+    {
+        (bool ok, ) = receiver.call(data);
+        require(ok);
+    }
+
+    function safeWithdraw(address to, uint256 amount) external nonReentrant onlyRole {
+        (bool ok, ) = to.call{value: amount}("");
+        require(ok);
+    }
+
+    function rawWithdraw(address to, uint256 amount) external {
+        (bool ok, ) = to.call{value: amount}("");
+        require(ok);
+    }
+
+    function verifyPermit(bytes32 digest, uint8 v, bytes32 r, bytes32 s) external view returns (bool) {
+        if (tx.origin != msg.sender) return false;
+        address signer = ecrecover(digest, v, r, s);
+        return signer != address(0);
+    }
+
+    function deployClone(bytes memory bytecode, bytes32 salt, address oracle, bytes calldata q)
+        external
+        payable
+        onlyAdmin
+        returns (address deployed)
+    {
+        (bool ok, ) = oracle.staticcall(q);
+        require(ok);
+        unchecked {
+            salt = bytes32(uint256(salt) + 1);
+        }
+        assembly {
+            deployed := create2(0, add(bytecode, 0x20), mload(bytecode), salt)
+        }
+    }
+
+    receive() external payable {}
+    fallback() external payable {}
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            sol_dir.join("src/VulnProxy.sol"),
+            r#"// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+contract VulnProxy {
+    function upgradeTo(address impl) external onlyOwner {
+        // guarded upgrade
+    }
+
+    function _authorizeUpgrade(address newImplementation) internal {}
+
+    function emergencyKill(address target, bytes calldata data) external onlyGovernance requiresAuth {
+        target.delegatecall(data);
+    }
+
+    function rawExec(address target, bytes calldata data) external {
+        // inline comment mentioning selfdestruct(x) must not match here
+        target.delegatecall(data);
+    }
+
+    function sunset(address payable sink) external {
+        selfdestruct(sink);
+    }
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            sol_dir.join("test/DeFiRouter.t.sol"),
+            "contract DeFiRouterTest { function testKill() external { selfdestruct(payable(msg.sender)); } }\n",
+        )
+        .unwrap();
+
+        let map = build_surface_map(&sol_dir, 100, 24, false, false);
+        assert!(
+            !map.items.iter().any(|i| i.target.ends_with(".t.sol")),
+            ".t.sol Foundry tests must be excluded: {:?}",
+            map.items
+        );
+        for expected_ax in [
+            "exec_spawn",
+            "net_listen_rpc",
+            "ipc_pipe_proto",
+            "deserialize_parse",
+            "loader_plugin_ext",
+            "auth_token_cred",
+            "service_priv_acl",
+        ] {
+            assert!(
+                map.axes_present.iter().any(|a| a == expected_ax),
+                "missing expected Solidity axis {expected_ax}: {:?}",
+                map.axes_present
+            );
+        }
+
+        let syms: Vec<&str> = map.items.iter().map(|i| i.symbol.as_str()).collect();
+        for expected_sym in [
+            ".delegatecall(",
+            "selfdestruct(",
+            "assembly {",
+            "create2(",
+            ".call{value:",
+            ".call(",
+            ".staticcall(",
+            "upgradeTo",
+            "_authorizeUpgrade",
+            "tx.origin",
+            "ecrecover(",
+            "unchecked {",
+            "receive()",
+            "fallback()",
+            "flashLoan",
+            "payable",
+            "external",
+            "initializer",
+            "nonReentrant",
+            "whenNotPaused",
+            "onlyOwner",
+        ] {
+            assert!(
+                syms.contains(&expected_sym),
+                "missing Solidity hotspot symbol `{expected_sym}` in {syms:?}"
+            );
+        }
+
+        // Same-file duplicate `.call{value:` in DeFiRouter.sol must upgrade to the UNGUARDED `rawWithdraw` line!
+        let call_val = map
+            .items
+            .iter()
+            .find(|i| i.target == "src/DeFiRouter.sol" && i.symbol == ".call{value:")
+            .expect(".call{value: item");
+        assert_eq!(
+            call_val.guard_hint, "none_nearby",
+            "unguarded rawWithdraw .call{{value: must win over guarded safeWithdraw: {call_val:?}"
+        );
+
+        // Unguarded `_authorizeUpgrade` must score strictly higher than `onlyOwner`-guarded `upgradeTo`!
+        let auth_up = map
+            .items
+            .iter()
+            .find(|i| i.target == "src/VulnProxy.sol" && i.symbol == "_authorizeUpgrade")
+            .expect("_authorizeUpgrade item");
+        let up_to = map
+            .items
+            .iter()
+            .find(|i| i.target == "src/VulnProxy.sol" && i.symbol == "upgradeTo")
+            .expect("upgradeTo item");
+        assert_eq!(auth_up.guard_hint, "none_nearby");
+        assert_eq!(up_to.guard_hint, "guard_before");
+        assert!(
+            auth_up.score > up_to.score,
+            "unguarded _authorizeUpgrade ({}) must outrank onlyOwner upgradeTo ({})",
+            auth_up.score,
+            up_to.score
+        );
+
+        // `address payable public treasury;` on L5 must NOT capture `payable`
+        let payable_hit = map
+            .items
+            .iter()
+            .find(|i| i.target == "src/DeFiRouter.sol" && i.symbol == "payable")
+            .expect("payable item");
+        assert_ne!(
+            payable_hit.line, 5,
+            "`address payable` state var must not shadow real payable entrypoint/cast: {payable_hit:?}"
         );
 
         let _ = fs::remove_dir_all(&dir);

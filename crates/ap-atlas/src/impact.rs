@@ -567,4 +567,64 @@ mod tests {
         assert!(md.contains("(in `AuthHandler.handleLogin`)"), "{md}");
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn solidity_fallback_with_receive_param_is_not_misclassified_as_receive() {
+        let dir = std::env::temp_dir().join(format!("ap_impact_sol_fb_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("src/FallbackRouter.sol"),
+            r#"// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+contract FallbackRouter {
+    function _dispatchPayload(bytes calldata data) internal returns (bytes memory) {
+        return data;
+    }
+
+    function _recordNativeDeposit() internal {}
+
+    fallback(bytes calldata receive) external payable returns (bytes memory) {
+        return _dispatchPayload(receive);
+    }
+
+    receive() external payable {
+        _recordNativeDeposit();
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        let rep = analyze_symbol_impact(
+            &dir,
+            &[
+                "_dispatchPayload".to_string(),
+                "_recordNativeDeposit".to_string(),
+            ],
+            &[],
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        let fb_call = rep
+            .callers_and_refs
+            .iter()
+            .find(|c| c.symbol == "_dispatchPayload")
+            .expect("expected caller site inside fallback(bytes calldata receive)");
+        assert_eq!(
+            fb_call.enclosing, "FallbackRouter.fallback",
+            "`fallback(bytes calldata receive)` must NOT be misclassified as `receive`: {fb_call:?}"
+        );
+
+        let recv_call = rep
+            .callers_and_refs
+            .iter()
+            .find(|c| c.symbol == "_recordNativeDeposit")
+            .expect("expected caller site inside receive()");
+        assert_eq!(
+            recv_call.enclosing, "FallbackRouter.receive",
+            "`receive() external payable` must still resolve to `FallbackRouter.receive`: {recv_call:?}"
+        );
+    }
 }

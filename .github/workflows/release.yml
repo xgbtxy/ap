@@ -180,3 +180,135 @@ jobs:
           sleep 3
           curl -fsSL "https://registry.modelcontextprotocol.io/v0/servers?search=io.github.xgbtxy/ap" | tee out.json
           grep -q "io.github.xgbtxy/ap" out.json
+
+  publish-ghcr:
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+    needs: [build-binaries]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: bin-x86_64-unknown-linux-musl
+          path: artifacts/amd64
+      - uses: actions/download-artifact@v4
+        with:
+          name: bin-aarch64-unknown-linux-gnu
+          path: artifacts/arm64
+      - name: Extract prebuilt Linux binaries (amd64 + arm64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p docker-ctx/dist/amd64 docker-ctx/dist/arm64
+          tar -xzf artifacts/amd64/ap-x86_64-unknown-linux-musl.tar.gz -C docker-ctx/dist/amd64
+          tar -xzf artifacts/arm64/ap-aarch64-unknown-linux-gnu.tar.gz -C docker-ctx/dist/arm64
+          test -f docker-ctx/dist/amd64/ap
+          test -f docker-ctx/dist/arm64/ap
+          chmod 0755 docker-ctx/dist/amd64/ap docker-ctx/dist/arm64/ap
+          file docker-ctx/dist/amd64/ap docker-ctx/dist/arm64/ap
+          ls -lh docker-ctx/dist/amd64/ap docker-ctx/dist/arm64/ap
+      - name: Compute GHCR image tags
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG}"
+          if ! [[ "${TAG}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag: ${TAG}" >&2
+            exit 1
+          fi
+          VER="${TAG#v}"
+          IMAGE="ghcr.io/$(printf '%s' "${REPO}" | tr '[:upper:]' '[:lower:]')"
+          TAGS="${IMAGE}:${VER}"
+          if [ "${TAG}" != "${VER}" ]; then
+            TAGS="${IMAGE}:${TAG},${TAGS}"
+          fi
+          if [[ "${VER}" != *-* ]]; then
+            TAGS="${TAGS},${IMAGE}:latest"
+          fi
+          {
+            echo "tag=${TAG}"
+            echo "ver=${VER}"
+            echo "image=${IMAGE}"
+            echo "tags=${TAGS}"
+          } >> "$GITHUB_OUTPUT"
+          echo "GHCR tags: ${TAGS}"
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Build local linux/amd64 image for pre-push smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: docker-ctx
+          file: packaging/docker/Dockerfile.release
+          platforms: linux/amd64
+          load: true
+          tags: ap-ghcr:smoke-amd64
+          labels: |
+            org.opencontainers.image.version=${{ steps.meta.outputs.ver }}
+            org.opencontainers.image.revision=${{ github.sha }}
+      - name: Build local linux/arm64 image for pre-push smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: docker-ctx
+          file: packaging/docker/Dockerfile.release
+          platforms: linux/arm64
+          load: true
+          tags: ap-ghcr:smoke-arm64
+          labels: |
+            org.opencontainers.image.version=${{ steps.meta.outputs.ver }}
+            org.opencontainers.image.revision=${{ github.sha }}
+      - name: Smoke-test MCP stdio handshake (amd64 + arm64) and OCI labels
+        shell: bash
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            img="ap-ghcr:smoke-${arch}"
+            echo "=== Smoke-testing ${img} (linux/${arch}) ==="
+            label=$(docker inspect --format '{{ index .Config.Labels "io.modelcontextprotocol.server.name" }}' "${img}")
+            echo "MCP label: ${label}"
+            test "${label}" = "io.github.xgbtxy/ap"
+            uid=$(docker run --rm --platform "linux/${arch}" --entrypoint id "${img}" -u)
+            echo "UID: ${uid}"
+            test "${uid}" = "10001"
+            printf '%s\n' \
+              '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"release-smoke","version":"1"}}}' \
+              '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+              '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+              | docker run -i --rm --platform "linux/${arch}" "${img}" > "out-${arch}.jsonl"
+            python3 - "out-${arch}.jsonl" "${arch}" <<'PY'
+          import json, sys
+          lines = [l for l in open(sys.argv[1]).read().splitlines() if l.strip()]
+          msgs = [json.loads(l) for l in lines]
+          name = next(m["result"]["serverInfo"]["name"] for m in msgs if m.get("id") == 1)
+          tools = next(m["result"]["tools"] for m in msgs if m.get("id") == 2)
+          print(f"[{sys.argv[2]}] server={name} tools={len(tools)}")
+          assert name, "empty serverInfo.name"
+          assert len(tools) >= 37, f"expected >= 37 tools, got {len(tools)}"
+          PY
+          done
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push multi-arch GHCR image
+        uses: docker/build-push-action@v6
+        with:
+          context: docker-ctx
+          file: packaging/docker/Dockerfile.release
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.version=${{ steps.meta.outputs.ver }}
+            org.opencontainers.image.revision=${{ github.sha }}

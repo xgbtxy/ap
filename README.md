@@ -28,12 +28,12 @@ No `Python`, no `Node`, no `Playwright`, no `Docker`, and **zero new commands to
 - **Try & Inspect Online (Glama):** browse all 37 tools, check the quality score and test the server in the browser at [glama.ai/mcp/servers/xgbtxy/ap](https://glama.ai/mcp/servers/xgbtxy/ap) or with the [MCP Inspector](https://glama.ai/mcp/inspector).
 - **Scoop (Windows):** `scoop install https://raw.githubusercontent.com/xgbtxy/ap/main/packaging/scoop/ap.json`
 - **Homebrew (macOS/Linux):** `brew install --formula https://raw.githubusercontent.com/xgbtxy/ap/main/packaging/homebrew/ap.rb`
-- **Docker MCP:** `glama.json` + root `Dockerfile` (CI-verified stdio handshake, 37 tools):
+- **Docker MCP (zero-build GHCR multi-arch `amd64`/`arm64` or local `Dockerfile`, 37 tools):**
   ```bash
-  docker build -t ap-mcp . && docker run -i --rm -v "$PWD:/workspace:ro" ap-mcp
+  docker run -i --rm -v "$PWD:/workspace:ro" ghcr.io/xgbtxy/ap:latest
   ```
-- **Cargo:** `cargo install --git https://github.com/xgbtxy/ap --tag v2.99.0 --locked`
-- **Release binary + checksum:** download from [v2.99.0](https://github.com/xgbtxy/ap/releases/tag/v2.99.0), then verify against `SHA256SUMS` (`sha256sum -c SHA256SUMS --ignore-missing`, or `Get-FileHash -Algorithm SHA256` on Windows).
+- **Cargo:** `cargo install --git https://github.com/xgbtxy/ap --tag v2.100.0 --locked`
+- **Release binary + checksum:** download from [v2.100.0](https://github.com/xgbtxy/ap/releases/tag/v2.100.0), then verify against `SHA256SUMS` (`sha256sum -c SHA256SUMS --ignore-missing`, or `Get-FileHash -Algorithm SHA256` on Windows).
 - **Antigravity:** copy the self-contained [`plugin/`](./plugin/plugin.json) bundle and run `plugin/install.ps1` / `plugin/install.sh`.
 
 **Quick one-liner (tracks `main`, unpinned):**

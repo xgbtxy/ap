@@ -836,6 +836,25 @@ fn extract_sol_ast(text: &str) -> (Vec<String>, Vec<String>) {
                         }
                     }
                 };
+                let mut bases = Vec::new();
+                let mut ic = child.walk();
+                for sub in child.children(&mut ic) {
+                    if sub.kind() == "inheritance_specifier" && bases.len() < 6 {
+                        let anc = sub.child_by_field_name("ancestor").or_else(|| {
+                            let mut sc = sub.walk();
+                            let found = sub
+                                .children(&mut sc)
+                                .find(|n| matches!(n.kind(), "user_defined_type" | "identifier"));
+                            found
+                        });
+                        if let Some(an) = anc {
+                            let bname = node_text(an, src).split('(').next().unwrap_or("").trim();
+                            if !bname.is_empty() {
+                                bases.push(bname.to_string());
+                            }
+                        }
+                    }
+                }
                 let mut members = Vec::new();
                 if let Some(body) = child.child_by_field_name("body") {
                     let mut bc = body.walk();
@@ -854,9 +873,12 @@ fn extract_sol_ast(text: &str) -> (Vec<String>, Vec<String>) {
                             }
                             "fallback_receive_definition" => {
                                 let mut fc = sub.walk();
-                                let is_recv = sub.children(&mut fc).any(|c| {
-                                    c.kind() == "receive" || node_text(c, src) == "receive"
-                                });
+                                let is_recv = sub
+                                    .children(&mut fc)
+                                    .take_while(|c| c.kind() != "(" && c.kind() != "parameter")
+                                    .any(|c| {
+                                        c.kind() == "receive" || node_text(c, src) == "receive"
+                                    });
                                 members
                                     .push(if is_recv { "receive" } else { "fallback" }.to_string());
                             }
@@ -864,12 +886,17 @@ fn extract_sol_ast(text: &str) -> (Vec<String>, Vec<String>) {
                         }
                     }
                 }
+                let base_str = if bases.is_empty() {
+                    String::new()
+                } else {
+                    format!(" : {}", bases.join(", "))
+                };
                 let m_str = if members.is_empty() {
                     String::new()
                 } else {
                     format!("({})", members.join(","))
                 };
-                symbols.push(format!("{kind} {cname}{m_str}"));
+                symbols.push(format!("{kind} {cname}{base_str}{m_str}"));
             }
             "struct_declaration"
             | "enum_declaration"
@@ -2021,7 +2048,7 @@ contract ERC4626VaultTest {
             vault_rec
                 .symbols
                 .iter()
-                .any(|s| s.starts_with("contract ERC4626Vault(")),
+                .any(|s| s.starts_with("contract ERC4626Vault : IERC4626, ReentrancyBase(")),
             "{:?}",
             vault_rec.symbols
         );
@@ -2095,9 +2122,49 @@ contract ERC4626VaultTest {
         assert_eq!(var_rep.siblings[0].function, "unguardedUpgrade");
         assert!(var_rep.siblings[0].is_outlier);
 
-        // 6. Surface: scans `.sol` files cleanly while skipping `.t.sol` test files
+        // 6. Surface: scans `.sol` files cleanly, pinpoints unguarded delegatecall, and skips `.t.sol` test files
         let surf = surface::build_surface_map(&dir, 100, 10, false, false);
         let _ = fs::remove_dir_all(&dir);
         assert!(surf.scanned_files >= 3, "{surf:?}");
+        assert!(
+            !surf.items.iter().any(|i| i.target.ends_with(".t.sol")),
+            "{:?}",
+            surf.items
+        );
+        let dcall = surf
+            .items
+            .iter()
+            .find(|i| i.target == "src/ERC4626Vault.sol" && i.symbol == ".delegatecall(")
+            .expect("expected .delegatecall( surface hit on ERC4626Vault.sol");
+        assert_eq!(dcall.guard_hint, "none_nearby", "{dcall:?}");
+    }
+
+    #[test]
+    fn extract_sol_ast_surfaces_contract_and_interface_inheritance_bases() {
+        let sol = r#"// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+interface IVaultExt is IERC4626, IERC20Metadata {
+    function totalAssets() external view returns (uint256);
+}
+
+abstract contract BaseStrategy is Initializable, UUPSUpgradeable {}
+
+contract StrategyVault is ERC4626(asset_), BaseStrategy, Types.IRiskManaged {
+    function harvest() external {}
+    fallback(bytes calldata receive) external payable returns (bytes memory) {
+        return receive;
+    }
+}
+"#;
+        let (syms, _) = extract_sol_ast(sol);
+        assert_eq!(
+            syms,
+            vec![
+                "interface IVaultExt : IERC4626, IERC20Metadata(totalAssets)",
+                "abstract contract BaseStrategy : Initializable, UUPSUpgradeable",
+                "contract StrategyVault : ERC4626, BaseStrategy, Types.IRiskManaged(harvest,fallback)",
+            ]
+        );
     }
 }

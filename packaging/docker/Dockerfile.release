@@ -1,0 +1,21 @@
+FROM debian:trixie-slim
+
+ARG TARGETARCH
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 10001 appuser \
+    && mkdir -p /workspace \
+    && chown appuser:appuser /workspace
+
+LABEL io.modelcontextprotocol.server.name="io.github.xgbtxy/ap" \
+      org.opencontainers.image.source="https://github.com/xgbtxy/ap" \
+      org.opencontainers.image.description="Pure-Rust MCP server & CLI: AST read/edit, FTS5 log sieve, headless CDP & sandbox." \
+      org.opencontainers.image.licenses="MIT"
+
+COPY --chmod=0755 dist/${TARGETARCH}/ap /usr/local/bin/ap
+
+USER appuser
+WORKDIR /workspace
+ENTRYPOINT ["/usr/local/bin/ap", "mcp"]

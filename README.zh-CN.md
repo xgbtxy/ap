@@ -28,12 +28,12 @@
 - **在线试用与检视（Glama）：** 在 [glama.ai/mcp/servers/xgbtxy/ap](https://glama.ai/mcp/servers/xgbtxy/ap) 浏览全部 37 个工具、查看质量评分，或用 [MCP Inspector](https://glama.ai/mcp/inspector) 在线测试。
 - **Scoop（Windows）：** `scoop install https://raw.githubusercontent.com/xgbtxy/ap/main/packaging/scoop/ap.json`
 - **Homebrew（macOS/Linux）：** `brew install --formula https://raw.githubusercontent.com/xgbtxy/ap/main/packaging/homebrew/ap.rb`
-- **Docker MCP：** 根目录 `glama.json` + `Dockerfile`（CI 验证 stdio 握手，37 个工具）：
+- **Docker MCP（免编译多架构 `amd64`/`arm64` GHCR 镜像，含 `glama.json` + 根目录 `Dockerfile`，37 个工具）：**
   ```bash
-  docker build -t ap-mcp . && docker run -i --rm -v "$PWD:/workspace:ro" ap-mcp
+  docker run -i --rm -v "$PWD:/workspace:ro" ghcr.io/xgbtxy/ap:latest
   ```
-- **Cargo：** `cargo install --git https://github.com/xgbtxy/ap --tag v2.99.0 --locked`
-- **发布二进制 + 校验和：** 从 [v2.99.0](https://github.com/xgbtxy/ap/releases/tag/v2.99.0) 下载，对照 `SHA256SUMS` 校验（`sha256sum -c SHA256SUMS --ignore-missing`，Windows 用 `Get-FileHash -Algorithm SHA256`）。
+- **Cargo：** `cargo install --git https://github.com/xgbtxy/ap --tag v2.100.0 --locked`
+- **发布二进制 + 校验和：** 从 [v2.100.0](https://github.com/xgbtxy/ap/releases/tag/v2.100.0) 下载，对照 `SHA256SUMS` 校验（`sha256sum -c SHA256SUMS --ignore-missing`，Windows 用 `Get-FileHash -Algorithm SHA256`）。
 - **Antigravity：** 复制自包含 [`plugin/`](./plugin/plugin.json) 包并运行 `plugin/install.ps1` / `plugin/install.sh`。
 
 **一行快装（跟随 `main`，未固定版本）：**
