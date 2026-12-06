@@ -1,28 +1,28 @@
 class Ap < Formula
   desc "Pure-Rust 37-tool MCP server & CLI for AI coding agents"
   homepage "https://github.com/xgbtxy/ap"
-  version "2.101.0"
+  version "2.102.0"
   license "MIT"
 
   on_macos do
     on_arm do
-      url "https://github.com/xgbtxy/ap/releases/download/v2.101.0/ap-aarch64-apple-darwin.tar.gz"
-      sha256 "69b4d3f2e8902077cabf56ef15cfd73339d2bd8104d3690fc7e34129d24b2e21"
+      url "https://github.com/xgbtxy/ap/releases/download/v2.102.0/ap-aarch64-apple-darwin.tar.gz"
+      sha256 "6ec58785f161bf8e0c7b1ac01f1d4efede8358be94d8b92559682d711663d69b"
     end
     on_intel do
-      url "https://github.com/xgbtxy/ap/releases/download/v2.101.0/ap-x86_64-apple-darwin.tar.gz"
-      sha256 "583d3b781559a713136a2463a1273e893193bd14bae82f51670b07bd07a8d7f3"
+      url "https://github.com/xgbtxy/ap/releases/download/v2.102.0/ap-x86_64-apple-darwin.tar.gz"
+      sha256 "7f8a169ecc6f71f4722b9c53db1ddd603a82ab20a5a805666d36be07cdb8b956"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/xgbtxy/ap/releases/download/v2.101.0/ap-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "a2e7995154fe84245e3703848c1bb22c74733e8126ad242fdd8f9485d246d2b9"
+      url "https://github.com/xgbtxy/ap/releases/download/v2.102.0/ap-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "d8df6e6dcbca0d1d89b22446dd58a9da7f9c4641fa56573c953916d8cf193d56"
     end
     on_intel do
-      url "https://github.com/xgbtxy/ap/releases/download/v2.101.0/ap-x86_64-unknown-linux-musl.tar.gz"
-      sha256 "e4e720850b0c7002b83b050abceb8dc28ee161198d482ea1222e0ee59bcf887f"
+      url "https://github.com/xgbtxy/ap/releases/download/v2.102.0/ap-x86_64-unknown-linux-musl.tar.gz"
+      sha256 "9be88c0e7bf8e18ffb648daa869104298bc07d5a2afa94f6ce2fc9fb9313aa54"
     end
   end
 
