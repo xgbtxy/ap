@@ -2449,7 +2449,9 @@ pub fn cmd_doctor(as_json: bool) -> i32 {
         ok = false;
     }
     let mut ast_ok = true;
-    for ext in ["py", "ts", "js", "go", "rs", "c", "sol", "vy", "vyi"] {
+    for ext in [
+        "py", "ts", "js", "go", "rs", "c", "cpp", "hpp", "sol", "vy", "vyi",
+    ] {
         if ap_splice::ast::language_for_ext(ext).is_none() {
             ast_ok = false;
             ok = false;

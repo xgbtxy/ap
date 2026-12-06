@@ -739,13 +739,26 @@ fn find_c_declarator_ident<'a>(node: Node<'a>, src: &'a [u8]) -> Option<&'a str>
     }
 }
 
-fn extract_c_ast(text: &str) -> (Vec<String>, Vec<String>) {
+fn extract_c_ast(text: &str, is_header: bool) -> (Vec<String>, Vec<String>) {
     let (_, _, _, c_inc_re) = atlas_regexes();
     let mut parser = TsParser::new();
     let _ = parser.set_language(&tree_sitter_c::LANGUAGE.into());
     let Some(tree) = parser.parse(text, None) else {
         return (Vec::new(), Vec::new());
     };
+    if is_header && (tree.root_node().has_error() || text.contains("__cplusplus")) {
+        let mut cpp_parser = TsParser::new();
+        if cpp_parser
+            .set_language(&tree_sitter_cpp::LANGUAGE.into())
+            .is_ok()
+        {
+            if let Some(cpp_tree) = cpp_parser.parse(text, None) {
+                if !cpp_tree.root_node().has_error() {
+                    return extract_cpp_ast(text);
+                }
+            }
+        }
+    }
     let src = text.as_bytes();
     let root = tree.root_node();
     let mut symbols = Vec::new();
@@ -787,6 +800,351 @@ fn extract_c_ast(text: &str) -> (Vec<String>, Vec<String>) {
             _ => {}
         }
     }
+    (symbols, imports)
+}
+
+pub(crate) fn is_cpp_ext(ext: &str) -> bool {
+    matches!(
+        ext.trim_start_matches('.').to_ascii_lowercase().as_str(),
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" | "tpp"
+    )
+}
+
+fn find_cpp_decl_ident(node: Node, src: &[u8]) -> Option<String> {
+    match node.kind() {
+        "identifier" | "field_identifier" | "type_identifier" => {
+            let t = node_text(node, src).trim();
+            (!t.is_empty()).then(|| t.to_string())
+        }
+        "destructor_name" => {
+            let t: String = node_text(node, src)
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            (!t.is_empty()).then_some(t)
+        }
+        "operator_name" | "operator_cast" => {
+            let t = node_text(node, src)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            (!t.is_empty()).then_some(t)
+        }
+        "template_function" => node
+            .child_by_field_name("name")
+            .and_then(|n| find_cpp_decl_ident(n, src)),
+        "qualified_identifier" => {
+            let scope = node
+                .child_by_field_name("scope")
+                .map(|s| {
+                    let mut out = String::new();
+                    let mut angle_depth = 0usize;
+                    let mut paren_depth = 0usize;
+                    for ch in node_text(s, src).chars() {
+                        match ch {
+                            '(' => {
+                                paren_depth += 1;
+                                if angle_depth == 0 {
+                                    out.push(ch);
+                                }
+                            }
+                            ')' => {
+                                paren_depth = paren_depth.saturating_sub(1);
+                                if angle_depth == 0 {
+                                    out.push(ch);
+                                }
+                            }
+                            '<' if paren_depth == 0 => angle_depth += 1,
+                            '>' if paren_depth == 0 && angle_depth > 0 => angle_depth -= 1,
+                            c if angle_depth == 0 && !c.is_whitespace() => out.push(c),
+                            _ => {}
+                        }
+                    }
+                    out
+                })
+                .unwrap_or_default();
+            let nm = node
+                .child_by_field_name("name")
+                .and_then(|n| find_cpp_decl_ident(n, src))?;
+            if scope.is_empty() {
+                Some(nm)
+            } else {
+                Some(format!("{scope}::{nm}"))
+            }
+        }
+        "function_declarator" | "pointer_declarator" | "init_declarator" | "array_declarator" => {
+            node.child_by_field_name("declarator")
+                .and_then(|d| find_cpp_decl_ident(d, src))
+        }
+        "reference_declarator" | "parenthesized_declarator" | "attributed_declarator" => {
+            let mut cur = node.walk();
+            for ch in node.children(&mut cur) {
+                if matches!(
+                    ch.kind(),
+                    "&" | "&&" | "(" | ")" | "attribute_declaration" | "attribute_specifier"
+                ) {
+                    continue;
+                }
+                if let Some(id) = find_cpp_decl_ident(ch, src) {
+                    return Some(id);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn has_cpp_fn_decl(node: Node) -> bool {
+    match node.kind() {
+        "function_declarator" => true,
+        "pointer_declarator" | "init_declarator" | "array_declarator" => node
+            .child_by_field_name("declarator")
+            .is_some_and(has_cpp_fn_decl),
+        "reference_declarator" | "parenthesized_declarator" | "attributed_declarator" => {
+            let mut cur = node.walk();
+            let found = node.children(&mut cur).any(has_cpp_fn_decl);
+            found
+        }
+        _ => false,
+    }
+}
+
+fn collect_cpp_ast_items(
+    parent: Node,
+    src: &[u8],
+    depth: usize,
+    symbols: &mut Vec<String>,
+    imports: &mut Vec<String>,
+) {
+    if depth > 20 {
+        return;
+    }
+    let mut cur = parent.walk();
+    for child in parent.children(&mut cur) {
+        match child.kind() {
+            "preproc_include" => {
+                if let Some(pn) = child.child_by_field_name("path") {
+                    if pn.kind() == "string_literal" {
+                        let raw = node_text(pn, src).trim().trim_matches('"').trim();
+                        if !raw.is_empty() && !imports.iter().any(|x| x == raw) {
+                            imports.push(raw.to_string());
+                        }
+                    }
+                }
+            }
+            "template_declaration"
+            | "preproc_ifdef"
+            | "preproc_if"
+            | "preproc_else"
+            | "preproc_elif"
+            | "preproc_elifdef"
+            | "linkage_specification"
+            | "export_declaration"
+            | "declaration_list" => {
+                collect_cpp_ast_items(child, src, depth + 1, symbols, imports);
+            }
+            "namespace_definition" => {
+                if symbols.len() < 10 {
+                    if let Some(nn) = child.child_by_field_name("name") {
+                        let nm = node_text(nn, src)
+                            .split("::")
+                            .filter_map(|seg| {
+                                let trimmed = seg.trim();
+                                let stripped = trimmed
+                                    .strip_prefix("inline")
+                                    .filter(|r| r.starts_with(char::is_whitespace))
+                                    .unwrap_or(trimmed);
+                                let c: String =
+                                    stripped.chars().filter(|ch| !ch.is_whitespace()).collect();
+                                (!c.is_empty()).then_some(c)
+                            })
+                            .collect::<Vec<_>>()
+                            .join("::");
+                        if !nm.is_empty() {
+                            symbols.push(format!("namespace {nm}"));
+                        }
+                    }
+                }
+                if let Some(body) = child.child_by_field_name("body") {
+                    collect_cpp_ast_items(body, src, depth + 1, symbols, imports);
+                }
+            }
+            "class_specifier" | "struct_specifier" | "union_specifier" => {
+                if symbols.len() >= 10 || child.child_by_field_name("body").is_none() {
+                    continue;
+                }
+                let Some(nn) = child.child_by_field_name("name") else {
+                    continue;
+                };
+                let cname = node_text(nn, src).trim();
+                if cname.is_empty() {
+                    continue;
+                }
+                let kind = child.kind().trim_end_matches("_specifier");
+                let mut bases = Vec::new();
+                let mut ic = child.walk();
+                for sub in child.children(&mut ic) {
+                    if sub.kind() == "base_class_clause" {
+                        let mut bc = sub.walk();
+                        for b in sub.children(&mut bc) {
+                            if bases.len() >= 5 {
+                                break;
+                            }
+                            if matches!(
+                                b.kind(),
+                                "type_identifier" | "qualified_identifier" | "template_type"
+                            ) {
+                                let bt = node_text(b, src).trim();
+                                if !bt.is_empty() {
+                                    bases.push(bt.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut methods = Vec::new();
+                if let Some(body) = child.child_by_field_name("body") {
+                    let mut mc = body.walk();
+                    for sub in body.children(&mut mc) {
+                        if methods.len() >= 4 {
+                            break;
+                        }
+                        let inner = if sub.kind() == "template_declaration" {
+                            let mut tc = sub.walk();
+                            let found = sub.children(&mut tc).find(|n| {
+                                matches!(n.kind(), "function_definition" | "field_declaration")
+                            });
+                            found.unwrap_or(sub)
+                        } else {
+                            sub
+                        };
+                        match inner.kind() {
+                            "function_definition" => {
+                                if let Some(d) = inner.child_by_field_name("declarator") {
+                                    if let Some(mn) = find_cpp_decl_ident(d, src) {
+                                        let short = mn.rsplit("::").next().unwrap_or(&mn);
+                                        if !short.is_empty() && !methods.iter().any(|m| m == short)
+                                        {
+                                            methods.push(short.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                            "field_declaration" => {
+                                if let Some(d) = inner.child_by_field_name("declarator") {
+                                    if has_cpp_fn_decl(d) {
+                                        if let Some(mn) = find_cpp_decl_ident(d, src) {
+                                            let short = mn.rsplit("::").next().unwrap_or(&mn);
+                                            if !short.is_empty()
+                                                && !methods.iter().any(|m| m == short)
+                                            {
+                                                methods.push(short.to_string());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let base_str = if bases.is_empty() {
+                    String::new()
+                } else {
+                    format!(" : {}", bases.join(", "))
+                };
+                let m_str = if methods.is_empty() {
+                    String::new()
+                } else {
+                    format!("({})", methods.join(","))
+                };
+                symbols.push(format!("{kind} {cname}{base_str}{m_str}"));
+            }
+            "enum_specifier" => {
+                if symbols.len() < 10 && child.child_by_field_name("body").is_some() {
+                    if let Some(nn) = child.child_by_field_name("name") {
+                        let nm = node_text(nn, src).trim();
+                        if !nm.is_empty() {
+                            symbols.push(format!("enum {nm}"));
+                        }
+                    }
+                }
+            }
+            "concept_definition" => {
+                if symbols.len() < 10 {
+                    if let Some(nn) = child.child_by_field_name("name") {
+                        let nm = node_text(nn, src).trim();
+                        if !nm.is_empty() {
+                            symbols.push(format!("concept {nm}"));
+                        }
+                    }
+                }
+            }
+            "alias_declaration" => {
+                if symbols.len() < 10 {
+                    if let Some(nn) = child.child_by_field_name("name") {
+                        let nm = node_text(nn, src).trim();
+                        if !nm.is_empty() {
+                            symbols.push(format!("using {nm}"));
+                        }
+                    }
+                }
+            }
+            "type_definition" => {
+                if symbols.len() < 10 {
+                    if let Some(decl) = child.child_by_field_name("declarator") {
+                        if let Some(tname) = find_cpp_decl_ident(decl, src)
+                            .or_else(|| find_c_declarator_ident(decl, src).map(str::to_string))
+                        {
+                            symbols.push(format!("typedef {tname}"));
+                        }
+                    }
+                }
+            }
+            "function_definition" => {
+                if symbols.len() < 10 {
+                    if let Some(decl) = child.child_by_field_name("declarator") {
+                        if let Some(fname) = find_cpp_decl_ident(decl, src) {
+                            symbols.push(format!("fn {fname}()"));
+                        }
+                    }
+                }
+            }
+            "declaration" if symbols.len() < 10 => {
+                if let Some(tn) = child.child_by_field_name("type") {
+                    if matches!(
+                        tn.kind(),
+                        "class_specifier"
+                            | "struct_specifier"
+                            | "union_specifier"
+                            | "enum_specifier"
+                    ) && tn.child_by_field_name("body").is_some()
+                    {
+                        collect_cpp_ast_items(child, src, depth + 1, symbols, imports);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn extract_cpp_ast(text: &str) -> (Vec<String>, Vec<String>) {
+    let mut parser = TsParser::new();
+    let _ = parser.set_language(&tree_sitter_cpp::LANGUAGE.into());
+    let Some(tree) = parser.parse(text, None) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut symbols = Vec::new();
+    let mut imports = Vec::new();
+    collect_cpp_ast_items(
+        tree.root_node(),
+        text.as_bytes(),
+        0,
+        &mut symbols,
+        &mut imports,
+    );
     (symbols, imports)
 }
 
@@ -1290,8 +1648,13 @@ pub fn scan_workspace(root: &Path, focus: &str, max_files: usize, stale_days: u6
                 | "c"
                 | "cc"
                 | "cpp"
+                | "cxx"
                 | "h"
+                | "hh"
                 | "hpp"
+                | "hxx"
+                | "ipp"
+                | "tpp"
                 | "sol"
                 | "vy"
                 | "vyi"
@@ -1310,7 +1673,10 @@ pub fn scan_workspace(root: &Path, focus: &str, max_files: usize, stale_days: u6
                 "rs" => extract_rs_ast(&txt),
                 "sol" => extract_sol_ast(&txt),
                 "vy" | "vyi" => extract_vy_ast(&txt, stem_s, ext == "vyi"),
-                "c" | "h" | "cc" | "cpp" | "hpp" => extract_c_ast(&txt),
+                "c" | "h" => extract_c_ast(&txt, ext == "h"),
+                "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" | "tpp" => {
+                    extract_cpp_ast(&txt)
+                }
                 _ => (Vec::new(), Vec::new()),
             };
             raw_imports_by_file.push((fpath.clone(), ext.clone(), imps));
@@ -1449,12 +1815,71 @@ pub fn scan_workspace(root: &Path, focus: &str, max_files: usize, stale_days: u6
                         break;
                     }
                 }
-            } else if matches!(ext.as_str(), "c" | "h" | "cc" | "cpp" | "hpp") {
-                if let Ok(canon_h) = fs::canonicalize(src_dir.join(&imp)) {
-                    if let Ok(rel_h) = canon_h.strip_prefix(&root_canon) {
-                        let rs = rel_h.to_string_lossy().replace('\\', "/");
-                        if known_rel.contains(&rs) {
-                            matched_rel = rs;
+            } else if matches!(
+                ext.as_str(),
+                "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" | "tpp"
+            ) {
+                if imp.is_empty()
+                    || imp.contains('\0')
+                    || imp.contains(':')
+                    || imp.starts_with('/')
+                    || imp.starts_with('\\')
+                {
+                    continue;
+                }
+                let norm_imp = imp.replace('\\', "/");
+                let clean = norm_imp.trim_start_matches("./");
+                let mut cands = Vec::new();
+                if let Ok(rel_src_dir) = src_dir.strip_prefix(&root_canon) {
+                    let joined_rel = rel_src_dir.join(&norm_imp);
+                    let mut ok_lex = true;
+                    let mut depth = 0isize;
+                    for comp in joined_rel.components() {
+                        match comp {
+                            std::path::Component::Normal(_) => depth += 1,
+                            std::path::Component::ParentDir => {
+                                depth -= 1;
+                                if depth < 0 {
+                                    ok_lex = false;
+                                    break;
+                                }
+                            }
+                            std::path::Component::CurDir => {}
+                            _ => {
+                                ok_lex = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok_lex {
+                        cands.push(src_dir.join(&norm_imp));
+                    }
+                }
+                if !norm_imp.starts_with("../") && !clean.contains("..") {
+                    cands.push(root_canon.join(clean));
+                    cands.push(root_canon.join("include").join(clean));
+                    cands.push(root_canon.join("src").join(clean));
+                    let mut anc = src_dir;
+                    while let Some(p_anc) = anc.parent() {
+                        if !p_anc.starts_with(&root_canon) {
+                            break;
+                        }
+                        cands.push(p_anc.join(clean));
+                        cands.push(p_anc.join("include").join(clean));
+                        if p_anc == root_canon {
+                            break;
+                        }
+                        anc = p_anc;
+                    }
+                }
+                for cand in cands {
+                    if let Ok(canon_h) = fs::canonicalize(&cand) {
+                        if let Ok(rel_h) = canon_h.strip_prefix(&root_canon) {
+                            let rs = rel_h.to_string_lossy().replace('\\', "/");
+                            if known_rel.contains(&rs) {
+                                matched_rel = rs;
+                                break;
+                            }
                         }
                     }
                 }
@@ -2679,5 +3104,104 @@ def ping() -> bool:
             erc20_rec.hub_refs >= 1,
             "contracts/modules/erc20.vy hub_refs must resolve from initializes: {erc20_rec:?}"
         );
+    }
+
+    #[test]
+    fn atlas_cpp20_inheritance_includes_deps_impact_locate_and_trace() {
+        let dir = std::env::temp_dir().join(format!("ap_atlas_cpp20_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("include/qopt")).unwrap();
+        fs::create_dir_all(dir.join("src")).unwrap();
+
+        fs::write(
+            dir.join("include/qopt/base.hpp"),
+            "#pragma once\nnamespace qopt {\nclass PassBase {\npublic:\n    virtual int apply(int x) = 0;\n};\nclass MixinLog {};\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("include/qopt/tower.hpp"),
+            "#pragma once\n#include \"qopt/base.hpp\"\nnamespace qopt {\nclass TowerPass : public PassBase, protected MixinLog {\npublic:\n    int apply(int x) override;\n    int run_cmd(const char* cmd);\n};\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/tower.cpp"),
+            "#include \"qopt/tower.hpp\"\n#include <cstdlib>\nnamespace qopt {\nint TowerPass::apply(int x) {\n    return x * 2;\n}\nint TowerPass::run_cmd(const char* cmd) {\n    return exec_leaf(cmd);\n}\nint exec_leaf(const char* c) {\n    return system(c);\n}\nint entry_driver(TowerPass& p, const char* arg) {\n    int v = p.apply(7);\n    return v + p.run_cmd(arg);\n}\n}\n",
+        )
+        .unwrap();
+
+        // 1. Atlas workspace map extracts C++ inheritance & #include hub_refs
+        let map = scan_workspace(&dir, "", 40, 90);
+        let tower_hdr = map
+            .top_code
+            .iter()
+            .find(|r| r.path == "include/qopt/tower.hpp")
+            .expect("tower.hpp in top_code");
+        assert!(
+            tower_hdr
+                .symbols
+                .iter()
+                .any(|s| s.contains("class TowerPass : PassBase, MixinLog")),
+            "expected C++ inheritance bases in symbols: {:?}",
+            tower_hdr.symbols
+        );
+        assert!(
+            tower_hdr.hub_refs >= 1,
+            "tower.hpp must be referenced by src/tower.cpp: {tower_hdr:?}"
+        );
+        let base_hdr = map
+            .top_code
+            .iter()
+            .find(|r| r.path == "include/qopt/base.hpp")
+            .expect("base.hpp in top_code");
+        assert!(
+            base_hdr.hub_refs >= 1,
+            "base.hpp must be referenced by tower.hpp: {base_hdr:?}"
+        );
+
+        // 2. Deps graph resolves cross-dir #include chain src/tower.cpp -> include/qopt/tower.hpp -> include/qopt/base.hpp
+        let dep = deps::analyze_module_deps(&dir, "src/tower.cpp", 3, SKIP_DIRS);
+        let outs: Vec<&str> = dep
+            .outbound_imports
+            .iter()
+            .map(|h| h.file.as_str())
+            .collect();
+        assert!(
+            outs.contains(&"include/qopt/tower.hpp") && outs.contains(&"include/qopt/base.hpp"),
+            "expected transitive C++ #include deps: {outs:?}"
+        );
+
+        // 3. Impact attributes caller inside C++ function & ignores comments
+        let imp = impact::analyze_symbol_impact(&dir, &["exec_leaf".to_string()], SKIP_DIRS);
+        assert!(
+            imp.definitions.iter().any(|s| s.file == "src/tower.cpp"),
+            "missing C++ definition in impact: {:?}",
+            imp.definitions
+        );
+        assert!(
+            imp.callers_and_refs
+                .iter()
+                .any(|s| s.kind == "call" && s.enclosing.contains("run_cmd")),
+            "expected call attributed to TowerPass::run_cmd: {:?}",
+            imp.callers_and_refs
+        );
+
+        // 4. Fault localization locates C++ method
+        let loc = locate::locate_faults(&dir, "TowerPass apply entry_driver", 5);
+        assert!(
+            loc.hits.iter().any(|u| u.file == "src/tower.cpp"),
+            "locate should rank src/tower.cpp: {:?}",
+            loc.hits
+        );
+
+        // 5. Trace follows C++ multi-hop param taint entry_driver -> run_cmd -> exec_leaf -> system
+        let tr = trace::trace_symbol_chain_to(&dir, "TowerPass::run_cmd", Some("system"), false, 4);
+        assert!(
+            !tr.reachability_paths.is_empty(),
+            "expected C++ reachability path to system: {:?}",
+            tr.reachability_paths
+        );
+        assert_eq!(tr.reachability_paths[0].sink, "system");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

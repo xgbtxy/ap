@@ -178,7 +178,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum SubCmd {
-    /// Read exact symbol/method (Py/TS/JS/Go/Rust/C/Solidity/Vyper), line range, or Markdown heading across 1+ files
+    /// Read exact symbol/method (Py/TS/JS/Go/Rust/C/C++/Solidity/Vyper), line range, or Markdown heading across 1+ files
     View {
         #[arg(required = true)]
         paths: Vec<PathBuf>,
@@ -232,7 +232,7 @@ enum SubCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Tree-sitter AST-exact workspace symbol rename across Py/TS/JS/Go/Rust/C/Solidity/Vyper (ignores comments & strings)
+    /// Tree-sitter AST-exact workspace symbol rename across Py/TS/JS/Go/Rust/C/C++/Solidity/Vyper (ignores comments & strings)
     Rename {
         old_name: String,
         new_name: String,
@@ -249,7 +249,7 @@ enum SubCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Tree-sitter structural AST pattern codemod/rewrite across Py/TS/JS/Go/Rust/C/Solidity/Vyper (supports $VAR & $$$ARGS)
+    /// Tree-sitter structural AST pattern codemod/rewrite across Py/TS/JS/Go/Rust/C/C++/Solidity/Vyper (supports $VAR & $$$ARGS)
     Rewrite {
         pattern: String,
         replacement: String,
@@ -552,10 +552,21 @@ fn restore_backups(backups: &HashMap<PathBuf, Option<Vec<u8>>>) {
 }
 
 fn emit_check_human(payload: &CheckPayload) {
-    let counts = format!(
-        "{} py, {} ts/js, {} rs/go/c",
-        payload.checked_py_files, payload.checked_ts_js_files, payload.checked_rs_go_c_files
-    );
+    let mut count_parts = vec![
+        format!("{} py", payload.checked_py_files),
+        format!("{} ts/js", payload.checked_ts_js_files),
+        format!("{} rs/go/c", payload.checked_rs_go_c_files),
+    ];
+    if payload.checked_cpp_files > 0 {
+        count_parts.push(format!("{} cpp", payload.checked_cpp_files));
+    }
+    if payload.checked_sol_files > 0 {
+        count_parts.push(format!("{} sol", payload.checked_sol_files));
+    }
+    if payload.checked_vy_files > 0 {
+        count_parts.push(format!("{} vy", payload.checked_vy_files));
+    }
+    let counts = count_parts.join(", ");
     if payload.ok {
         let mut msg =
             format!("[splice check] OK — ({counts}) UTF-8, Tree-sitter AST & local-import clean");
@@ -1308,6 +1319,14 @@ fn is_post_edit_supported_ext(ext: &str) -> bool {
             | "rs"
             | "c"
             | "h"
+            | "cpp"
+            | "cc"
+            | "cxx"
+            | "hpp"
+            | "hh"
+            | "hxx"
+            | "ipp"
+            | "tpp"
             | "sol"
             | "vy"
             | "vyi"
@@ -2002,6 +2021,122 @@ def deposit(assets: uint256, receiver: address) -> uint256:
         let chk = collect_check_payload(&dir, false, "");
         let _ = fs::remove_dir_all(&dir);
         assert!(chk.ok, "Vyper workspace check failed: {:?}", chk.issues);
+        assert_eq!(chk.checked_vy_files, 1);
+        assert_eq!(chk.checked_rs_go_c_files, 0);
+    }
+
+    #[test]
+    fn cpp20_view_symbol_atomic_replace_rename_and_local_include_check() {
+        let dir = std::env::temp_dir().join(format!("ap_splice_cpp20_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("include")).unwrap();
+        fs::create_dir_all(dir.join("src")).unwrap();
+
+        let hdr = dir.join("include/circuit.hpp");
+        let src = dir.join("src/circuit.cpp");
+        let sol = dir.join("Vault.sol");
+        fs::write(
+            &hdr,
+            "#ifndef CIRCUIT_HPP\n#define CIRCUIT_HPP\nnamespace qopt {\nclass Circuit {\npublic:\n    Circuit(int n) : n_(n) {}\n    ~Circuit() {}\n    int gate_cost(int k) const;\nprivate:\n    int n_;\n};\n}\n#endif\n",
+        )
+        .unwrap();
+        fs::write(
+            &src,
+            "#include \"circuit.hpp\"\n#if __has_include(\"optional_accel.hpp\")\n#include \"optional_accel.hpp\"\n#endif\nnamespace qopt {\n// Circuit::gate_cost comment must stay untouched\nint Circuit::gate_cost(int k) const {\n    const char* tag = \"Circuit\";\n    return (tag[0] != 0) ? (n_ * k) : 0;\n}\n}\n",
+        )
+        .unwrap();
+        fs::write(&sol, "pragma solidity ^0.8.24;\ncontract Vault {}\n").unwrap();
+
+        // 1. Symbol view on out-of-line C++ method
+        let view = view_single_file(&src, &["Circuit::gate_cost".to_string()], "", "").unwrap();
+        assert_eq!(view.blocks.len(), 1);
+        assert_eq!(view.blocks[0].start_line, 7);
+        assert_eq!(view.blocks[0].end_line, 10);
+
+        // 2. Atomic symbol replacement preserves syntax & passes check
+        let spec = "@@ SYMBOL: src/circuit.cpp :: Circuit::gate_cost\n<<<\nint Circuit::gate_cost(int k) const {\n    const char* tag = \"Circuit\";\n    return (tag[0] != 0) ? (n_ * k + 1) : 0;\n}\n>>>\n";
+        let code = apply_spec_str(&dir, spec, false, "", false, false);
+        assert_eq!(code, 0, "apply failed with exit {code}");
+        assert!(fs::read_to_string(&src).unwrap().contains("n_ * k + 1"));
+
+        // 3. AST-exact rename renames class, ctor, dtor & qualified scope, leaving comments/strings untouched
+        let ren = rename::rename_symbol_workspace(
+            &dir,
+            "Circuit",
+            "QuantumCircuit",
+            false,
+            false,
+            "",
+            false,
+        );
+        assert!(
+            ren.ok && ren.files_changed == 2 && ren.total_replacements == 4,
+            "{ren:?}"
+        );
+        let hdr_after = fs::read_to_string(&hdr).unwrap();
+        let src_after = fs::read_to_string(&src).unwrap();
+        assert!(hdr_after.contains("class QuantumCircuit"));
+        assert!(hdr_after.contains("QuantumCircuit(int n)"));
+        assert!(hdr_after.contains("~QuantumCircuit()"));
+        assert!(src_after.contains("int QuantumCircuit::gate_cost(int k) const"));
+        assert!(src_after.contains("// Circuit::gate_cost comment must stay untouched"));
+        assert!(src_after.contains("const char* tag = \"Circuit\";"));
+
+        // 4. Separate language counts + clean local #include + __has_include guard passes
+        let chk_ok = collect_check_payload(&dir, false, "");
+        assert!(chk_ok.ok, "expected clean C++ check: {:?}", chk_ok.issues);
+        assert_eq!(chk_ok.checked_cpp_files, 2);
+        assert_eq!(chk_ok.checked_sol_files, 1);
+        assert_eq!(chk_ok.checked_rs_go_c_files, 0);
+
+        // 5. Missing local #include, path-traversal outside workspace root, and unguarded sibling inside __has_include block fail check
+        let outside_hdr =
+            std::env::temp_dir().join(format!("ap_outside_secret_{}.hpp", std::process::id()));
+        fs::write(&outside_hdr, "#pragma once\n").unwrap();
+        let outside_fname = outside_hdr.file_name().unwrap().to_string_lossy();
+        fs::write(
+            dir.join("src/broken.cpp"),
+            format!(
+                "#include \"./does_not_exist.hpp\"\n#include \"../../{outside_fname}\"\n#include \"./proto.pb.h\"\n#if __has_include(\"optional_accel.hpp\")\n#include \"optional_accel.hpp\"\n#include \"./also_missing_in_if.hpp\"\n#endif\nint f() {{ return 0; }}\n"
+            ),
+        )
+        .unwrap();
+        let chk_bad = collect_check_payload(&dir, false, "");
+        let _ = fs::remove_file(&outside_hdr);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(!chk_bad.ok, "missing local header must fail check");
+        assert!(
+            chk_bad
+                .issues
+                .iter()
+                .any(|i| i.contains("Broken local #include \"./does_not_exist.hpp\"")),
+            "{:?}",
+            chk_bad.issues
+        );
+        assert!(
+            chk_bad
+                .issues
+                .iter()
+                .any(|i| i.contains(&format!("Broken local #include \"../../{outside_fname}\""))),
+            "path traversal outside root must never resolve even if host file exists: {:?}",
+            chk_bad.issues
+        );
+        assert!(
+            chk_bad
+                .issues
+                .iter()
+                .any(|i| i.contains("Broken local #include \"./also_missing_in_if.hpp\"")),
+            "unguarded broken local include inside __has_include block must be caught: {:?}",
+            chk_bad.issues
+        );
+        assert!(
+            !chk_bad
+                .issues
+                .iter()
+                .any(|i| i.contains("proto.pb.h") || i.contains("optional_accel.hpp")),
+            "generated .pb.h and __has_include-guarded header must not false-positive: {:?}",
+            chk_bad.issues
+        );
     }
 
     #[cfg(unix)]

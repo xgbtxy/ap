@@ -57,6 +57,9 @@ fn parser_for_ext(ext: &str) -> Option<Parser> {
         "go" => tree_sitter_go::LANGUAGE.into(),
         "rs" => tree_sitter_rust::LANGUAGE.into(),
         "c" | "h" => tree_sitter_c::LANGUAGE.into(),
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" | "tpp" => {
+            tree_sitter_cpp::LANGUAGE.into()
+        }
         _ => return None,
     };
     p.set_language(&lang).ok()?;
@@ -86,8 +89,11 @@ fn flip_operator(op: &str, has_string_child: bool) -> Option<(&'static str, &'st
 
 fn collect_sites(node: Node, src: &[u8], in_fn: bool, out: &mut Vec<RawSite>) {
     let kind = node.kind();
-    let now_in_fn =
-        in_fn || kind.contains("function") || kind.contains("method") || kind == "arrow_function";
+    let now_in_fn = in_fn
+        || kind.contains("function")
+        || kind.contains("method")
+        || kind == "arrow_function"
+        || kind == "lambda_expression";
 
     if now_in_fn
         && (kind.contains("binary") || kind.contains("comparison") || kind.contains("boolean"))
@@ -143,6 +149,9 @@ fn detect_mutate_test_cmd(cwd: &Path) -> Option<String> {
     }
     if cwd.join("pyproject.toml").is_file() || cwd.join("tests").is_dir() {
         return Some("python -m unittest discover".to_string());
+    }
+    if cwd.join("CMakeLists.txt").is_file() && cwd.join("build").is_dir() {
+        return Some("ctest --test-dir build --output-on-failure".to_string());
     }
     None
 }

@@ -39,6 +39,9 @@ fn lang_for_ext(ext: &str) -> Option<Language> {
         "go" => Some(tree_sitter_go::LANGUAGE.into()),
         "rs" => Some(tree_sitter_rust::LANGUAGE.into()),
         "c" | "h" => Some(tree_sitter_c::LANGUAGE.into()),
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" | "tpp" => {
+            Some(tree_sitter_cpp::LANGUAGE.into())
+        }
         "sol" => Some(tree_sitter_solidity::LANGUAGE.into()),
         _ => None,
     }
@@ -59,12 +62,46 @@ fn is_test_path(rel: &str) -> bool {
         || low.ends_with(".t.vy")
 }
 
+fn find_decl_name_node(decl: Node) -> Option<Node> {
+    match decl.kind() {
+        "identifier"
+        | "field_identifier"
+        | "type_identifier"
+        | "destructor_name"
+        | "operator_name"
+        | "qualified_identifier" => Some(decl),
+        "template_function" => decl
+            .child_by_field_name("name")
+            .and_then(find_decl_name_node),
+        "function_declarator" | "pointer_declarator" | "init_declarator" | "array_declarator" => {
+            decl.child_by_field_name("declarator")
+                .and_then(find_decl_name_node)
+        }
+        "reference_declarator" | "parenthesized_declarator" | "attributed_declarator" => {
+            let mut cur = decl.walk();
+            for ch in decl.children(&mut cur) {
+                if matches!(
+                    ch.kind(),
+                    "&" | "&&" | "(" | ")" | "attribute_declaration" | "attribute_specifier"
+                ) {
+                    continue;
+                }
+                if let Some(hit) = find_decl_name_node(ch) {
+                    return Some(hit);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 fn classify_ident_node(node: Node) -> &'static str {
     let mut cur = node.parent();
     let mut depth = 0usize;
     while let Some(p) = cur {
         let pk = p.kind();
-        if pk.contains("import") || pk == "use_declaration" {
+        if pk.contains("import") || pk == "use_declaration" || pk == "preproc_include" {
             return "import";
         }
         if matches!(
@@ -76,8 +113,16 @@ fn classify_ident_node(node: Node) -> &'static str {
                 | "method_declaration"
                 | "class_declaration"
                 | "class_definition"
+                | "class_specifier"
                 | "struct_item"
+                | "struct_specifier"
+                | "union_specifier"
                 | "enum_item"
+                | "enum_specifier"
+                | "namespace_definition"
+                | "alias_declaration"
+                | "type_definition"
+                | "concept_definition"
                 | "trait_item"
                 | "interface_declaration"
                 | "type_alias_declaration"
@@ -101,6 +146,19 @@ fn classify_ident_node(node: Node) -> &'static str {
                     || (nm.start_byte() <= node.start_byte() && node.end_byte() <= nm.end_byte())
                 {
                     return "definition";
+                }
+            }
+            if matches!(pk, "function_definition" | "type_definition") {
+                if let Some(d_nm) = p
+                    .child_by_field_name("declarator")
+                    .and_then(find_decl_name_node)
+                {
+                    if d_nm.id() == node.id()
+                        || (d_nm.start_byte() <= node.start_byte()
+                            && node.end_byte() <= d_nm.end_byte())
+                    {
+                        return "definition";
+                    }
                 }
             }
         }
@@ -150,9 +208,18 @@ fn find_enclosing_symbol(node: Node, src: &[u8]) -> String {
     while let Some(p) = cur {
         let pk = p.kind();
         let is_own_decl_name = |decl: Node| -> bool {
-            decl.child_by_field_name("name")
+            let in_name = decl
+                .child_by_field_name("name")
                 .map(|nm| nm.start_byte() <= node.start_byte() && node.end_byte() <= nm.end_byte())
-                .unwrap_or(false)
+                .unwrap_or(false);
+            in_name
+                || decl
+                    .child_by_field_name("declarator")
+                    .and_then(find_decl_name_node)
+                    .map(|nm| {
+                        nm.start_byte() <= node.start_byte() && node.end_byte() <= nm.end_byte()
+                    })
+                    .unwrap_or(false)
         };
         if fn_name.is_none()
             && matches!(
@@ -185,6 +252,10 @@ fn find_enclosing_symbol(node: Node, src: &[u8]) -> String {
                 fn_name = Some(if is_recv { "receive" } else { "fallback" }.to_string());
             } else if let Some(nm) = p
                 .child_by_field_name("name")
+                .or_else(|| {
+                    p.child_by_field_name("declarator")
+                        .and_then(find_decl_name_node)
+                })
                 .and_then(|n| n.utf8_text(src).ok())
             {
                 let clean = nm.trim();
@@ -214,7 +285,11 @@ fn find_enclosing_symbol(node: Node, src: &[u8]) -> String {
                 pk,
                 "class_declaration"
                     | "class_definition"
+                    | "class_specifier"
                     | "struct_item"
+                    | "struct_specifier"
+                    | "union_specifier"
+                    | "namespace_definition"
                     | "impl_item"
                     | "contract_declaration"
                     | "abstract_contract_declaration"

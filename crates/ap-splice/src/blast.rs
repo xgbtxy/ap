@@ -86,6 +86,7 @@ fn collect_non_import_ast_refs(
         || k.contains("string")
         || k.contains("import")
         || k == "use_declaration"
+        || k == "preproc_include"
     {
         return;
     }

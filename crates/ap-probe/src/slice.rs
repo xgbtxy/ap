@@ -87,6 +87,9 @@ fn lang_for_ext(ext: &str) -> Option<Language> {
         "go" => Some(tree_sitter_go::LANGUAGE.into()),
         "rs" => Some(tree_sitter_rust::LANGUAGE.into()),
         "c" | "h" => Some(tree_sitter_c::LANGUAGE.into()),
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" | "tpp" => {
+            Some(tree_sitter_cpp::LANGUAGE.into())
+        }
         _ => None,
     }
 }
@@ -117,27 +120,39 @@ fn first_line_header(n: Node, src: &[u8]) -> String {
     }
 }
 
-pub fn extract_signatures(ext: &str, text: &str) -> Vec<String> {
-    let Some(lang) = lang_for_ext(ext) else {
-        return Vec::new();
-    };
-    let mut parser = Parser::new();
-    let _ = parser.set_language(&lang);
-    let Some(tree) = parser.parse(text, None) else {
-        return Vec::new();
-    };
-    let src = text.as_bytes();
-    let root = tree.root_node();
-    let mut sigs = Vec::new();
-    let mut cur = root.walk();
-
-    for child in root.children(&mut cur) {
+fn collect_slice_sigs_from_children(
+    parent: Node,
+    src: &[u8],
+    depth: usize,
+    sigs: &mut Vec<String>,
+) {
+    if depth > 8 || sigs.len() >= 20 {
+        return;
+    }
+    let mut cur = parent.walk();
+    for child in parent.children(&mut cur) {
         if sigs.len() >= 20 {
             break;
+        }
+        if child.kind() == "namespace_definition" {
+            if let Some(body) = child.child_by_field_name("body") {
+                collect_slice_sigs_from_children(body, src, depth + 1, sigs);
+            }
+            continue;
         }
         let target = match child.kind() {
             "decorated_definition" => child.child_by_field_name("definition").unwrap_or(child),
             "export_statement" => child.child_by_field_name("declaration").unwrap_or(child),
+            "template_declaration" => {
+                let mut tc = child.walk();
+                let inner = child.children(&mut tc).find(|n| {
+                    !matches!(
+                        n.kind(),
+                        "template_parameter_list" | "requires_clause" | "template" | ";"
+                    )
+                });
+                inner.unwrap_or(child)
+            }
             _ => child,
         };
         let s1 = child.start_position().row + 1;
@@ -147,21 +162,40 @@ pub fn extract_signatures(ext: &str, text: &str) -> Vec<String> {
             "class_definition"
             | "class_declaration"
             | "abstract_class_declaration"
+            | "class_specifier"
             | "impl_item" => {
+                if target.kind() == "class_specifier"
+                    && target.child_by_field_name("body").is_none()
+                {
+                    continue;
+                }
                 let hdr = first_line_header(target, src);
                 let mut m_sigs = Vec::new();
                 if let Some(body) = target.child_by_field_name("body") {
                     let mut bc = body.walk();
                     for sub in body.children(&mut bc) {
-                        let m_in = if sub.kind() == "decorated_definition" {
-                            sub.child_by_field_name("definition").unwrap_or(sub)
-                        } else {
-                            sub
+                        let m_in = match sub.kind() {
+                            "decorated_definition" => {
+                                sub.child_by_field_name("definition").unwrap_or(sub)
+                            }
+                            "template_declaration" => {
+                                let mut tc = sub.walk();
+                                let found = sub.children(&mut tc).find(|n| {
+                                    matches!(n.kind(), "function_definition" | "field_declaration")
+                                });
+                                found.unwrap_or(sub)
+                            }
+                            _ => sub,
                         };
-                        if matches!(
+                        let is_cpp_method_decl = m_in.kind() == "field_declaration"
+                            && m_in
+                                .utf8_text(src)
+                                .is_ok_and(|t| t.contains('(') && t.contains(')'));
+                        if (matches!(
                             m_in.kind(),
                             "function_definition" | "method_definition" | "function_item"
-                        ) && m_sigs.len() < 12
+                        ) || is_cpp_method_decl)
+                            && m_sigs.len() < 12
                         {
                             m_sigs.push(format!(
                                 "  {} [L{}-L{}]",
@@ -183,14 +217,25 @@ pub fn extract_signatures(ext: &str, text: &str) -> Vec<String> {
             | "method_declaration"
             | "interface_declaration"
             | "type_alias_declaration"
+            | "alias_declaration"
+            | "concept_definition"
             | "enum_declaration"
+            | "enum_specifier"
             | "type_declaration"
             | "function_item"
             | "struct_item"
             | "enum_item"
             | "trait_item"
             | "struct_specifier"
+            | "union_specifier"
             | "type_definition" => {
+                if matches!(
+                    target.kind(),
+                    "struct_specifier" | "union_specifier" | "enum_specifier"
+                ) && target.child_by_field_name("body").is_none()
+                {
+                    continue;
+                }
                 sigs.push(format!("{} [L{s1}-{e1}]", first_line_header(target, src)));
             }
             "lexical_declaration" | "variable_declaration" => {
@@ -211,6 +256,21 @@ pub fn extract_signatures(ext: &str, text: &str) -> Vec<String> {
             _ => {}
         }
     }
+}
+
+pub fn extract_signatures(ext: &str, text: &str) -> Vec<String> {
+    let Some(lang) = lang_for_ext(ext) else {
+        return Vec::new();
+    };
+    let mut parser = Parser::new();
+    let _ = parser.set_language(&lang);
+    let Some(tree) = parser.parse(text, None) else {
+        return Vec::new();
+    };
+    let src = text.as_bytes();
+    let root = tree.root_node();
+    let mut sigs = Vec::new();
+    collect_slice_sigs_from_children(root, src, 0, &mut sigs);
     sigs
 }
 
@@ -241,6 +301,10 @@ fn is_test_rel(rel_s: &str) -> bool {
         || low.contains(".spec.")
         || low.ends_with("_test.go")
         || low.ends_with("_test.py")
+        || low.ends_with("_test.cpp")
+        || low.ends_with("_test.cc")
+        || low.ends_with("_test.cxx")
+        || low.ends_with("_test.c")
         || low.rsplit('/').next().unwrap_or("").starts_with("test_")
 }
 
@@ -261,6 +325,7 @@ fn render_bundle_section(
         "package.json",
         "pyproject.toml",
         "go.mod",
+        "CMakeLists.txt",
         "Makefile",
     ] {
         let mf = root.join(mf_name);
@@ -421,7 +486,26 @@ fn run_slice_inner(
             .to_ascii_lowercase();
         if matches!(
             ext.as_str(),
-            "py" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "go" | "rs" | "c" | "h"
+            "py" | "ts"
+                | "tsx"
+                | "mts"
+                | "cts"
+                | "js"
+                | "jsx"
+                | "mjs"
+                | "cjs"
+                | "go"
+                | "rs"
+                | "c"
+                | "h"
+                | "cpp"
+                | "cc"
+                | "cxx"
+                | "hpp"
+                | "hh"
+                | "hxx"
+                | "ipp"
+                | "tpp"
         ) {
             files.push(p);
         }
@@ -610,22 +694,49 @@ fn run_slice_inner(
                     }
                 }
             }
-            "c" | "h" => {
+            "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" | "tpp" => {
                 let parent = f.parent().unwrap_or(&root_canon);
+                let root_inc = root_canon.join("include");
+                let root_src = root_canon.join("src");
                 for cap in c_inc_re.captures_iter(&txt) {
-                    let inc = &cap[1];
+                    let inc = cap[1].trim();
+                    if inc.is_empty()
+                        || inc.contains('\0')
+                        || inc.contains(':')
+                        || inc.starts_with('/')
+                        || inc.starts_with('\\')
+                    {
+                        continue;
+                    }
                     for base_dir in [
                         parent,
                         root_canon.as_path(),
-                        root_canon.join("include").as_path(),
+                        root_inc.as_path(),
+                        root_src.as_path(),
                     ] {
                         let hp = base_dir.join(inc);
                         if let Ok(rc_h) = fs::canonicalize(&hp) {
-                            if all_set.contains(&rc_h) {
+                            if rc_h.starts_with(&root_canon) && all_set.contains(&rc_h) {
                                 push_edge(rc_h.clone());
-                                let impl_c = rc_h.with_extension("c");
-                                if all_set.contains(&impl_c) {
-                                    push_edge(impl_c);
+                                for impl_ext in ["c", "cpp", "cc", "cxx"] {
+                                    let impl_sib = rc_h.with_extension(impl_ext);
+                                    if impl_sib.starts_with(&root_canon)
+                                        && all_set.contains(&impl_sib)
+                                    {
+                                        push_edge(impl_sib);
+                                    }
+                                    if let Some(stem) = rc_h.file_stem().and_then(|s| s.to_str()) {
+                                        let src_cand = root_canon
+                                            .join("src")
+                                            .join(format!("{stem}.{impl_ext}"));
+                                        if let Ok(rc_s) = fs::canonicalize(&src_cand) {
+                                            if rc_s.starts_with(&root_canon)
+                                                && all_set.contains(&rc_s)
+                                            {
+                                                push_edge(rc_s);
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -663,6 +774,9 @@ fn run_slice_inner(
                     "mod.rs",
                     "main.go",
                     "main.c",
+                    "main.cpp",
+                    "main.cc",
+                    "main.cxx",
                 ] {
                     if let Ok(ec) = fs::canonicalize(rc.join(ep)) {
                         if all_set.contains(&ec) {
@@ -718,6 +832,9 @@ fn run_slice_inner(
                         | "lib.rs"
                         | "main.rs"
                         | "main.c"
+                        | "main.cpp"
+                        | "main.cc"
+                        | "main.cxx"
                 )
             {
                 seeds.push(f.clone());

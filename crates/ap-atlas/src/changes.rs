@@ -39,6 +39,9 @@ pub(crate) fn lang_for_ext(ext: &str) -> Option<Language> {
         "go" => Some(tree_sitter_go::LANGUAGE.into()),
         "rs" => Some(tree_sitter_rust::LANGUAGE.into()),
         "c" | "h" => Some(tree_sitter_c::LANGUAGE.into()),
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" | "tpp" => {
+            Some(tree_sitter_cpp::LANGUAGE.into())
+        }
         "sol" => Some(tree_sitter_solidity::LANGUAGE.into()),
         _ => None,
     }
@@ -371,6 +374,30 @@ fn extract_node_name<'a>(node: Node<'a>, src: &'a [u8]) -> Option<&'a str> {
         }
         return Some("fallback");
     }
+    if node.kind() == "template_function" {
+        if let Some(n) = node.child_by_field_name("name") {
+            return extract_node_name(n, src);
+        }
+    }
+    if matches!(
+        node.kind(),
+        "identifier"
+            | "type_identifier"
+            | "field_identifier"
+            | "namespace_identifier"
+            | "nested_namespace_specifier"
+            | "destructor_name"
+            | "operator_name"
+            | "operator_cast"
+            | "qualified_identifier"
+    ) {
+        if let Ok(s) = node.utf8_text(src) {
+            let t = s.trim();
+            if !t.is_empty() {
+                return Some(t);
+            }
+        }
+    }
     if let Some(n) = node.child_by_field_name("name") {
         if let Ok(s) = n.utf8_text(src) {
             let t = s.trim();
@@ -380,10 +407,24 @@ fn extract_node_name<'a>(node: Node<'a>, src: &'a [u8]) -> Option<&'a str> {
         }
     }
     if let Some(d) = node.child_by_field_name("declarator") {
-        if d.kind() == "identifier" {
-            return d.utf8_text(src).ok().map(str::trim);
-        }
         return extract_node_name(d, src);
+    }
+    if matches!(
+        node.kind(),
+        "reference_declarator" | "parenthesized_declarator" | "attributed_declarator"
+    ) {
+        let mut cur = node.walk();
+        for ch in node.children(&mut cur) {
+            if matches!(
+                ch.kind(),
+                "&" | "&&" | "(" | ")" | "attribute_declaration" | "attribute_specifier"
+            ) {
+                continue;
+            }
+            if let Some(nm) = extract_node_name(ch, src) {
+                return Some(nm);
+            }
+        }
     }
     None
 }
@@ -399,8 +440,16 @@ pub(crate) fn collect_symbol_spans(node: Node, src: &[u8], out: &mut Vec<(String
             | "method_declaration"
             | "class_declaration"
             | "class_definition"
+            | "class_specifier"
             | "struct_item"
+            | "struct_specifier"
+            | "union_specifier"
             | "enum_item"
+            | "enum_specifier"
+            | "namespace_definition"
+            | "alias_declaration"
+            | "type_definition"
+            | "concept_definition"
             | "trait_item"
             | "interface_declaration"
             | "type_alias_declaration"
@@ -420,12 +469,20 @@ pub(crate) fn collect_symbol_spans(node: Node, src: &[u8], out: &mut Vec<(String
             | "user_defined_value_type_definition"
             | "state_variable_declaration"
     );
-    if is_decl {
+    let skip_bodyless_cpp_type = matches!(
+        k,
+        "class_specifier" | "struct_specifier" | "union_specifier" | "enum_specifier"
+    ) && node.child_by_field_name("body").is_none();
+    if is_decl && !skip_bodyless_cpp_type {
         if let Some(nm) = extract_node_name(node, src) {
-            let outer = node
-                .parent()
-                .filter(|p| p.kind() == "decorated_definition")
-                .unwrap_or(node);
+            let mut outer = node;
+            while let Some(p) = outer.parent() {
+                if matches!(p.kind(), "decorated_definition" | "template_declaration") {
+                    outer = p;
+                } else {
+                    break;
+                }
+            }
             let s = outer.start_position().row + 1;
             let e = (outer.end_position().row + 1).max(s);
             out.push((nm.to_string(), s, e));
@@ -502,6 +559,9 @@ pub fn build_suggested_test_cmds(
         let is_test = is_py_test_rel(&low)
             || is_jsts_test_rel(&low)
             || low.ends_with("_test.go")
+            || low.ends_with("_test.cpp")
+            || low.ends_with("_test.cc")
+            || low.ends_with("_test.cxx")
             || low.ends_with(".t.sol")
             || low.ends_with(".t.vy")
             || (low.starts_with("tests/") && low.ends_with(".rs"));
@@ -606,6 +666,24 @@ pub fn build_suggested_test_cmds(
         }))
     {
         push_unique(&mut cmds, "mox test".to_string());
+    }
+    if root.join("CMakeLists.txt").is_file()
+        && (all_paths.iter().any(|p| {
+            Path::new(p)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(crate::is_cpp_ext)
+        }) || files.iter().any(|f| {
+            Path::new(&f.path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(crate::is_cpp_ext)
+        }))
+    {
+        push_unique(
+            &mut cmds,
+            "ctest --test-dir build --output-on-failure".to_string(),
+        );
     }
     cmds
 }

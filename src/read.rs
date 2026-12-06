@@ -991,196 +991,6 @@ pub fn run_cli(args: &[String]) -> i32 {
     }
 }
 
-#[derive(Clone)]
-struct CppSymSpan {
-    kind: String,
-    qual: String,
-    start_line: usize,
-    end_line: usize,
-}
-
-fn find_balanced_brace_end(lines: &[&str], decl_idx: usize) -> Option<usize> {
-    let mut depth = 0i32;
-    let mut opened = false;
-    let mut in_block_comment = false;
-    for (rel_idx, raw_ln) in lines[decl_idx..].iter().enumerate() {
-        let abs_idx = decl_idx + rel_idx;
-        if !opened && rel_idx > 4 {
-            return None;
-        }
-        let b = raw_ln.as_bytes();
-        let mut i = 0usize;
-        let mut in_dq = false;
-        let mut in_sq = false;
-        while i < b.len() {
-            if in_block_comment {
-                if i + 1 < b.len() && b[i] == b'*' && b[i + 1] == b'/' {
-                    in_block_comment = false;
-                    i += 2;
-                    continue;
-                }
-                i += 1;
-                continue;
-            }
-            if in_dq {
-                if b[i] == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if b[i] == b'"' {
-                    in_dq = false;
-                }
-                i += 1;
-                continue;
-            }
-            if in_sq {
-                if b[i] == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if b[i] == b'\'' {
-                    in_sq = false;
-                }
-                i += 1;
-                continue;
-            }
-            if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
-                break;
-            }
-            if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
-                in_block_comment = true;
-                i += 2;
-                continue;
-            }
-            match b[i] {
-                b'"' => in_dq = true,
-                b'\'' => in_sq = true,
-                b';' if !opened => return None,
-                b'{' => {
-                    opened = true;
-                    depth += 1;
-                }
-                b'}' if opened => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(abs_idx + 1);
-                    }
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-    }
-    None
-}
-
-fn scan_cpp_symbols(source: &str) -> Vec<CppSymSpan> {
-    static CPP_RE: OnceLock<(Regex, Regex)> = OnceLock::new();
-    let (type_re, fn_re) = CPP_RE.get_or_init(|| {
-        let t = Regex::new(
-            r"^\s*(?:template\s*<[^>]+>\s*)?(class|struct|enum(?:\s+class)?|namespace)\s+([A-Za-z_]\w*)",
-        )
-        .unwrap();
-        let f = Regex::new(
-            r"^(?:[\w:\*&\s<>~]+?)\b([A-Za-z_~]\w*(?:::[A-Za-z_~]\w*)?)\s*\(",
-        )
-        .unwrap();
-        (t, f)
-    });
-    let lines: Vec<&str> = source.lines().collect();
-    let mut out = Vec::new();
-    for idx in 0..lines.len() {
-        let raw_ln = lines[idx];
-        let trimmed = raw_ln.trim();
-        if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('#') {
-            continue;
-        }
-        if let Some(cap) = type_re.captures(raw_ln) {
-            if let Some(end_ln) = find_balanced_brace_end(&lines, idx) {
-                out.push(CppSymSpan {
-                    kind: cap[1].to_string(),
-                    qual: cap[2].to_string(),
-                    start_line: idx + 1,
-                    end_line: end_ln,
-                });
-            } else if raw_ln.contains('{') {
-                out.push(CppSymSpan {
-                    kind: cap[1].to_string(),
-                    qual: cap[2].to_string(),
-                    start_line: idx + 1,
-                    end_line: idx + 1,
-                });
-            }
-            continue;
-        }
-        if let Some(cap) = fn_re.captures(trimmed) {
-            let sym = &cap[1];
-            if matches!(
-                sym,
-                "if" | "for" | "while" | "switch" | "catch" | "return" | "sizeof"
-            ) {
-                continue;
-            }
-            // Match single-line or up-to-4-line C++ signature ending with `{` (excluding `;` calls/declarations)
-            let mut look = String::new();
-            let mut has_open_brace = false;
-            let mut terminated_semi = false;
-            for k in 0..=4 {
-                if idx + k >= lines.len() {
-                    break;
-                }
-                let l = lines[idx + k].trim();
-                look.push_str(l);
-                look.push(' ');
-                if l.ends_with(';') && !l.contains('{') {
-                    terminated_semi = true;
-                    break;
-                }
-                if l.contains('{') {
-                    has_open_brace = true;
-                    break;
-                }
-            }
-            if !terminated_semi && has_open_brace && look.contains(')') {
-                if let Some(end_ln) = find_balanced_brace_end(&lines, idx) {
-                    out.push(CppSymSpan {
-                        kind: "fn".to_string(),
-                        qual: sym.to_string(),
-                        start_line: idx + 1,
-                        end_line: end_ln,
-                    });
-                }
-            }
-        }
-    }
-    out
-}
-
-fn scan_cpp_outline_lines(source: &str) -> Vec<String> {
-    scan_cpp_symbols(source)
-        .into_iter()
-        .map(|s| format!("L{}-L{}: {} {}", s.start_line, s.end_line, s.kind, s.qual))
-        .collect()
-}
-
-fn find_cpp_symbol_span(source: &str, symbol: &str) -> Option<CppSymSpan> {
-    let want = symbol.trim();
-    let syms = scan_cpp_symbols(source);
-    syms.iter()
-        .find(|s| s.qual == want)
-        .or_else(|| {
-            syms.iter()
-                .find(|s| s.qual.rsplit("::").next() == Some(want))
-        })
-        .cloned()
-        .map(|s| CppSymSpan {
-            kind: s.kind,
-            qual: s.qual,
-            start_line: s.start_line,
-            end_line: s.end_line,
-        })
-}
-
 fn cap_line_width(s: &str, width: usize) -> std::borrow::Cow<'_, str> {
     if width == 0 || s.chars().count() <= width {
         std::borrow::Cow::Borrowed(s)
@@ -2522,17 +2332,6 @@ fn read_single_target(
                     lines_out.join("\n")
                 }
             )
-        } else if matches!(ext.as_str(), "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx") {
-            let cpp_syms = scan_cpp_outline_lines(&converted);
-            format!(
-                "# OUTLINE `{label}` [{} C/C++ outline symbol(s) across {total_lines} lines | {format_tag}]\n{}",
-                cpp_syms.len(),
-                if cpp_syms.is_empty() {
-                    "*(no C/C++ outline symbols detected)*".to_string()
-                } else {
-                    cpp_syms.iter().take(100).cloned().collect::<Vec<_>>().join("\n")
-                }
-            )
         } else if let Some(json_outline) = crate::inspect::outline_json_or_jsonl(&converted) {
             format!(
                 "# OUTLINE `{label}` [JSON/HAR/JSONL schema across {total_lines} lines | {format_tag}]\n{json_outline}"
@@ -2579,11 +2378,10 @@ fn read_single_target(
             }
         }
     } else if let Some(ref sym_spec) = cli.symbol {
-        let is_cpp = matches!(ext.as_str(), "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx");
-        if ap_splice::ast::language_for_ext(&ext).is_none() && !is_cpp {
+        if ap_splice::ast::language_for_ext(&ext).is_none() {
             return Err((
                 2,
-                format!("[ap read] --symbol requires a Tree-sitter code file (Py/TS/JS/Go/Rust/C/Solidity/Vyper) or C/C++, got `.{ext}`"),
+                format!("[ap read] --symbol requires a Tree-sitter code file (Py/TS/JS/Go/Rust/C/C++/Solidity/Vyper), got `.{ext}`"),
             ));
         }
         let wanted: Vec<&str> = sym_spec
@@ -2596,7 +2394,7 @@ fn read_single_target(
         }
         let mut blocks = Vec::new();
         for sym in wanted.into_iter().take(12) {
-            let (kind, qual, s_ln, e_ln) = if !is_cpp {
+            let (kind, qual, s_ln, e_ln) =
                 if let Some(sp) = ap_splice::ast::find_symbol_span(&converted, &ext, sym) {
                     (sp.kind, sp.qual, sp.start_line, sp.end_line)
                 } else {
@@ -2612,23 +2410,7 @@ fn read_single_target(
                             avail.join(", ")
                         ),
                     ));
-                }
-            } else if let Some(sp) = find_cpp_symbol_span(&converted, sym) {
-                (sp.kind, sp.qual, sp.start_line, sp.end_line)
-            } else {
-                let avail: Vec<String> = scan_cpp_symbols(&converted)
-                    .into_iter()
-                    .take(12)
-                    .map(|s| s.qual)
-                    .collect();
-                return Err((
-                    1,
-                    format!(
-                        "[ap read] symbol `{sym}` not found in `{label}` (available: {})",
-                        avail.join(", ")
-                    ),
-                ));
-            };
+                };
             let s = s_ln.max(1);
             let e = e_ln.min(total_lines);
             let slice = if total_lines == 0 || s > e {
@@ -2906,22 +2688,6 @@ fn read_single_target(
                     "AST Symbol Outline ({} total):\n{}{more}\n\n",
                     syms.len(),
                     sym_lines.join("\n")
-                )
-            }
-        } else if matches!(ext.as_str(), "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx") {
-            let cpp_syms = scan_cpp_outline_lines(&converted);
-            if cpp_syms.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "C/C++ Outline ({} total; pass `--outline`):\n{}\n\n",
-                    cpp_syms.len(),
-                    cpp_syms
-                        .iter()
-                        .take(25)
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join("\n")
                 )
             }
         } else {

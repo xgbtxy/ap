@@ -20,9 +20,19 @@ pub fn language_for_ext(ext: &str) -> Option<Language> {
         "go" => Some(tree_sitter_go::LANGUAGE.into()),
         "rs" => Some(tree_sitter_rust::LANGUAGE.into()),
         "c" | "h" => Some(tree_sitter_c::LANGUAGE.into()),
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" | "tpp" => {
+            Some(tree_sitter_cpp::LANGUAGE.into())
+        }
         "sol" => Some(tree_sitter_solidity::LANGUAGE.into()),
         _ => None,
     }
+}
+
+pub fn is_cpp_ext(ext: &str) -> bool {
+    matches!(
+        ext.trim_start_matches('.').to_ascii_lowercase().as_str(),
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" | "tpp"
+    )
 }
 
 pub fn is_vyper_ext(ext: &str) -> bool {
@@ -338,7 +348,29 @@ pub fn parse_source_tree(source: &str, ext: &str) -> Option<tree_sitter::Tree> {
         let shadow = normalize_vyper_for_ts(source);
         parser.parse(shadow.as_ref(), None)
     } else {
-        parser.parse(source, None)
+        let parse_buf: std::borrow::Cow<'_, [u8]> = if (is_cpp_ext(&ext_l)
+            || matches!(ext_l.as_str(), "c" | "h"))
+            && source.contains("__has_include")
+        {
+            std::borrow::Cow::Owned(normalize_cpp_has_include_for_check(source.as_bytes()))
+        } else {
+            std::borrow::Cow::Borrowed(source.as_bytes())
+        };
+        let tree = parser.parse(parse_buf.as_ref(), None)?;
+        if ext_l == "h" && (tree.root_node().has_error() || source.contains("__cplusplus")) {
+            let mut cpp_parser = Parser::new();
+            if cpp_parser
+                .set_language(&tree_sitter_cpp::LANGUAGE.into())
+                .is_ok()
+            {
+                if let Some(cpp_tree) = cpp_parser.parse(parse_buf.as_ref(), None) {
+                    if !cpp_tree.root_node().has_error() {
+                        return Some(cpp_tree);
+                    }
+                }
+            }
+        }
+        Some(tree)
     }
 }
 
@@ -543,18 +575,44 @@ pub fn verify_syntax(source: &str, ext: &str) -> Result<(), String> {
     let Some(lang) = language_for_ext(&ext_l) else {
         return Ok(());
     };
+    let src_bytes = source.as_bytes();
+    let check_buf: std::borrow::Cow<'_, [u8]> = if (is_cpp_ext(&ext_l)
+        || matches!(ext_l.as_str(), "c" | "h"))
+        && src_bytes
+            .windows(b"__has_include".len())
+            .any(|w| w == b"__has_include")
+    {
+        std::borrow::Cow::Owned(normalize_cpp_has_include_for_check(src_bytes))
+    } else {
+        std::borrow::Cow::Borrowed(src_bytes)
+    };
     let mut parser = Parser::new();
     let _ = parser.set_language(&lang);
-    let Some(tree) = parser.parse(source, None) else {
+    let Some(tree) = parser.parse(check_buf.as_ref(), None) else {
         return Ok(());
     };
     let root = tree.root_node();
     if root.has_error() {
+        if ext_l == "h" {
+            let mut cpp_parser = Parser::new();
+            if cpp_parser
+                .set_language(&tree_sitter_cpp::LANGUAGE.into())
+                .is_ok()
+            {
+                if let Some(cpp_tree) = cpp_parser.parse(check_buf.as_ref(), None) {
+                    if !cpp_tree.root_node().has_error() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
         if let Some(err_n) = find_first_error(root) {
             let pos = err_n.start_position();
-            let snippet: String = err_n
-                .utf8_text(source.as_bytes())
-                .unwrap_or("")
+            let raw_snip = check_buf
+                .get(err_n.byte_range())
+                .map(|b| String::from_utf8_lossy(b))
+                .unwrap_or_default();
+            let snippet: String = raw_snip
                 .lines()
                 .next()
                 .unwrap_or("")
@@ -574,6 +632,158 @@ pub fn verify_syntax(source: &str, ext: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn is_preproc_if_or_elif_line(chunk: &[u8]) -> bool {
+    let mut idx = 0usize;
+    while idx < chunk.len() && matches!(chunk[idx], b' ' | b'\t') {
+        idx += 1;
+    }
+    if idx >= chunk.len() || chunk[idx] != b'#' {
+        return false;
+    }
+    idx += 1;
+    while idx < chunk.len() && matches!(chunk[idx], b' ' | b'\t') {
+        idx += 1;
+    }
+    let rest = &chunk[idx..];
+    if let Some(after) = rest.strip_prefix(b"if") {
+        after
+            .first()
+            .map(|c| !(c.is_ascii_alphanumeric() || *c == b'_'))
+            .unwrap_or(true)
+    } else if let Some(after) = rest.strip_prefix(b"elif") {
+        after
+            .first()
+            .map(|c| !(c.is_ascii_alphanumeric() || *c == b'_'))
+            .unwrap_or(true)
+    } else {
+        false
+    }
+}
+
+pub(crate) fn normalize_cpp_has_include_for_check(source: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(source.len());
+    const NEEDLE: &[u8] = b"__has_include";
+    let mut line_start = 0usize;
+    while line_start < source.len() {
+        let mut line_end = line_start;
+        while line_end < source.len() {
+            if source[line_end] == b'\n' {
+                let before_nl = if line_end > line_start && source[line_end - 1] == b'\r' {
+                    line_end - 1
+                } else {
+                    line_end
+                };
+                line_end += 1;
+                if before_nl > line_start && source[before_nl - 1] == b'\\' {
+                    continue;
+                }
+                break;
+            }
+            line_end += 1;
+        }
+        let chunk = &source[line_start..line_end];
+        line_start = line_end;
+
+        let is_preproc_cond =
+            is_preproc_if_or_elif_line(chunk) && chunk.windows(NEEDLE.len()).any(|w| w == NEEDLE);
+        if !is_preproc_cond {
+            out.extend_from_slice(chunk);
+            continue;
+        }
+        let bytes = chunk;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                let s = i;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                out.extend_from_slice(&bytes[s..i]);
+                continue;
+            }
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                let s = i;
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                out.extend_from_slice(&bytes[s..i]);
+                continue;
+            }
+            let needle_len = if bytes[i..].starts_with(b"__has_include_next") {
+                b"__has_include_next".len()
+            } else if bytes[i..].starts_with(NEEDLE) {
+                NEEDLE.len()
+            } else {
+                0
+            };
+            if needle_len > 0
+                && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+                && bytes
+                    .get(i + needle_len)
+                    .map(|c| !(c.is_ascii_alphanumeric() || *c == b'_'))
+                    .unwrap_or(true)
+            {
+                let mut j = i + needle_len;
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'(' {
+                    let mut depth = 0usize;
+                    let mut in_quotes = false;
+                    let mut k = j;
+                    while k < bytes.len() {
+                        let c = bytes[k];
+                        if c == b'\n' || c == b'\r' {
+                            break;
+                        }
+                        if in_quotes {
+                            if c == b'\\'
+                                && k + 1 < bytes.len()
+                                && !matches!(bytes[k + 1], b'\n' | b'\r')
+                            {
+                                k += 2;
+                                continue;
+                            }
+                            if c == b'"' {
+                                in_quotes = false;
+                            }
+                            k += 1;
+                            continue;
+                        }
+                        match c {
+                            b'"' => in_quotes = true,
+                            b'(' => depth += 1,
+                            b')' => {
+                                depth = depth.saturating_sub(1);
+                                k += 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    if depth == 0 {
+                        let span_len = k - i;
+                        out.push(b' ');
+                        out.push(b'1');
+                        out.resize(out.len() + span_len.saturating_sub(2), b' ');
+                        i = k;
+                        continue;
+                    }
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
 fn node_text<'a>(n: Node<'a>, src: &'a [u8]) -> &'a str {
     n.utf8_text(src).unwrap_or("")
 }
@@ -588,7 +798,10 @@ fn line_indent(lines: &[&str], zero_idx: usize) -> usize {
 fn expand_leading_attrs(lines: &[&str], mut start_zero: usize) -> usize {
     while start_zero > 0 {
         let prev = lines[start_zero - 1].trim_start();
-        if prev.starts_with('@') || prev.starts_with("#[") {
+        if prev.starts_with('@')
+            || prev.starts_with("#[")
+            || (prev.starts_with("[[") && prev.trim_end().ends_with("]]") && !prev.contains('='))
+        {
             start_zero -= 1;
         } else {
             break;
@@ -623,6 +836,470 @@ fn find_c_ident<'a>(node: Node<'a>, src: &'a [u8]) -> Option<&'a str> {
             }
             None
         }
+    }
+}
+
+fn strip_cpp_template_args(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut angle_depth = 0usize;
+    let mut paren_depth = 0usize;
+    for ch in raw.chars() {
+        match ch {
+            '(' => {
+                paren_depth += 1;
+                if angle_depth == 0 {
+                    out.push(ch);
+                }
+            }
+            ')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                if angle_depth == 0 {
+                    out.push(ch);
+                }
+            }
+            '<' if paren_depth == 0 => angle_depth += 1,
+            '>' if paren_depth == 0 && angle_depth > 0 => angle_depth -= 1,
+            c if angle_depth == 0 && !c.is_whitespace() => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn compact_cpp_ws(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn join_cpp_prefix_and_qual(prefix: &str, rel_qual: &str) -> String {
+    if let Some(global_stripped) = rel_qual.strip_prefix("::") {
+        return global_stripped.to_string();
+    }
+    if prefix.is_empty()
+        || rel_qual == prefix
+        || rel_qual
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with("::"))
+    {
+        rel_qual.to_string()
+    } else {
+        format!("{prefix}::{rel_qual}")
+    }
+}
+
+fn clean_cpp_namespace_name(raw: &str) -> String {
+    raw.split("::")
+        .filter_map(|seg| {
+            let trimmed = seg.trim();
+            let stripped = trimmed
+                .strip_prefix("inline")
+                .filter(|r| r.starts_with(char::is_whitespace))
+                .unwrap_or(trimmed);
+            let clean: String = stripped.chars().filter(|c| !c.is_whitespace()).collect();
+            (!clean.is_empty()).then_some(clean)
+        })
+        .collect::<Vec<_>>()
+        .join("::")
+}
+
+fn extract_cpp_type_name(node: Node, src: &[u8]) -> Option<(String, String)> {
+    match node.kind() {
+        "type_identifier" | "identifier" => {
+            let t = node_text(node, src).trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some((t.to_string(), t.to_string()))
+            }
+        }
+        "template_type" => {
+            let full: String = node_text(node, src)
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            let short = node
+                .child_by_field_name("name")
+                .map(|n| node_text(n, src).trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| strip_cpp_template_args(&full));
+            if short.is_empty() {
+                None
+            } else {
+                Some((full, short))
+            }
+        }
+        "qualified_identifier" => {
+            let scope = node
+                .child_by_field_name("scope")
+                .map(|s| strip_cpp_template_args(node_text(s, src)))
+                .unwrap_or_default();
+            let (inner_q, inner_s) = node
+                .child_by_field_name("name")
+                .and_then(|n| extract_cpp_type_name(n, src))?;
+            let qual = if scope.is_empty() {
+                inner_q
+            } else {
+                format!("{scope}::{inner_q}")
+            };
+            Some((qual, inner_s))
+        }
+        _ => {
+            let t = strip_cpp_template_args(node_text(node, src));
+            if t.is_empty() {
+                None
+            } else {
+                let short = t.rsplit("::").next().unwrap_or(&t).to_string();
+                Some((t, short))
+            }
+        }
+    }
+}
+
+fn has_cpp_function_declarator(node: Node) -> bool {
+    match node.kind() {
+        "function_declarator" => true,
+        "pointer_declarator" | "init_declarator" | "array_declarator" => node
+            .child_by_field_name("declarator")
+            .is_some_and(has_cpp_function_declarator),
+        "reference_declarator" | "parenthesized_declarator" | "attributed_declarator" => {
+            let mut cur = node.walk();
+            let found = node.children(&mut cur).any(has_cpp_function_declarator);
+            found
+        }
+        _ => false,
+    }
+}
+
+fn extract_cpp_decl_name(node: Node, src: &[u8]) -> Option<(Option<String>, String)> {
+    match node.kind() {
+        "identifier" | "field_identifier" | "type_identifier" => {
+            let t = node_text(node, src).trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some((None, t.to_string()))
+            }
+        }
+        "destructor_name" => {
+            let t: String = node_text(node, src)
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            if t.is_empty() {
+                None
+            } else {
+                Some((None, t))
+            }
+        }
+        "operator_name" | "operator_cast" => {
+            let t = compact_cpp_ws(node_text(node, src));
+            if t.is_empty() {
+                None
+            } else {
+                Some((None, t))
+            }
+        }
+        "template_function" => node
+            .child_by_field_name("name")
+            .and_then(|n| extract_cpp_decl_name(n, src)),
+        "qualified_identifier" => {
+            let scope = node
+                .child_by_field_name("scope")
+                .map(|s| strip_cpp_template_args(node_text(s, src)))
+                .filter(|s| !s.is_empty());
+            let (inner_scope, short) = node
+                .child_by_field_name("name")
+                .and_then(|n| extract_cpp_decl_name(n, src))?;
+            let combined_scope = match (scope, inner_scope) {
+                (Some(a), Some(b)) => Some(format!("{a}::{b}")),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            Some((combined_scope, short))
+        }
+        "function_declarator" | "pointer_declarator" | "init_declarator" | "array_declarator" => {
+            node.child_by_field_name("declarator")
+                .and_then(|d| extract_cpp_decl_name(d, src))
+        }
+        "reference_declarator" | "parenthesized_declarator" | "attributed_declarator" => {
+            let mut cur = node.walk();
+            for ch in node.children(&mut cur) {
+                if matches!(
+                    ch.kind(),
+                    "&" | "&&" | "(" | ")" | "attribute_declaration" | "attribute_specifier"
+                ) {
+                    continue;
+                }
+                if let Some(res) = extract_cpp_decl_name(ch, src) {
+                    return Some(res);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_cpp_node(
+    node: Node,
+    outer: Node,
+    src: &[u8],
+    lines: &[&str],
+    prefix: &str,
+    owner_short: Option<&str>,
+    depth: usize,
+    items: &mut Vec<SymbolSpan>,
+) {
+    if depth > 24 {
+        return;
+    }
+    let qual_for = |name: &str| -> String {
+        if prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{prefix}::{name}")
+        }
+    };
+    let s0 = expand_leading_attrs(lines, outer.start_position().row);
+    let end_ln = end_line_1idx(outer);
+    let indent = line_indent(lines, s0);
+
+    match node.kind() {
+        "template_declaration" => {
+            let mut cur = node.walk();
+            for ch in node.children(&mut cur) {
+                if matches!(
+                    ch.kind(),
+                    "template_parameter_list" | "requires_clause" | "template" | ";"
+                ) {
+                    continue;
+                }
+                scan_cpp_node(ch, outer, src, lines, prefix, owner_short, depth + 1, items);
+            }
+        }
+        "namespace_definition" => {
+            let ns_name = node
+                .child_by_field_name("name")
+                .map(|n| clean_cpp_namespace_name(node_text(n, src)));
+            let next_prefix = if let Some(ref nm) = ns_name {
+                if !nm.is_empty() {
+                    let q = join_cpp_prefix_and_qual(prefix, nm);
+                    let short = nm.rsplit("::").next().unwrap_or(nm).to_string();
+                    items.push(SymbolSpan {
+                        qual: q.clone(),
+                        short,
+                        kind: "namespace".to_string(),
+                        start_line: s0 + 1,
+                        end_line: end_ln,
+                        indent_col: indent,
+                    });
+                    q
+                } else {
+                    prefix.to_string()
+                }
+            } else {
+                prefix.to_string()
+            };
+            if let Some(body) = node.child_by_field_name("body") {
+                scan_cpp_children(body, src, lines, &next_prefix, None, depth + 1, items);
+            }
+        }
+        "class_specifier" | "struct_specifier" | "union_specifier" => {
+            let Some(body) = node.child_by_field_name("body") else {
+                return;
+            };
+            let Some((t_qual, t_short)) = node
+                .child_by_field_name("name")
+                .and_then(|n| extract_cpp_type_name(n, src))
+            else {
+                return;
+            };
+            let kind = node.kind().trim_end_matches("_specifier").to_string();
+            let full_qual = join_cpp_prefix_and_qual(prefix, &t_qual);
+            items.push(SymbolSpan {
+                qual: full_qual.clone(),
+                short: t_short.clone(),
+                kind,
+                start_line: s0 + 1,
+                end_line: end_ln,
+                indent_col: indent,
+            });
+            let next_prefix = strip_cpp_template_args(&full_qual);
+            scan_cpp_children(
+                body,
+                src,
+                lines,
+                &next_prefix,
+                Some(&t_short),
+                depth + 1,
+                items,
+            );
+        }
+        "enum_specifier" => {
+            if node.child_by_field_name("body").is_none() {
+                return;
+            }
+            if let Some((e_qual, e_short)) = node
+                .child_by_field_name("name")
+                .and_then(|n| extract_cpp_type_name(n, src))
+            {
+                let full_qual = join_cpp_prefix_and_qual(prefix, &e_qual);
+                items.push(SymbolSpan {
+                    qual: full_qual,
+                    short: e_short,
+                    kind: "enum".to_string(),
+                    start_line: s0 + 1,
+                    end_line: end_ln,
+                    indent_col: indent,
+                });
+            }
+        }
+        "function_definition" => {
+            let parsed = node
+                .child_by_field_name("declarator")
+                .and_then(|d| extract_cpp_decl_name(d, src));
+            if let Some((opt_scope, short)) = parsed {
+                let qual = match &opt_scope {
+                    Some(sc) => join_cpp_prefix_and_qual(prefix, &format!("{sc}::{short}")),
+                    None => qual_for(&short),
+                };
+                let is_ctor = owner_short == Some(short.as_str())
+                    || opt_scope
+                        .as_deref()
+                        .and_then(|sc| sc.rsplit("::").next())
+                        .is_some_and(|sc_last| sc_last == short);
+                let kind = if short.starts_with('~') {
+                    "destructor"
+                } else if is_ctor {
+                    "constructor"
+                } else {
+                    "fn"
+                };
+                items.push(SymbolSpan {
+                    qual,
+                    short,
+                    kind: kind.to_string(),
+                    start_line: s0 + 1,
+                    end_line: end_ln,
+                    indent_col: indent,
+                });
+            }
+        }
+        "alias_declaration" => {
+            if let Some(nn) = node.child_by_field_name("name") {
+                let nm = node_text(nn, src).trim().to_string();
+                if !nm.is_empty() {
+                    items.push(SymbolSpan {
+                        qual: qual_for(&nm),
+                        short: nm,
+                        kind: "using".to_string(),
+                        start_line: s0 + 1,
+                        end_line: end_ln,
+                        indent_col: indent,
+                    });
+                }
+            }
+        }
+        "type_definition" => {
+            if let Some(decl) = node.child_by_field_name("declarator") {
+                let nm_opt = extract_cpp_decl_name(decl, src)
+                    .map(|(_, s)| s)
+                    .or_else(|| find_c_ident(decl, src).map(str::to_string));
+                if let Some(nm) = nm_opt {
+                    items.push(SymbolSpan {
+                        qual: qual_for(&nm),
+                        short: nm,
+                        kind: "typedef".to_string(),
+                        start_line: s0 + 1,
+                        end_line: end_ln,
+                        indent_col: indent,
+                    });
+                }
+            }
+        }
+        "concept_definition" => {
+            if let Some(nn) = node.child_by_field_name("name") {
+                let nm = node_text(nn, src).trim().to_string();
+                if !nm.is_empty() {
+                    items.push(SymbolSpan {
+                        qual: qual_for(&nm),
+                        short: nm,
+                        kind: "concept".to_string(),
+                        start_line: s0 + 1,
+                        end_line: end_ln,
+                        indent_col: indent,
+                    });
+                }
+            }
+        }
+        "declaration" | "field_declaration" => {
+            if let Some(tn) = node.child_by_field_name("type") {
+                if matches!(
+                    tn.kind(),
+                    "class_specifier" | "struct_specifier" | "union_specifier" | "enum_specifier"
+                ) && tn.child_by_field_name("body").is_some()
+                {
+                    scan_cpp_node(tn, outer, src, lines, prefix, owner_short, depth + 1, items);
+                }
+            }
+            if let Some(decl) = node.child_by_field_name("declarator") {
+                if has_cpp_function_declarator(decl) {
+                    if let Some((opt_scope, short)) = extract_cpp_decl_name(decl, src) {
+                        let qual = match &opt_scope {
+                            Some(sc) => join_cpp_prefix_and_qual(prefix, &format!("{sc}::{short}")),
+                            None => qual_for(&short),
+                        };
+                        items.push(SymbolSpan {
+                            qual,
+                            short,
+                            kind: "fn_decl".to_string(),
+                            start_line: s0 + 1,
+                            end_line: end_ln,
+                            indent_col: indent,
+                        });
+                    }
+                }
+            }
+        }
+        "friend_declaration" => {
+            let mut cur = node.walk();
+            for ch in node.children(&mut cur) {
+                if ch.kind() == "function_definition" {
+                    scan_cpp_node(ch, outer, src, lines, prefix, owner_short, depth + 1, items);
+                }
+            }
+        }
+        "preproc_ifdef"
+        | "preproc_if"
+        | "preproc_else"
+        | "preproc_elif"
+        | "preproc_elifdef"
+        | "linkage_specification"
+        | "export_declaration"
+        | "declaration_list"
+        | "field_declaration_list" => {
+            scan_cpp_children(node, src, lines, prefix, owner_short, depth + 1, items);
+        }
+        _ => {}
+    }
+}
+
+fn scan_cpp_children(
+    parent: Node,
+    src: &[u8],
+    lines: &[&str],
+    prefix: &str,
+    owner_short: Option<&str>,
+    depth: usize,
+    items: &mut Vec<SymbolSpan>,
+) {
+    if depth > 24 {
+        return;
+    }
+    let mut cur = parent.walk();
+    for ch in parent.children(&mut cur) {
+        scan_cpp_node(ch, ch, src, lines, prefix, owner_short, depth, items);
     }
 }
 
@@ -929,9 +1606,17 @@ pub fn scan_symbols(source: &str, ext: &str) -> Vec<SymbolSpan> {
     let Some(lang) = language_for_ext(&ext_l) else {
         return Vec::new();
     };
+    let parse_buf: std::borrow::Cow<'_, [u8]> = if (is_cpp_ext(&ext_l)
+        || matches!(ext_l.as_str(), "c" | "h"))
+        && source.contains("__has_include")
+    {
+        std::borrow::Cow::Owned(normalize_cpp_has_include_for_check(source.as_bytes()))
+    } else {
+        std::borrow::Cow::Borrowed(source.as_bytes())
+    };
     let mut parser = Parser::new();
     let _ = parser.set_language(&lang);
-    let Some(tree) = parser.parse(source, None) else {
+    let Some(tree) = parser.parse(parse_buf.as_ref(), None) else {
         return Vec::new();
     };
     let src = source.as_bytes();
@@ -1182,7 +1867,32 @@ pub fn scan_symbols(source: &str, ext: &str) -> Vec<SymbolSpan> {
         "sol" => {
             scan_solidity_items(root, src, &lines, &mut items);
         }
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" | "tpp" => {
+            scan_cpp_children(root, src, &lines, "", None, 0, &mut items);
+        }
         "c" | "h" => {
+            if ext_l == "h" && (root.has_error() || source.contains("__cplusplus")) {
+                let mut cpp_parser = Parser::new();
+                if cpp_parser
+                    .set_language(&tree_sitter_cpp::LANGUAGE.into())
+                    .is_ok()
+                {
+                    if let Some(cpp_tree) = cpp_parser.parse(parse_buf.as_ref(), None) {
+                        if !cpp_tree.root_node().has_error() {
+                            scan_cpp_children(
+                                cpp_tree.root_node(),
+                                src,
+                                &lines,
+                                "",
+                                None,
+                                0,
+                                &mut items,
+                            );
+                            return items;
+                        }
+                    }
+                }
+            }
             let mut cur = root.walk();
             for child in root.children(&mut cur) {
                 let s0 = child.start_position().row;
@@ -1239,10 +1949,16 @@ pub fn scan_symbols(source: &str, ext: &str) -> Vec<SymbolSpan> {
     items
 }
 
-pub fn find_symbol_span(source: &str, ext: &str, symbol: &str) -> Option<SymbolSpan> {
-    let items = scan_symbols(source, ext);
-    if let Some(exact) = items.iter().find(|it| it.qual == symbol) {
-        return Some(exact.clone());
+fn pick_symbol_match(items: &[SymbolSpan], symbol: &str) -> Option<SymbolSpan> {
+    let exact_hits: Vec<&SymbolSpan> = items.iter().filter(|it| it.qual == symbol).collect();
+    if exact_hits.len() == 1 {
+        return Some(exact_hits[0].clone());
+    }
+    if exact_hits.len() > 1 {
+        if let Some(concrete) = exact_hits.iter().find(|it| !it.kind.ends_with("_decl")) {
+            return Some((*concrete).clone());
+        }
+        return Some(exact_hits[0].clone());
     }
     let suffix = format!("::{symbol}");
     let suffix_hits: Vec<&SymbolSpan> = items
@@ -1251,6 +1967,22 @@ pub fn find_symbol_span(source: &str, ext: &str, symbol: &str) -> Option<SymbolS
         .collect();
     if suffix_hits.len() == 1 {
         return Some(suffix_hits[0].clone());
+    }
+    if suffix_hits.len() > 1 {
+        let concrete_hits: Vec<&SymbolSpan> = suffix_hits
+            .into_iter()
+            .filter(|it| !it.kind.ends_with("_decl"))
+            .collect();
+        if concrete_hits.len() == 1 {
+            return Some(concrete_hits[0].clone());
+        }
+        let non_ctor_hits: Vec<&SymbolSpan> = concrete_hits
+            .into_iter()
+            .filter(|it| it.kind != "constructor")
+            .collect();
+        if non_ctor_hits.len() == 1 {
+            return Some(non_ctor_hits[0].clone());
+        }
     }
     let short_hits: Vec<&SymbolSpan> = items.iter().filter(|it| it.short == symbol).collect();
     if short_hits.len() == 1 {
@@ -1264,6 +1996,26 @@ pub fn find_symbol_span(source: &str, ext: &str, symbol: &str) -> Option<SymbolS
         if concrete_hits.len() == 1 {
             return Some(concrete_hits[0].clone());
         }
+        let non_ctor_hits: Vec<&SymbolSpan> = concrete_hits
+            .into_iter()
+            .filter(|it| it.kind != "constructor")
+            .collect();
+        if non_ctor_hits.len() == 1 {
+            return Some(non_ctor_hits[0].clone());
+        }
+    }
+    None
+}
+
+pub fn find_symbol_span(source: &str, ext: &str, symbol: &str) -> Option<SymbolSpan> {
+    let items = scan_symbols(source, ext);
+    if let Some(hit) = pick_symbol_match(&items, symbol) {
+        return Some(hit);
+    }
+    let ext_clean = ext.trim_start_matches('.');
+    if (is_cpp_ext(ext_clean) || ext_clean.eq_ignore_ascii_case("h")) && symbol.contains('.') {
+        let alt = symbol.replace('.', "::");
+        return pick_symbol_match(&items, &alt);
     }
     None
 }
@@ -2163,20 +2915,13 @@ fn merge_byte_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
 }
 
 /// Returns sorted, non-overlapping UTF-8 byte ranges for comments and string literals
-/// across Python, Vyper, TypeScript/TSX, JavaScript, Go, Rust, C, and Solidity.
+/// across Python, Vyper, TypeScript/TSX, JavaScript, Go, Rust, C, C++, and Solidity.
 pub fn collect_non_code_ranges(source: &str, ext: &str) -> Vec<(usize, usize)> {
     let ext_l = ext.trim_start_matches('.').to_ascii_lowercase();
     if is_vyper_ext(&ext_l) {
         return collect_vyper_non_code_ranges(source);
     }
-    let Some(lang) = language_for_ext(&ext_l) else {
-        return Vec::new();
-    };
-    let mut parser = Parser::new();
-    if parser.set_language(&lang).is_err() {
-        return Vec::new();
-    }
-    let Some(tree) = parser.parse(source, None) else {
+    let Some(tree) = parse_source_tree(source, &ext_l) else {
         return Vec::new();
     };
     let mut ranges = Vec::new();
@@ -2344,6 +3089,35 @@ pub fn collect_test_block_ranges(source: &str, ext: &str) -> Vec<(usize, usize)>
                     }
                 }
                 _ => {}
+            }
+            let mut cur = node.walk();
+            for ch in node.children(&mut cur) {
+                stack.push(ch);
+            }
+        }
+    } else if is_cpp_ext(&ext_low) {
+        while let Some(node) = stack.pop() {
+            if node.kind() == "function_definition" {
+                let is_test = node
+                    .child_by_field_name("declarator")
+                    .and_then(|d| extract_cpp_decl_name(d, src))
+                    .is_some_and(|(_, nm)| {
+                        matches!(
+                            nm.as_str(),
+                            "TEST"
+                                | "TEST_F"
+                                | "TEST_P"
+                                | "TYPED_TEST"
+                                | "TYPED_TEST_P"
+                                | "TEST_CASE"
+                                | "SCENARIO"
+                                | "BOOST_AUTO_TEST_CASE"
+                        ) || nm.starts_with("test_")
+                    });
+                if is_test {
+                    ranges.push((node.start_byte(), node.end_byte()));
+                    continue;
+                }
             }
             let mut cur = node.walk();
             for ch in node.children(&mut cur) {
@@ -2932,5 +3706,244 @@ def deploy(bp: address) -> address:
             "`after_raw` following `r\"a\\\"#b\"` must not be swallowed into a comment range"
         );
         assert!(verify_syntax("bad: String[8] = r\"a\\\"\n", "vy").is_err());
+    }
+
+    #[test]
+    fn scans_cpp20_templates_namespaces_out_of_line_methods_headers_and_non_code() {
+        let hpp = r#"#ifndef VQCC_OPTIMIZER_HPP
+#define VQCC_OPTIMIZER_HPP
+
+#include <cstdint>
+#include <vector>
+
+namespace vqcc::gf2 {
+
+template <typename T>
+concept Additive = requires(T a, T b) { a + b; };
+
+using GateId = std::uint32_t;
+typedef unsigned long long BitMask;
+
+enum class GateKind { X, CX, CCX };
+
+struct Metrics {
+    int toffoli_count;
+};
+
+template <typename T>
+class BaseCircuit {
+public:
+    virtual ~BaseCircuit() = default;
+    virtual T evaluate(GateId id) const = 0;
+};
+
+template <typename T>
+class TowerOptimizer : public BaseCircuit<T> {
+public:
+    TowerOptimizer(int depth) : depth_(depth) {}
+    ~TowerOptimizer() override {}
+    [[nodiscard]]
+    T evaluate(GateId id) const override {
+        const char* raw_trap = R"raw(class FakeInRaw { void ghost() {} };)raw";
+        return static_cast<T>(id + depth_ + (raw_trap != nullptr ? 0 : 1));
+    }
+    int prune(int limit);
+private:
+    int depth_;
+};
+
+template <typename T>
+int TowerOptimizer<T>::prune(int limit) {
+    return limit > depth_ ? depth_ : limit;
+}
+
+TEST_F(TowerTest, VerifiesDepth) {
+    int ok = 1;
+    (void)ok;
+}
+
+} // namespace vqcc::gf2
+
+#endif
+"#;
+        for ext in ["cpp", "cc", "cxx", "hpp", "hh", "hxx", "ipp", "tpp"] {
+            assert!(
+                language_for_ext(ext).is_some(),
+                "expected tree-sitter-cpp for .{ext}"
+            );
+        }
+        assert!(
+            verify_syntax(hpp, "hpp").is_ok(),
+            "{:?}",
+            verify_syntax(hpp, "hpp")
+        );
+        assert!(verify_syntax("class Broken { int x( ; };", "cpp").is_err());
+
+        let syms = scan_symbols(hpp, "hpp");
+        let quals: Vec<(&str, &str)> = syms
+            .iter()
+            .map(|s| (s.kind.as_str(), s.qual.as_str()))
+            .collect();
+        assert!(
+            quals.contains(&("namespace", "vqcc::gf2")),
+            "missing nested namespace: {quals:?}"
+        );
+        assert!(
+            quals.contains(&("concept", "vqcc::gf2::Additive")),
+            "missing C++20 concept: {quals:?}"
+        );
+        assert!(
+            quals.contains(&("using", "vqcc::gf2::GateId")),
+            "missing using alias: {quals:?}"
+        );
+        assert!(
+            quals.contains(&("typedef", "vqcc::gf2::BitMask")),
+            "missing typedef: {quals:?}"
+        );
+        assert!(
+            quals.contains(&("enum", "vqcc::gf2::GateKind")),
+            "missing enum class: {quals:?}"
+        );
+        assert!(
+            quals.contains(&("struct", "vqcc::gf2::Metrics")),
+            "missing struct: {quals:?}"
+        );
+        assert!(
+            quals.contains(&("class", "vqcc::gf2::TowerOptimizer")),
+            "missing template class: {quals:?}"
+        );
+        assert!(
+            quals.contains(&("constructor", "vqcc::gf2::TowerOptimizer::TowerOptimizer")),
+            "missing constructor: {quals:?}"
+        );
+        assert!(
+            quals.contains(&("destructor", "vqcc::gf2::TowerOptimizer::~TowerOptimizer")),
+            "missing destructor: {quals:?}"
+        );
+        assert!(
+            quals.contains(&("fn", "vqcc::gf2::TowerOptimizer::evaluate")),
+            "missing in-class method: {quals:?}"
+        );
+        assert!(
+            quals.contains(&("fn_decl", "vqcc::gf2::TowerOptimizer::prune")),
+            "missing header method decl: {quals:?}"
+        );
+        assert!(
+            quals
+                .iter()
+                .filter(|&&(k, q)| k == "fn" && q == "vqcc::gf2::TowerOptimizer::prune")
+                .count()
+                == 1,
+            "missing namespace-qualified out-of-line template method def: {quals:?}"
+        );
+        assert!(
+            !quals.iter().any(|(_, q)| q.contains("FakeInRaw")),
+            "raw string literal must never emit symbols: {quals:?}"
+        );
+
+        // Template span starts on `template <typename T>` line
+        let cls_span = find_symbol_span(hpp, "hpp", "TowerOptimizer").unwrap();
+        let cls_first = hpp.lines().nth(cls_span.start_line - 1).unwrap().trim();
+        assert!(
+            cls_first.starts_with("template <typename T>"),
+            "template class span must start at template header, got `{cls_first}`"
+        );
+
+        // Concrete out-of-line definition wins over header declaration on bare `prune`,
+        // while qualified/dot lookup resolves cleanly.
+        let prune_concrete = find_symbol_span(hpp, "hpp", "prune").unwrap();
+        assert_eq!(prune_concrete.kind, "fn");
+        assert_eq!(prune_concrete.qual, "vqcc::gf2::TowerOptimizer::prune");
+        let prune_full = find_symbol_span(hpp, "hpp", "vqcc::gf2::TowerOptimizer::prune").unwrap();
+        assert_eq!(prune_full.kind, "fn");
+        assert_eq!(prune_full.start_line, prune_concrete.start_line);
+        assert_eq!(
+            find_symbol_span(hpp, "hpp", "TowerOptimizer.evaluate")
+                .unwrap()
+                .qual,
+            "vqcc::gf2::TowerOptimizer::evaluate"
+        );
+
+        // Attribute line `[[nodiscard]]` is included in method span
+        let eval_span = find_symbol_span(hpp, "hpp", "TowerOptimizer::evaluate").unwrap();
+        let eval_first = hpp.lines().nth(eval_span.start_line - 1).unwrap().trim();
+        assert_eq!(eval_first, "[[nodiscard]]");
+
+        // Raw string literal is covered as non-code, and TEST_F is covered as test block
+        let nc = collect_non_code_ranges(hpp, "hpp");
+        let fake_off = hpp.find("FakeInRaw").unwrap();
+        assert!(range_is_covered(&nc, fake_off, fake_off + 9));
+        let tb = collect_test_block_ranges(hpp, "hpp");
+        let test_off = hpp.find("VerifiesDepth").unwrap();
+        assert!(range_is_covered(&tb, test_off, test_off + 13));
+
+        // Regression: UTF-8 multi-byte comment on `#if __has_include(...)` line, `namespace a::inline b`,
+        // parenthesized template expression `Box<(N > 0)>::eval`, and `.h` C++ / `__cplusplus` headers
+        let edge_h = "#if __has_include(\"café_opt.hpp\") // café résumé\n#endif\n#ifdef __cplusplus\nnamespace api::inline v2 {\ntemplate <int N>\nstruct Box { int eval(); };\ntemplate <int N>\nint Box<(N > 0 ? N : 1)>::eval() { return N; }\n}\n#endif\n";
+        assert!(
+            verify_syntax(edge_h, "h").is_ok(),
+            "{:?}",
+            verify_syntax(edge_h, "h")
+        );
+        let h_syms = scan_symbols(edge_h, "h");
+        let h_quals: Vec<(&str, &str)> = h_syms
+            .iter()
+            .map(|s| (s.kind.as_str(), s.qual.as_str()))
+            .collect();
+        assert!(
+            h_quals.contains(&("namespace", "api::v2")),
+            "expected inline namespace normalization in .h: {h_quals:?}"
+        );
+        assert!(
+            h_quals
+                .iter()
+                .filter(|&&(k, q)| k == "fn" && q == "api::v2::Box::eval")
+                .count()
+                == 1,
+            "expected parenthesized template scope Box<(N > 0 ? N : 1)>::eval -> api::v2::Box::eval: {h_quals:?}"
+        );
+    }
+
+    #[test]
+    fn cpp_has_include_byte_normalizer_preserves_token_boundaries_utf8_and_unclosed_parens() {
+        // 1. Adjacent token boundaries + multi-byte UTF-8 + quoted `)` inside header name
+        let src = "#  if 1&&__has_include   (\"café_(v2).hpp\")&&defined(OK) // résumé 🚀\nint ok = 1;\n#endif\n";
+        let norm = normalize_cpp_has_include_for_check(src.as_bytes());
+        assert_eq!(
+            norm.len(),
+            src.len(),
+            "byte length must be preserved so AST error columns remain exact"
+        );
+        let norm_s = std::str::from_utf8(&norm).expect("valid utf-8 output");
+        assert!(
+            norm_s.contains("1&& 1 ") && norm_s.contains(" &&defined(OK) // résumé 🚀"),
+            "must preserve whitespace boundaries around substituted `1` and trailing UTF-8: `{norm_s}`"
+        );
+        assert!(
+            verify_syntax(src, "cpp").is_ok(),
+            "valid adjacent __has_include expression must pass verify_syntax: {:?}",
+            verify_syntax(src, "cpp")
+        );
+
+        // 2. Pure raw non-UTF-8 bytes outside `__has_include` pass through untouched without UTF-8 panic/fallback
+        let mut raw_bytes = b"#elif __has_include(<sys/epoll.h>) // ".to_vec();
+        raw_bytes.extend_from_slice(&[0xFF, 0xFE, b'\n']);
+        let raw_norm = normalize_cpp_has_include_for_check(&raw_bytes);
+        assert_eq!(raw_norm.len(), raw_bytes.len());
+        assert!(raw_norm.starts_with(b"#elif  1 "));
+        assert!(raw_norm.ends_with(&[0xFF, 0xFE, b'\n']));
+
+        // 3. Unclosed parenthesis before newline must NOT substitute `1` or drop unbalanced tokens
+        let unclosed = "#if __has_include(\"missing_paren.hpp\"\nint x = 1;\n#endif\n";
+        let unclosed_norm = normalize_cpp_has_include_for_check(unclosed.as_bytes());
+        assert_eq!(
+            unclosed_norm,
+            unclosed.as_bytes(),
+            "unclosed __has_include( must remain unchanged so syntax check catches the error"
+        );
+        assert!(
+            verify_syntax(unclosed, "cpp").is_err(),
+            "unclosed __has_include( must fail verify_syntax"
+        );
     }
 }

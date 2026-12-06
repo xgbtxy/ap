@@ -140,6 +140,9 @@ fn parser_for_ext(ext: &str) -> Option<Parser> {
         "go" => tree_sitter_go::LANGUAGE.into(),
         "rs" => tree_sitter_rust::LANGUAGE.into(),
         "c" | "h" => tree_sitter_c::LANGUAGE.into(),
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" | "tpp" => {
+            tree_sitter_cpp::LANGUAGE.into()
+        }
         "sol" => tree_sitter_solidity::LANGUAGE.into(),
         _ => return None,
     };
@@ -163,13 +166,55 @@ fn node_name(node: Node, src: &[u8]) -> Option<String> {
         }
         return Some("fallback".to_string());
     }
+    if node.kind() == "template_function" {
+        if let Some(n) = node.child_by_field_name("name") {
+            return node_name(n, src);
+        }
+    }
+    if matches!(
+        node.kind(),
+        "identifier"
+            | "field_identifier"
+            | "type_identifier"
+            | "destructor_name"
+            | "operator_name"
+            | "operator_cast"
+            | "qualified_identifier"
+    ) {
+        if let Ok(s) = node.utf8_text(src) {
+            let t = s.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
     if let Some(n) = node.child_by_field_name("name") {
         if let Ok(s) = n.utf8_text(src) {
-            return Some(s.trim().to_string());
+            let t = s.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
         }
     }
     if let Some(d) = node.child_by_field_name("declarator") {
-        return node_name(d, src).or_else(|| d.utf8_text(src).ok().map(str::to_string));
+        return node_name(d, src);
+    }
+    if matches!(
+        node.kind(),
+        "reference_declarator" | "parenthesized_declarator" | "attributed_declarator"
+    ) {
+        let mut cur = node.walk();
+        for ch in node.children(&mut cur) {
+            if matches!(
+                ch.kind(),
+                "&" | "&&" | "(" | ")" | "attribute_declaration" | "attribute_specifier"
+            ) {
+                continue;
+            }
+            if let Some(nm) = node_name(ch, src) {
+                return Some(nm);
+            }
+        }
     }
     None
 }
@@ -234,10 +279,14 @@ fn extract_units_from_tree(
     let skip_stub_vy = is_vyper_stub_fn(node, src, &rel_low);
     if is_fn && !skip_bodyless_sol && !skip_stub_vy {
         if let Some(name) = node_name(node, src.as_bytes()) {
-            let outer = node
-                .parent()
-                .filter(|p| p.kind() == "decorated_definition")
-                .unwrap_or(node);
+            let mut outer = node;
+            while let Some(p) = outer.parent() {
+                if matches!(p.kind(), "decorated_definition" | "template_declaration") {
+                    outer = p;
+                } else {
+                    break;
+                }
+            }
             let s_line = outer.start_position().row + 1;
             let e_line = (outer.end_position().row + 1).min(src_lines.len());
             if e_line >= s_line {

@@ -575,7 +575,7 @@ fn mcp_tools_schema() -> Value {
     let mut extra = vec![
         json!({
             "name": "ap_rename",
-            "description": "Tree-sitter AST-exact workspace symbol rename (`old_name`+`new_name`) OR structural AST pattern codemod/rewrite (`pattern`+`replacement`, supporting `$VAR` and `$$$ARGS`, across Py/TS/TSX/JS/Go/Rust/C/Solidity/Vyper). Never touches comments or strings, validates 100% syntax before writing, records an `ap_undo` checkpoint, and supports `dry_run` + `run_tests` rollback.",
+            "description": "Tree-sitter AST-exact workspace symbol rename (`old_name`+`new_name`) OR structural AST pattern codemod/rewrite (`pattern`+`replacement`, supporting `$VAR` and `$$$ARGS`, across Py/TS/TSX/JS/Go/Rust/C/C++/Solidity/Vyper). Never touches comments or strings, validates 100% syntax before writing, records an `ap_undo` checkpoint, and supports `dry_run` + `run_tests` rollback.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

@@ -96,6 +96,14 @@ fn is_source_ext(ext: &str) -> bool {
             | "go"
             | "c"
             | "h"
+            | "cpp"
+            | "cc"
+            | "cxx"
+            | "hpp"
+            | "hh"
+            | "hxx"
+            | "ipp"
+            | "tpp"
             | "sol"
             | "vy"
             | "vyi"
@@ -801,18 +809,114 @@ fn collect_file_edges(
                 }
             }
         }
-        "c" | "h" => {
-            for cap in re.c_inc.captures_iter(text) {
-                let inc = cap[1].trim();
-                let hit = norm_rel_join(dir, inc)
-                    .filter(|p| known.contains(p))
-                    .or_else(|| known.contains(inc).then(|| inc.to_string()))
-                    .or_else(|| {
-                        let inc_p = format!("include/{inc}");
-                        known.contains(&inc_p).then_some(inc_p)
-                    });
+        "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" | "tpp" => {
+            let mut inc_specs: Vec<(String, bool)> = Vec::new();
+            let mut parser = Parser::new();
+            let lang = if crate::is_cpp_ext(ext) {
+                tree_sitter_cpp::LANGUAGE.into()
+            } else {
+                tree_sitter_c::LANGUAGE.into()
+            };
+            if parser.set_language(&lang).is_ok() {
+                if let Some(tree) = parser.parse(text, None) {
+                    let src = text.as_bytes();
+                    let mut stack = vec![tree.root_node()];
+                    while let Some(node) = stack.pop() {
+                        if node.kind() == "preproc_include" {
+                            if let Some(pn) = node.child_by_field_name("path") {
+                                if let Ok(raw) = pn.utf8_text(src) {
+                                    let trimmed = raw.trim();
+                                    if pn.kind() == "string_literal" {
+                                        let inc = trimmed.trim_matches('"').trim();
+                                        if !inc.is_empty() {
+                                            inc_specs.push((inc.to_string(), false));
+                                        }
+                                    } else if pn.kind() == "system_lib_string" {
+                                        let inc = trimmed
+                                            .trim_start_matches('<')
+                                            .trim_end_matches('>')
+                                            .trim();
+                                        if !inc.is_empty() {
+                                            inc_specs.push((inc.to_string(), true));
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        let mut cur = node.walk();
+                        let children: Vec<_> = node.children(&mut cur).collect();
+                        for ch in children.into_iter().rev() {
+                            stack.push(ch);
+                        }
+                    }
+                }
+            } else {
+                for cap in re.c_inc.captures_iter(text) {
+                    inc_specs.push((cap[1].trim().to_string(), false));
+                }
+            }
+            for (inc, is_angle) in inc_specs {
+                if inc.is_empty()
+                    || inc.contains('\0')
+                    || inc.contains(':')
+                    || inc.starts_with('/')
+                    || inc.starts_with('\\')
+                {
+                    continue;
+                }
+                let clean = inc.replace('\\', "/");
+                let clean_rel = clean.trim_start_matches("./");
+                let is_non_parent_rel = !clean.starts_with("../") && !clean_rel.contains("..");
+                let mut hit = norm_rel_join(dir, &clean).filter(|p| known.contains(p));
+                if hit.is_none() && is_non_parent_rel {
+                    hit = known
+                        .contains(clean_rel)
+                        .then(|| clean_rel.to_string())
+                        .or_else(|| {
+                            let inc_p = format!("include/{clean_rel}");
+                            known.contains(&inc_p).then_some(inc_p)
+                        })
+                        .or_else(|| {
+                            let src_p = format!("src/{clean_rel}");
+                            known.contains(&src_p).then_some(src_p)
+                        });
+                }
+                if hit.is_none() && is_non_parent_rel && !dir.is_empty() {
+                    let mut anc = dir;
+                    while !anc.is_empty() {
+                        let next_anc = parent_rel(anc);
+                        if next_anc == anc {
+                            break;
+                        }
+                        let p1 = if next_anc.is_empty() {
+                            clean_rel.to_string()
+                        } else {
+                            format!("{next_anc}/{clean_rel}")
+                        };
+                        let p2 = if next_anc.is_empty() {
+                            format!("include/{clean_rel}")
+                        } else {
+                            format!("{next_anc}/include/{clean_rel}")
+                        };
+                        if known.contains(&p1) {
+                            hit = Some(p1);
+                            break;
+                        }
+                        if known.contains(&p2) {
+                            hit = Some(p2);
+                            break;
+                        }
+                        anc = next_anc;
+                    }
+                }
                 if let Some(t) = hit {
-                    push_edge(t, format!("#include \"{inc}\""));
+                    let via = if is_angle {
+                        format!("#include <{inc}>")
+                    } else {
+                        format!("#include \"{inc}\"")
+                    };
+                    push_edge(t, via);
                 }
             }
         }
@@ -1027,6 +1131,10 @@ fn is_test_or_entry_rel(rel: &str) -> bool {
     fname.starts_with("test_")
         || fname.ends_with("_test.go")
         || fname.ends_with("_test.py")
+        || fname.ends_with("_test.cpp")
+        || fname.ends_with("_test.cc")
+        || fname.ends_with("_test.cxx")
+        || fname.ends_with("_test.c")
         || fname.ends_with(".t.sol")
         || fname.ends_with(".s.sol")
         || fname.ends_with(".t.vy")

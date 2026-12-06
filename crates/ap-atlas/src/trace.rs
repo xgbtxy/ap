@@ -197,7 +197,10 @@ fn parser_for_ext(ext: &str) -> Option<Parser> {
         "go" => tree_sitter_go::LANGUAGE.into(),
         "rs" => tree_sitter_rust::LANGUAGE.into(),
         "sol" => tree_sitter_solidity::LANGUAGE.into(),
-        "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => tree_sitter_c::LANGUAGE.into(),
+        "c" | "h" => tree_sitter_c::LANGUAGE.into(),
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" | "tpp" => {
+            tree_sitter_cpp::LANGUAGE.into()
+        }
         _ => return None,
     };
     p.set_language(&lang).ok()?;
@@ -333,6 +336,28 @@ fn node_name(node: Node, src: &[u8]) -> Option<String> {
         }
         return Some("fallback".to_string());
     }
+    if node.kind() == "template_function" {
+        if let Some(n) = node.child_by_field_name("name") {
+            return node_name(n, src);
+        }
+    }
+    if matches!(
+        node.kind(),
+        "identifier"
+            | "field_identifier"
+            | "type_identifier"
+            | "destructor_name"
+            | "operator_name"
+            | "operator_cast"
+            | "qualified_identifier"
+    ) {
+        if let Ok(s) = node.utf8_text(src) {
+            let cleaned = clean_fn_name(s);
+            if !cleaned.is_empty() {
+                return Some(cleaned);
+            }
+        }
+    }
     if let Some(n) = node.child_by_field_name("name") {
         if let Ok(s) = n.utf8_text(src) {
             let cleaned = clean_fn_name(s);
@@ -342,13 +367,41 @@ fn node_name(node: Node, src: &[u8]) -> Option<String> {
         }
     }
     if let Some(d) = node.child_by_field_name("declarator") {
-        return node_name(d, src).or_else(|| d.utf8_text(src).ok().map(clean_fn_name));
+        return node_name(d, src);
+    }
+    if matches!(
+        node.kind(),
+        "reference_declarator" | "parenthesized_declarator" | "attributed_declarator"
+    ) {
+        let mut cur = node.walk();
+        for ch in node.children(&mut cur) {
+            if matches!(
+                ch.kind(),
+                "&" | "&&" | "(" | ")" | "attribute_declaration" | "attribute_specifier"
+            ) {
+                continue;
+            }
+            if let Some(nm) = node_name(ch, src) {
+                return Some(nm);
+            }
+        }
     }
     None
 }
 
 fn collect_param_idents_ordered(node: Node, src: &[u8], out: &mut Vec<String>) {
     let k = node.kind();
+    if matches!(
+        k,
+        "parameter_declaration"
+            | "optional_parameter_declaration"
+            | "variadic_parameter_declaration"
+    ) {
+        if let Some(decl) = node.child_by_field_name("declarator") {
+            collect_param_idents_ordered(decl, src, out);
+        }
+        return;
+    }
     if k.contains("type") && k != "typed_parameter" && k != "typed_default_parameter" {
         return;
     }
@@ -383,11 +436,36 @@ fn find_param_names(fn_node: Node, src: &[u8]) -> Vec<String> {
         }
     }
     if params.is_empty() {
-        if let Some(decl) = fn_node.child_by_field_name("declarator") {
+        let mut cur_decl = fn_node.child_by_field_name("declarator");
+        let mut depth = 0usize;
+        while let Some(decl) = cur_decl {
+            depth += 1;
+            if depth > 8 {
+                break;
+            }
             for field in ["parameters", "parameter_list"] {
                 if let Some(pn) = decl.child_by_field_name(field) {
                     collect_param_idents_ordered(pn, src, &mut params);
                 }
+            }
+            if !params.is_empty() {
+                break;
+            }
+            if let Some(next) = decl.child_by_field_name("declarator") {
+                cur_decl = Some(next);
+            } else if matches!(
+                decl.kind(),
+                "reference_declarator" | "parenthesized_declarator" | "attributed_declarator"
+            ) {
+                let mut walk = decl.walk();
+                cur_decl = decl.children(&mut walk).find(|ch| {
+                    !matches!(
+                        ch.kind(),
+                        "&" | "&&" | "(" | ")" | "attribute_declaration" | "attribute_specifier"
+                    )
+                });
+            } else {
+                break;
             }
         }
     }
@@ -1163,7 +1241,7 @@ pub(crate) fn lookup_call_taint_with_summary(
 fn is_cpp_ext(ext: &str) -> bool {
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx"
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" | "tpp"
     )
 }
 

@@ -85,6 +85,7 @@ fn is_renameable_ident_kind(kind: &str) -> bool {
             | "shorthand_property_identifier_pattern"
             | "package_identifier"
             | "statement_identifier"
+            | "namespace_identifier"
             | "enum_value"
     )
 }

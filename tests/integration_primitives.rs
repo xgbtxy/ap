@@ -7667,7 +7667,8 @@ fn test_v247_elf_macho_tar_cpp_symbol_search_ctx_and_har_routes() {
     assert!(cpp_sym.status.success());
     let cpp_sym_s = String::from_utf8_lossy(&cpp_sym.stdout);
     assert!(
-        cpp_sym_s.contains("fn MyHandler::HandleReq [L2-L10]") && cpp_sym_s.contains("return 1;"),
+        cpp_sym_s.contains("fn Api::MyHandler::HandleReq [L2-L10]")
+            && cpp_sym_s.contains("return 1;"),
         "{cpp_sym_s}"
     );
 

@@ -54,13 +54,20 @@ fn expand_kind_alias(raw: &str) -> Vec<&'static str> {
         "class" | "struct" | "type" => vec![
             "class_definition",
             "class_declaration",
+            "class_specifier",
             "struct_item",
+            "struct_specifier",
+            "union_specifier",
             "enum_item",
+            "enum_specifier",
             "trait_item",
             "interface_declaration",
             "type_spec",
             "type_alias_declaration",
+            "alias_declaration",
+            "type_definition",
             "type_item",
+            "concept_definition",
             "contract_declaration",
             "abstract_contract_declaration",
             "library_declaration",
@@ -68,6 +75,16 @@ fn expand_kind_alias(raw: &str) -> Vec<&'static str> {
             "enum_declaration",
             "flag_declaration",
             "user_defined_type_definition",
+        ],
+        "namespace" | "namespaces" => vec!["namespace_definition", "namespace_alias_definition"],
+        "template" | "templates" => vec!["template_declaration"],
+        "concept" | "concepts" => vec!["concept_definition"],
+        "include" | "includes" => vec!["preproc_include"],
+        "lambda" | "lambdas" => vec![
+            "lambda_expression",
+            "arrow_function",
+            "closure_expression",
+            "lambda",
         ],
         "interface" | "interfaces" => vec!["interface_declaration"],
         "enum" | "enums" => vec!["enum_declaration", "enum_specifier", "enum_item"],
@@ -101,10 +118,12 @@ fn expand_kind_alias(raw: &str) -> Vec<&'static str> {
         "if" => vec!["if_statement", "if_expression", "yul_if_statement"],
         "loop" | "for" | "while" => vec![
             "for_statement",
+            "for_range_loop",
             "for_expression",
             "while_statement",
             "while_expression",
             "do_while_statement",
+            "do_statement",
             "loop_expression",
             "yul_for_statement",
         ],
@@ -906,6 +925,66 @@ def emit_all(log: bool, ok: bool) -> bool:
             ev_kinds,
             vec!["event_definition", "emit_statement", "emit_statement"],
             "expected event_definition + 2 emit_statement hits: {ev_hits:?}"
+        );
+    }
+
+    #[test]
+    fn cpp_ast_search_matches_class_struct_namespace_fn_call_and_patterns() {
+        let cpp = r#"#include "optimizer.hpp"
+namespace quant::core {
+struct Gate { int target; };
+template <typename T>
+class Kernel {
+public:
+    T* cast_ptr(void* raw) {
+        // reinterpret_cast<int*>(raw) inside comment must not match
+        const char* s = R"(reinterpret_cast<int*>(raw))";
+        (void)s;
+        return reinterpret_cast<T*>(raw);
+    }
+    int run(int x) {
+        return compute(x, 42);
+    }
+};
+}
+"#;
+        let ns_hits =
+            search_ast_source(cpp, "cpp", &AstQuery::parse("kind:namespace").unwrap(), 10);
+        assert_eq!(ns_hits.len(), 1, "{ns_hits:?}");
+        assert_eq!(ns_hits[0].kind, "namespace_definition");
+
+        let cls_hits = search_ast_source(cpp, "cpp", &AstQuery::parse("kind:class").unwrap(), 10);
+        let cls_kinds: Vec<&str> = cls_hits.iter().map(|h| h.kind.as_str()).collect();
+        assert!(
+            cls_kinds.contains(&"struct_specifier") && cls_kinds.contains(&"class_specifier"),
+            "expected struct_specifier + class_specifier: {cls_hits:?}"
+        );
+
+        let fn_hits = search_ast_source(cpp, "cpp", &AstQuery::parse("kind:fn").unwrap(), 10);
+        assert_eq!(fn_hits.len(), 2, "{fn_hits:?}");
+
+        let inc_hits = search_ast_source(cpp, "cpp", &AstQuery::parse("kind:include").unwrap(), 10);
+        assert_eq!(inc_hits.len(), 1, "{inc_hits:?}");
+
+        let call_hits = search_ast_source(
+            cpp,
+            "cpp",
+            &AstQuery::parse("compute($A, $$$)").unwrap(),
+            10,
+        );
+        assert_eq!(call_hits.len(), 1, "{call_hits:?}");
+        assert!(call_hits[0].scope.contains("run"), "{call_hits:?}");
+
+        let cast_hits = search_ast_source(
+            cpp,
+            "cpp",
+            &AstQuery::parse("reinterpret_cast<$T>($X)").unwrap(),
+            10,
+        );
+        assert_eq!(
+            cast_hits.len(),
+            1,
+            "comment & raw string reinterpret_cast must be ignored: {cast_hits:?}"
         );
     }
 }

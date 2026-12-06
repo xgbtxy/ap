@@ -32,6 +32,13 @@ pub const VYPER_AXES: &[&str] = &[
     "vy_low_level_abi",
 ];
 
+pub const CPP_AXES: &[&str] = &[
+    "cpp_unsafe_mem",
+    "cpp_type_pun_asm",
+    "cpp_exec_ffi",
+    "cpp_concurrency_raw",
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SurfaceItem {
     pub id: String,
@@ -213,7 +220,7 @@ pub(crate) fn guard_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:@nonreentrant\b|@internal\b|\bassert\b[^\r\n#;]*\bmsg\.sender\b|\b(?:startsWith|commonpath|path\.relative|realpath|canonical|normalize|verify|authenticate|authorize|checkPermission|hasPermission|isTrusted|isWorkspaceTrusted|allowlist|whitelist|csrf|hmac|signature|validate|sanitize|escapeHtml|isSafe|sameOrigin|checkOrigin|requireAuth|onlyOwner|onlyRole|onlyAdmin|onlyGovernance|requiresAuth|nonReentrant|whenNotPaused|_checkOwner|_checkRole|_check_owner|_check_role|access_control|_require_not_paused|forbidden|403|401)\b)",
+            r"(?i)(?:@nonreentrant\b|@internal\b|\bassert\b[^\r\n#;]*\bmsg\.sender\b|\bstd::(?:lock_guard|unique_lock|scoped_lock)\b|\bpthread_mutex_lock\b|\b(?:startsWith|commonpath|path\.relative|realpath|canonical|normalize|verify|authenticate|authorize|checkPermission|hasPermission|isTrusted|isWorkspaceTrusted|allowlist|whitelist|csrf|hmac|signature|validate|sanitize|escapeHtml|isSafe|sameOrigin|checkOrigin|requireAuth|onlyOwner|onlyRole|onlyAdmin|onlyGovernance|requiresAuth|nonReentrant|whenNotPaused|_checkOwner|_checkRole|_check_owner|_check_role|access_control|_require_not_paused|forbidden|403|401)\b)",
         )
         .unwrap()
     })
@@ -235,16 +242,17 @@ fn mask_guard_window<'a>(
     w_start: usize,
     w_end: usize,
     is_vy: bool,
-    vy_non_code_ranges: &[(usize, usize)],
+    is_c_cpp: bool,
+    non_code_ranges: &[(usize, usize)],
 ) -> std::borrow::Cow<'a, str> {
     let slice = text.get(w_start..w_end).unwrap_or("");
     if slice.is_empty() {
         return std::borrow::Cow::Borrowed("");
     }
-    if is_vy {
-        if !vy_non_code_ranges.is_empty() {
+    if is_vy || is_c_cpp {
+        if !non_code_ranges.is_empty() {
             let mut has_overlap = false;
-            for &(s, e) in vy_non_code_ranges {
+            for &(s, e) in non_code_ranges {
                 if s < w_end && e > w_start {
                     has_overlap = true;
                     break;
@@ -254,7 +262,7 @@ fn mask_guard_window<'a>(
                 return std::borrow::Cow::Borrowed(slice);
             }
             let mut buf = slice.as_bytes().to_vec();
-            for &(s, e) in vy_non_code_ranges {
+            for &(s, e) in non_code_ranges {
                 if s < w_end && e > w_start {
                     let lo = s.max(w_start) - w_start;
                     let hi = e.min(w_end) - w_start;
@@ -266,10 +274,15 @@ fn mask_guard_window<'a>(
                 }
             }
             return std::borrow::Cow::Owned(
-                String::from_utf8(buf).unwrap_or_else(|_| slice.to_string()),
+                String::from_utf8(buf)
+                    .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
             );
         }
-        let local_ranges = collect_vyper_comment_and_string_ranges(slice);
+        let local_ranges = if is_vy {
+            collect_vyper_comment_and_string_ranges(slice)
+        } else {
+            collect_c_cpp_comment_and_string_ranges(slice)
+        };
         if local_ranges.is_empty() {
             return std::borrow::Cow::Borrowed(slice);
         }
@@ -283,7 +296,8 @@ fn mask_guard_window<'a>(
             }
         }
         return std::borrow::Cow::Owned(
-            String::from_utf8(buf).unwrap_or_else(|_| slice.to_string()),
+            String::from_utf8(buf)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
         );
     }
 
@@ -393,7 +407,10 @@ fn mask_guard_window<'a>(
     if !modified {
         std::borrow::Cow::Borrowed(slice)
     } else {
-        std::borrow::Cow::Owned(String::from_utf8(out).unwrap_or_else(|_| slice.to_string()))
+        std::borrow::Cow::Owned(
+            String::from_utf8(out)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+        )
     }
 }
 
@@ -403,7 +420,8 @@ fn classify_guard_proximity(
     byte_end: usize,
     is_sol: bool,
     is_vy: bool,
-    vy_non_code_ranges: &[(usize, usize)],
+    is_c_cpp: bool,
+    non_code_ranges: &[(usize, usize)],
 ) -> (&'static str, i32) {
     // Minified single-line bundles (>400 chars on the match line): scan +-320 byte window
     let line_start = text[..byte_start].rfind('\n').map(|i| i + 1).unwrap_or(0);
@@ -483,8 +501,8 @@ fn classify_guard_proximity(
         (b0, a1)
     };
 
-    let before_clean = mask_guard_window(text, b0, byte_start, is_vy, vy_non_code_ranges);
-    let after_clean = mask_guard_window(text, byte_end, a1, is_vy, vy_non_code_ranges);
+    let before_clean = mask_guard_window(text, b0, byte_start, is_vy, is_c_cpp, non_code_ranges);
+    let after_clean = mask_guard_window(text, byte_end, a1, is_vy, is_c_cpp, non_code_ranges);
     let before = before_clean.as_ref();
     let after = after_clean.as_ref();
 
@@ -585,6 +603,7 @@ enum RuleGate {
     Any,
     SolOnly,
     VyOnly,
+    CCppOnly,
 }
 
 struct AxisRule {
@@ -820,6 +839,44 @@ fn axis_rules() -> &'static [AxisRule] {
                 )
                 .unwrap(),
             },
+            // C/C++ memory, type-punning/asm, native exec/FFI & raw concurrency security surfaces
+            // (strictly gated to `.c`/`.h`/`.cpp`/`.cc`/`.cxx`/`.hpp`/`.hh`/`.hxx`/`.ipp`/`.tpp` files)
+            AxisRule {
+                axis: "cpp_unsafe_mem",
+                base_score: 92,
+                gate: RuleGate::CCppOnly,
+                re: Regex::new(
+                    r"\b(?:memcpy|memmove|strcpy|strncpy|strcat|strncat|wcscpy|wcsncpy|wcscat|wcsncat|sprintf|vsprintf|gets|scanf|sscanf|alloca|_alloca|__builtin_alloca)\s*\(",
+                )
+                .unwrap(),
+            },
+            AxisRule {
+                axis: "cpp_type_pun_asm",
+                base_score: 91,
+                gate: RuleGate::CCppOnly,
+                re: Regex::new(
+                    r"\breinterpret_cast\s*<|\bconst_cast\s*<|\b(?:std::)?bit_cast\s*<|\b(?:__)?asm(?:__)?\s*(?:(?:volatile|__volatile__|inline|goto)\s*)*[\({]",
+                )
+                .unwrap(),
+            },
+            AxisRule {
+                axis: "cpp_exec_ffi",
+                base_score: 93,
+                gate: RuleGate::CCppOnly,
+                re: Regex::new(
+                    r"\b(?:system|popen|_popen|_wpopen|execv|execve|execvp|execvpe|fexecve|execl|execlp|execle|posix_spawn|dlopen|dlsym|LoadLibrary(?:Ex)?[AW]?|GetProcAddress)\s*\(",
+                )
+                .unwrap(),
+            },
+            AxisRule {
+                axis: "cpp_concurrency_raw",
+                base_score: 86,
+                gate: RuleGate::CCppOnly,
+                re: Regex::new(
+                    r"\b(?:memory_order_relaxed|atomic_thread_fence|pthread_create|CreateThread|std::thread)\b|\.\s*detach\s*\(\s*\)",
+                )
+                .unwrap(),
+            },
         ]
     })
 }
@@ -910,8 +967,13 @@ fn is_scannable_text_ext(ext: &str, file_name: &str) -> bool {
             | "c"
             | "cc"
             | "cpp"
+            | "cxx"
             | "h"
+            | "hh"
             | "hpp"
+            | "hxx"
+            | "ipp"
+            | "tpp"
             | "sol"
             | "vy"
             | "vyi"
@@ -938,6 +1000,7 @@ struct ScanAcc {
     axis_modules: HashMap<String, HashSet<String>>,
     candidates: Vec<SurfaceItem>,
     saw_vyper: bool,
+    saw_c_cpp: bool,
 }
 
 impl ScanAcc {
@@ -948,8 +1011,200 @@ impl ScanAcc {
             axis_modules: HashMap::new(),
             candidates: Vec::new(),
             saw_vyper: false,
+            saw_c_cpp: false,
         }
     }
+}
+
+fn is_cpp_digit_separator(b: &[u8], quote_idx: usize) -> bool {
+    if quote_idx == 0 || quote_idx + 1 >= b.len() {
+        return false;
+    }
+    let prev = b[quote_idx - 1];
+    let next = b[quote_idx + 1];
+    let mut start = quote_idx;
+    while start > 0 {
+        let c = b[start - 1];
+        if c == b'.' && start >= 2 && b[start - 2] == b'.' {
+            break;
+        }
+        if c.is_ascii_alphanumeric() || matches!(c, b'_' | b'\'' | b'.') {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    if start == quote_idx {
+        return false;
+    }
+    let starts_numeric = b[start].is_ascii_digit()
+        || (b[start] == b'.' && start + 1 < quote_idx && b[start + 1].is_ascii_digit());
+    if !starts_numeric {
+        return false;
+    }
+    let span = &b[start..quote_idx];
+    if span.contains(&b'_') || span.windows(2).any(|w| w == b"''") {
+        return false;
+    }
+    if span.len() >= 2 && span[0] == b'0' && matches!(span[1], b'x' | b'X') {
+        if span.len() < 3 {
+            return false;
+        }
+        let body = &span[2..];
+        if let Some(p_pos) = body.iter().position(|&c| matches!(c, b'p' | b'P')) {
+            let mant = &body[..p_pos];
+            let exp = &body[p_pos + 1..];
+            !mant.is_empty()
+                && !exp.is_empty()
+                && mant
+                    .iter()
+                    .all(|&c| c.is_ascii_hexdigit() || matches!(c, b'\'' | b'.'))
+                && exp.iter().all(|&c| c.is_ascii_digit() || c == b'\'')
+                && prev.is_ascii_digit()
+                && next.is_ascii_digit()
+        } else {
+            body.iter()
+                .all(|&c| c.is_ascii_hexdigit() || matches!(c, b'\'' | b'.'))
+                && prev.is_ascii_hexdigit()
+                && next.is_ascii_hexdigit()
+        }
+    } else if span.len() >= 2 && span[0] == b'0' && matches!(span[1], b'b' | b'B') {
+        span.len() >= 3
+            && span[2..].iter().all(|&c| matches!(c, b'0' | b'1' | b'\''))
+            && matches!(prev, b'0' | b'1')
+            && matches!(next, b'0' | b'1')
+    } else {
+        span.iter()
+            .all(|&c| c.is_ascii_digit() || matches!(c, b'\'' | b'.' | b'e' | b'E'))
+            && prev.is_ascii_digit()
+            && next.is_ascii_digit()
+    }
+}
+
+fn cpp_literal_prefix_start(b: &[u8], quote_or_r_idx: usize) -> Option<usize> {
+    let is_id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    if quote_or_r_idx == 0 || !is_id(b[quote_or_r_idx - 1]) {
+        return Some(quote_or_r_idx);
+    }
+    if matches!(b[quote_or_r_idx - 1], b'L' | b'u' | b'U')
+        && (quote_or_r_idx == 1 || !is_id(b[quote_or_r_idx - 2]))
+    {
+        return Some(quote_or_r_idx - 1);
+    }
+    if quote_or_r_idx >= 2
+        && b[quote_or_r_idx - 2] == b'u'
+        && b[quote_or_r_idx - 1] == b'8'
+        && (quote_or_r_idx == 2 || !is_id(b[quote_or_r_idx - 3]))
+    {
+        return Some(quote_or_r_idx - 2);
+    }
+    None
+}
+
+fn collect_c_cpp_comment_and_string_ranges(text: &str) -> Vec<(usize, usize)> {
+    let b = text.as_bytes();
+    let n = b.len();
+    let mut ranges = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        if b[i] == b'/' && i + 1 < n && b[i + 1] == b'/' {
+            let start = i;
+            i += 2;
+            while i < n {
+                if b[i] == b'\\' {
+                    if i + 1 < n && b[i + 1] == b'\n' {
+                        i += 2;
+                        continue;
+                    }
+                    if i + 2 < n && b[i + 1] == b'\r' && b[i + 2] == b'\n' {
+                        i += 3;
+                        continue;
+                    }
+                }
+                if b[i] == b'\n' {
+                    break;
+                }
+                i += 1;
+            }
+            ranges.push((start, i));
+            continue;
+        }
+        if b[i] == b'/' && i + 1 < n && b[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i + 1 < n && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(n);
+            ranges.push((start, i));
+            continue;
+        }
+        // C++11 raw string literal: R"delim(...)delim" (with optional u8/u/U/L prefix)
+        if b[i] == b'R' && i + 1 < n && b[i + 1] == b'"' {
+            if let Some(start) = cpp_literal_prefix_start(b, i) {
+                let delim_start = i + 2;
+                let mut k = delim_start;
+                while k < n
+                    && k - delim_start <= 16
+                    && b[k] != b'('
+                    && b[k] != b'\n'
+                    && b[k] != b')'
+                    && b[k] != b'\\'
+                    && !b[k].is_ascii_whitespace()
+                {
+                    k += 1;
+                }
+                if k < n && b[k] == b'(' {
+                    let delim = &b[delim_start..k];
+                    i = k + 1;
+                    while i < n {
+                        if b[i] == b')'
+                            && b.get(i + 1..i + 1 + delim.len()) == Some(delim)
+                            && b.get(i + 1 + delim.len()) == Some(&b'"')
+                        {
+                            i += 2 + delim.len();
+                            break;
+                        }
+                        i += 1;
+                    }
+                    ranges.push((start, i));
+                    continue;
+                }
+            }
+        }
+        if b[i] == b'"' || b[i] == b'\'' {
+            let q = b[i];
+            if q == b'\'' && is_cpp_digit_separator(b, i) {
+                // ISO C++14 [lex.ppnumber] digit separator (`1'000`, `0xFF'00`, `0b1010'0101`), NOT a char literal
+                i += 1;
+                continue;
+            }
+            let start = cpp_literal_prefix_start(b, i).unwrap_or(i);
+            i += 1;
+            while i < n {
+                if b[i] == b'\\' && i + 1 < n {
+                    if b[i + 1] == b'\r' && i + 2 < n && b[i + 2] == b'\n' {
+                        i += 3;
+                    } else {
+                        i += 2;
+                    }
+                    continue;
+                }
+                if b[i] == q {
+                    i += 1;
+                    break;
+                }
+                if b[i] == b'\n' {
+                    break;
+                }
+                i += 1;
+            }
+            ranges.push((start, i));
+            continue;
+        }
+        i += 1;
+    }
+    ranges
 }
 
 fn collect_vyper_comment_and_string_ranges(text: &str) -> Vec<(usize, usize)> {
@@ -1133,6 +1388,17 @@ fn scan_text_into(
     let low_rel = rel_target.to_ascii_lowercase();
     let is_sol = !is_binary_strings && low_rel.ends_with(".sol");
     let is_vy = !is_binary_strings && (low_rel.ends_with(".vy") || low_rel.ends_with(".vyi"));
+    let is_c_cpp = !is_binary_strings
+        && (low_rel.ends_with(".c")
+            || low_rel.ends_with(".h")
+            || low_rel.ends_with(".cpp")
+            || low_rel.ends_with(".cc")
+            || low_rel.ends_with(".cxx")
+            || low_rel.ends_with(".hpp")
+            || low_rel.ends_with(".hh")
+            || low_rel.ends_with(".hxx")
+            || low_rel.ends_with(".ipp")
+            || low_rel.ends_with(".tpp"));
     let fname = low_rel.rsplit('/').next().unwrap_or(low_rel.as_str());
     let is_test = low_rel.contains("/test/")
         || low_rel.contains("/tests/")
@@ -1143,15 +1409,23 @@ fn scan_text_into(
         || low_rel.contains("_test.")
         || low_rel.ends_with(".t.sol")
         || low_rel.ends_with(".t.vy")
-        || (is_vy && fname.starts_with("test_"));
+        || ((is_vy || is_c_cpp) && fname.starts_with("test_"));
     if is_test {
         return;
     }
     if is_vy {
         acc.saw_vyper = true;
     }
+    if is_c_cpp {
+        acc.saw_c_cpp = true;
+    }
     let vy_non_code_ranges = if is_vy && text.len() <= 512_000 {
         collect_vyper_comment_and_string_ranges(text)
+    } else {
+        Vec::new()
+    };
+    let c_cpp_non_code_ranges = if is_c_cpp {
+        collect_c_cpp_comment_and_string_ranges(text)
     } else {
         Vec::new()
     };
@@ -1169,6 +1443,7 @@ fn scan_text_into(
         match rule.gate {
             RuleGate::SolOnly if !is_sol => continue,
             RuleGate::VyOnly if !is_vy => continue,
+            RuleGate::CCppOnly if !is_c_cpp => continue,
             _ => {}
         }
         let mut seen_symbols: HashMap<String, usize> = HashMap::new();
@@ -1180,17 +1455,43 @@ fn scan_text_into(
                 let in_ml_import = multiline_import_ranges
                     .iter()
                     .any(|&(s, e)| m.start() >= s && m.start() < e);
+                let is_hash_comment = if is_c_cpp {
+                    let directive = snippet.strip_prefix('#').map(str::trim_start).unwrap_or("");
+                    directive.starts_with("include")
+                        || directive.starts_with("pragma")
+                        || directive.starts_with("error")
+                        || directive.starts_with("warning")
+                        || directive.starts_with("line")
+                        || directive.starts_with("undef")
+                } else {
+                    snippet.starts_with('#')
+                };
+                let is_star_comment = if is_c_cpp && !c_cpp_non_code_ranges.is_empty() {
+                    false
+                } else {
+                    snippet == "*"
+                        || snippet.starts_with("* ")
+                        || snippet.starts_with("*\t")
+                        || snippet.starts_with("*/")
+                };
                 if in_ml_import
                     || snippet.starts_with("//")
                     || snippet.starts_with("/*")
-                    || snippet.starts_with('#')
-                    || snippet.starts_with('*')
+                    || is_hash_comment
+                    || is_star_comment
                     || is_legal_doc_url_prose(rule.axis, &snippet)
                 {
                     continue;
                 }
                 if is_vy
                     && vy_non_code_ranges
+                        .iter()
+                        .any(|&(s, e)| m.start() >= s && m.start() < e)
+                {
+                    continue;
+                }
+                if is_c_cpp
+                    && c_cpp_non_code_ranges
                         .iter()
                         .any(|&(s, e)| m.start() >= s && m.start() < e)
                 {
@@ -1255,13 +1556,21 @@ fn scan_text_into(
             let (guard_hint, guard_delta) = if is_binary_strings {
                 ("binary_import_str", 6i32)
             } else {
+                let active_non_code: &[(usize, usize)] = if is_vy {
+                    &vy_non_code_ranges
+                } else if is_c_cpp {
+                    &c_cpp_non_code_ranges
+                } else {
+                    &[]
+                };
                 classify_guard_proximity(
                     text,
                     m.start(),
                     m.end(),
                     is_sol,
                     is_vy,
-                    &vy_non_code_ranges,
+                    is_c_cpp,
+                    active_non_code,
                 )
             };
 
@@ -1291,7 +1600,9 @@ fn scan_text_into(
                 }
                 continue;
             }
-            let per_rule_cap = if rule.base_score == 83 || rule.gate == RuleGate::VyOnly {
+            let per_rule_cap = if rule.base_score == 83
+                || matches!(rule.gate, RuleGate::VyOnly | RuleGate::CCppOnly)
+            {
                 6
             } else {
                 3
@@ -1726,6 +2037,7 @@ pub fn try_build_surface_map_with_excludes(
         axis_modules,
         candidates,
         saw_vyper,
+        saw_c_cpp,
     } = acc;
 
     // Rank & diversify per axis (module diversity first, then score)
@@ -1734,7 +2046,11 @@ pub fn try_build_surface_map_with_excludes(
         by_axis.entry(item.axis.clone()).or_default().push(item);
     }
     let mut final_items: Vec<SurfaceItem> = Vec::new();
-    for ax in ALL_AXES.iter().chain(VYPER_AXES.iter()) {
+    for ax in ALL_AXES
+        .iter()
+        .chain(VYPER_AXES.iter())
+        .chain(CPP_AXES.iter())
+    {
         let Some(mut list) = by_axis.remove(*ax) else {
             continue;
         };
@@ -1821,6 +2137,27 @@ pub fn try_build_surface_map_with_excludes(
                 distinct_modules: mods,
             });
         } else if saw_vyper {
+            axes_absent.push((*ax).to_string());
+        }
+    }
+
+    for ax in CPP_AXES {
+        let hits = *axis_hits.get(*ax).unwrap_or(&0);
+        if hits > 0 {
+            axes_present.push((*ax).to_string());
+            let mut mods: Vec<String> = axis_modules
+                .get(*ax)
+                .map(|s| s.iter().cloned().collect())
+                .unwrap_or_default();
+            mods.sort();
+            mods.truncate(8);
+            axis_summaries.push(AxisSummary {
+                axis: (*ax).to_string(),
+                total_hits: hits,
+                distinct_files: axis_files.get(*ax).map(|s| s.len()).unwrap_or(0),
+                distinct_modules: mods,
+            });
+        } else if saw_c_cpp {
             axes_absent.push((*ax).to_string());
         }
     }
@@ -2748,5 +3085,198 @@ def paid_extcall(vault: address, amt: uint256):
             "space-less staticcall( must trigger vy_external_call: {:?}",
             map.items
         );
+    }
+
+    #[test]
+    fn cpp_security_surface_four_axes_comment_exclusion_and_zero_non_cpp_false_positives() {
+        let dir = std::env::temp_dir().join(format!("ap_surface_cpp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+
+        fs::write(
+            dir.join("src/engine.cpp"),
+            r#"#include <cstring>
+#include <cstdlib>
+#include <atomic>
+#include <mutex>
+
+std::mutex g_mu;
+
+void risky_ops(char* dst, const char* src, void* raw, const char* cmd, std::atomic<int>& a, size_t n) {
+    // memcpy(dst, src, 4) in comment must be ignored
+    const char* s = R"(strcpy(dst, src); reinterpret_cast<int*>(raw); system(cmd);)";
+    const auto* u8s = u8R"(popen("id", "r"); LoadLibraryA("fake.dll");)";
+    (void)s;
+    (void)u8s;
+    if (n < 4'096) { memcpy(dst, src, 64); }
+    switch (src[0]) { case'"': strcpy(dst, src); break; default: break; }
+    *reinterpret_cast<int*>(raw) = 7;
+    __asm__ __volatile__("nop");
+    // std::lock_guard<std::mutex> fake_comment_guard(g_mu);
+    system(cmd);
+    a.load(std::memory_order_relaxed);
+}
+
+void guarded_copy(char* dst, const char* src) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    sprintf(dst, "%s", src);
+}
+"#,
+        )
+        .unwrap();
+
+        let map = build_surface_map(&dir, 40, 10, false, false);
+        for ax in CPP_AXES {
+            assert!(
+                map.axes_present.iter().any(|a| a == ax),
+                "expected C++ axis `{ax}` present; got {:?} items={:?}",
+                map.axes_present,
+                map.items
+            );
+        }
+        // Raw string, u8R raw string & comment mentions must not create bogus line hits (lines 9-11)
+        assert!(
+            !map.items.iter().any(|i| matches!(i.line, 9..=11)
+                || i.symbol.contains("LoadLibrary")
+                || i.symbol.contains("popen")),
+            "comment/raw-string/u8R lines must be excluded across all rules: {:?}",
+            map.items
+        );
+        // Digit separator `4'096` must NOT hide `memcpy`, `case'"':` must NOT hide `strcpy`,
+        // `*reinterpret_cast<int*>(raw) = 7;` (leading `*`) must be caught, and commented `lock_guard` must NOT spoof `guard_before` on `system`!
+        assert!(
+            map.items
+                .iter()
+                .any(|i| i.axis == "cpp_unsafe_mem" && i.symbol.starts_with("memcpy")),
+            "C++14 digit separator `4'096` must not swallow memcpy: {:?}",
+            map.items
+        );
+        assert!(
+            map.items
+                .iter()
+                .any(|i| i.axis == "cpp_unsafe_mem" && i.symbol.starts_with("strcpy")),
+            "case'\"': char literal after keyword must not swallow strcpy: {:?}",
+            map.items
+        );
+        assert!(
+            map.items
+                .iter()
+                .any(|i| i.axis == "cpp_type_pun_asm" && i.symbol.starts_with("reinterpret_cast")),
+            "leading `*reinterpret_cast<...>` dereference must be caught: {:?}",
+            map.items
+        );
+        let sys_hit = map
+            .items
+            .iter()
+            .find(|i| i.axis == "cpp_exec_ffi" && i.symbol.starts_with("system"))
+            .expect("system hit");
+        assert_ne!(
+            sys_hit.guard_hint, "guard_before",
+            "commented lock_guard must never spoof guard_before: {sys_hit:?}"
+        );
+        // Guarded `sprintf` with `std::lock_guard` gets `guard_before`
+        let sp = map
+            .items
+            .iter()
+            .find(|i| i.axis == "cpp_unsafe_mem" && i.symbol.starts_with("sprintf"))
+            .expect("sprintf hit");
+        assert_eq!(sp.guard_hint, "guard_before", "{sp:?}");
+        let _ = fs::remove_dir_all(&dir);
+
+        // Non-C/C++ repo containing every C++ sink keyword must yield 0 `CPP_AXES` hits and 0 `CPP_AXES` in axes_absent!
+        let non_cpp =
+            std::env::temp_dir().join(format!("ap_surface_non_cpp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&non_cpp);
+        fs::create_dir_all(&non_cpp).unwrap();
+        fs::write(
+            non_cpp.join("app.py"),
+            "def f():\n    x = 'memcpy(a,b) strcpy(a,b) reinterpret_cast<int*>(p) system(c) memory_order_relaxed'\n    return x\n",
+        )
+        .unwrap();
+        fs::write(
+            non_cpp.join("mod.rs"),
+            "pub fn f() { let _ = (\"sprintf(\", \"__asm__(\", \"pthread_create\"); }\n",
+        )
+        .unwrap();
+        let clean = build_surface_map(&non_cpp, 40, 10, false, false);
+        let _ = fs::remove_dir_all(&non_cpp);
+        for ax in CPP_AXES {
+            assert!(
+                !clean.axes_present.iter().any(|a| a == ax)
+                    && !clean.axes_absent.iter().any(|a| a == ax)
+                    && !clean.items.iter().any(|i| i.axis == *ax),
+                "non-C/C++ repo must have zero `{ax}` presence or absence noise: present={:?} absent={:?}",
+                clean.axes_present,
+                clean.axes_absent
+            );
+        }
+    }
+
+    #[test]
+    fn cpp_digit_separator_vs_digit_suffixed_ident_char_literal_and_lossy_mask_window() {
+        // Valid C++14 digit separators must NOT open fake char literals
+        for valid_num in [
+            "1'000'000",
+            "0xFF'AA",
+            "0b1010'0101",
+            "1'000u64",
+            "3.141'592",
+        ] {
+            let line = format!("auto v = {valid_num}; memcpy(dst, src, 4);\n");
+            let ranges = collect_c_cpp_comment_and_string_ranges(&line);
+            assert!(
+                ranges.is_empty(),
+                "`{valid_num}` must be recognized as a C++14 digit separator with zero char-literal ranges, got {ranges:?}"
+            );
+        }
+
+        // Char literals immediately after digit-ending identifiers / UDL suffixes / malformed prefixes
+        // MUST be masked as char literals (NOT misclassified as digit separators)
+        let tricky = concat!(
+            "char c1 = x1'a';\n",
+            "char c2 = foo1'\\\"'; memcpy(dst, src, 8);\n",
+            "auto c3 = 100ull'z';\n",
+            "auto c4 = 100_udl'w';\n",
+        );
+        let ranges = collect_c_cpp_comment_and_string_ranges(tricky);
+        let mask_line = |s: &str, rs: &[(usize, usize)]| -> String {
+            let mut b = s.as_bytes().to_vec();
+            let blen = b.len();
+            for &(lo, hi) in rs {
+                for slot in &mut b[lo..hi.min(blen)] {
+                    if *slot != b'\n' {
+                        *slot = b' ';
+                    }
+                }
+            }
+            String::from_utf8(b).unwrap()
+        };
+        let masked = mask_line(tricky, &ranges);
+        assert!(
+            !masked.contains("'a'")
+                && !masked.contains("'\\\"'")
+                && !masked.contains("'z'")
+                && !masked.contains("'w'"),
+            "char literals after x1/foo1/100ull/100_udl must be masked: `{masked}`"
+        );
+        assert!(
+            masked.contains("memcpy(dst, src, 8);"),
+            "`foo1'\\\"'` escaped quote must not open a bogus string literal swallowing `memcpy`: `{masked}`"
+        );
+        assert!(!is_cpp_digit_separator(b"x1'a'", 2));
+        assert!(!is_cpp_digit_separator(b"foo1'\\\"'", 4));
+        assert!(!is_cpp_digit_separator(b"0x'FF", 2));
+        assert!(!is_cpp_digit_separator(b"1''0", 1));
+        assert!(!is_cpp_digit_separator(b"1''0", 2));
+
+        // P3: mask_guard_window must never silently return the unmasked slice if a range splits UTF-8
+        let win = "/* lock_guard café */ system(cmd);";
+        // Byte 18 splits the 2-byte UTF-8 `'é'` (bytes 17..19), forcing String::from_utf8(buf) to fail
+        let cow = mask_guard_window(win, 0, win.len(), false, true, &[(0, 18)]);
+        assert!(
+            !cow.contains("lock_guard"),
+            "mask_guard_window must use lossy masking instead of falling back to unmasked slice: `{cow}`"
+        );
+        assert!(cow.contains("system(cmd);"));
     }
 }
