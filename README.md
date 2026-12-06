@@ -32,8 +32,8 @@ No `Python`, no `Node`, no `Playwright`, no `Docker`, and **zero new commands to
   ```bash
   docker build -t ap-mcp . && docker run -i --rm -v "$PWD:/workspace:ro" ap-mcp
   ```
-- **Cargo:** `cargo install --git https://github.com/xgbtxy/ap --tag v2.97.0 --locked`
-- **Release binary + checksum:** download from [v2.97.0](https://github.com/xgbtxy/ap/releases/tag/v2.97.0), then verify against `SHA256SUMS` (`sha256sum -c SHA256SUMS --ignore-missing`, or `Get-FileHash -Algorithm SHA256` on Windows).
+- **Cargo:** `cargo install --git https://github.com/xgbtxy/ap --tag v2.98.0 --locked`
+- **Release binary + checksum:** download from [v2.98.0](https://github.com/xgbtxy/ap/releases/tag/v2.98.0), then verify against `SHA256SUMS` (`sha256sum -c SHA256SUMS --ignore-missing`, or `Get-FileHash -Algorithm SHA256` on Windows).
 - **Antigravity:** copy the self-contained [`plugin/`](./plugin/plugin.json) bundle and run `plugin/install.ps1` / `plugin/install.sh`.
 
 **Quick one-liner (tracks `main`, unpinned):**
@@ -183,6 +183,13 @@ ap audit --maintainer
   - [Pi Runtime Maintenance (`docs/PI_RUNTIME.md`)](./docs/PI_RUNTIME.md) | [Pi 运行时维护 (`docs/PI_RUNTIME.zh-CN.md`)](./docs/PI_RUNTIME.zh-CN.md)
 
 </details>
+
+## Zero-Dep Python Toolkits
+
+- `toolkits/codemode`: BM25 MCP tool-schema compression and a fail-closed exec validator (stdlib only).
+- `toolkits/otel`: OpenTelemetry GenAI bridge with redaction and policy-driven path validation (stdlib only).
+
+Run: `python3 -m unittest discover -s toolkits -v`.
 
 ## Privacy, Scope & Responsible Use
 

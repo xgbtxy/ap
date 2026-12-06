@@ -1,5 +1,8 @@
 # Changelog
 
+## v2.98.0
+- feat(toolkits): zero-dependency Python `toolkits/codemode` (BM25 MCP tool-schema compression + fail-closed exec validator) and `toolkits/otel` (OpenTelemetry GenAI bridge with redaction); CI `toolkits-test` job.
+
 ## v2.97.0
 - feat(ap-hook): circular 50-slot pre-edit WAL undo shield (`--wal-snapshot`, `wal-list`, `wal-restore <id>`, `AP_HOOK_WAL_DIR`); skips binary/oversized/secret files.
 - feat(ap-hook): zero-token `PreInvocation` meter (`--pre-invocation`) via `metadata.user_markdown`; `systemMessage` only for alerts.

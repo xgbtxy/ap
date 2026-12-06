@@ -81,3 +81,13 @@ jobs:
         run: |
           grep -q '^class Ap < Formula' packaging/homebrew/ap.rb
           test "$(grep -c 'sha256 "[0-9a-f]\{64\}"' packaging/homebrew/ap.rb)" = 4
+
+  toolkits-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Toolkit unit tests (codemode + otel)
+        run: python3 -m unittest discover -s toolkits -v

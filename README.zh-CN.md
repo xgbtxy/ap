@@ -32,8 +32,8 @@
   ```bash
   docker build -t ap-mcp . && docker run -i --rm -v "$PWD:/workspace:ro" ap-mcp
   ```
-- **Cargo：** `cargo install --git https://github.com/xgbtxy/ap --tag v2.97.0 --locked`
-- **发布二进制 + 校验和：** 从 [v2.97.0](https://github.com/xgbtxy/ap/releases/tag/v2.97.0) 下载，对照 `SHA256SUMS` 校验（`sha256sum -c SHA256SUMS --ignore-missing`，Windows 用 `Get-FileHash -Algorithm SHA256`）。
+- **Cargo：** `cargo install --git https://github.com/xgbtxy/ap --tag v2.98.0 --locked`
+- **发布二进制 + 校验和：** 从 [v2.98.0](https://github.com/xgbtxy/ap/releases/tag/v2.98.0) 下载，对照 `SHA256SUMS` 校验（`sha256sum -c SHA256SUMS --ignore-missing`，Windows 用 `Get-FileHash -Algorithm SHA256`）。
 - **Antigravity：** 复制自包含 [`plugin/`](./plugin/plugin.json) 包并运行 `plugin/install.ps1` / `plugin/install.sh`。
 
 **一行快装（跟随 `main`，未固定版本）：**
@@ -182,6 +182,13 @@ ap audit --maintainer
   - [Pi 运行时维护 (`docs/PI_RUNTIME.zh-CN.md`)](./docs/PI_RUNTIME.zh-CN.md) | [Pi Runtime Maintenance (`docs/PI_RUNTIME.md`)](./docs/PI_RUNTIME.md)
 
 </details>
+
+## 零依赖 Python 工具包
+
+- `toolkits/codemode`：BM25 MCP 工具 schema 压缩 + 失败即拒绝的执行校验器（仅标准库）。
+- `toolkits/otel`：OpenTelemetry GenAI 桥，含脱敏与策略化路径校验（仅标准库）。
+
+运行：`python3 -m unittest discover -s toolkits -v`。
 
 ## 隐私边界与合法使用声明
 
