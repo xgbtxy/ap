@@ -29,5 +29,7 @@ pub use policy_loader::{
     PolicyHooks, PolicyIsolation, DEFAULT_TELEMETRY_ROTATE_BYTES, SUPPORTED_SCHEMA_VERSION,
 };
 pub use quiet_frontier::{
-    extract_json_u64_field, fold_frontier_advisories, format_quiet_frontier_meter, MeterSnapshot,
+    extract_json_u64_field, fold_frontier_advisories, format_quiet_frontier_meter,
+    format_user_markdown_meter, pre_invocation_output, pre_invocation_output_with_options,
+    MeterSnapshot,
 };

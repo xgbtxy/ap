@@ -20,6 +20,7 @@ pub fn language_for_ext(ext: &str) -> Option<Language> {
         "go" => Some(tree_sitter_go::LANGUAGE.into()),
         "rs" => Some(tree_sitter_rust::LANGUAGE.into()),
         "c" | "h" => Some(tree_sitter_c::LANGUAGE.into()),
+        "sol" => Some(tree_sitter_solidity::LANGUAGE.into()),
         _ => None,
     }
 }
@@ -402,6 +403,204 @@ fn scan_rust_items(
     }
 }
 
+fn sol_fallback_or_receive_name<'a>(node: Node<'a>, src: &'a [u8]) -> &'static str {
+    let mut cur = node.walk();
+    for ch in node.children(&mut cur) {
+        if ch.kind() == "receive" || node_text(ch, src) == "receive" {
+            return "receive";
+        }
+        if ch.kind() == "fallback" || node_text(ch, src) == "fallback" {
+            return "fallback";
+        }
+        if ch.kind() == "(" || ch.kind() == "parameter" {
+            break;
+        }
+    }
+    "fallback"
+}
+
+fn scan_solidity_items(root: Node, src: &[u8], lines: &[&str], items: &mut Vec<SymbolSpan>) {
+    let mut cur = root.walk();
+    for child in root.children(&mut cur) {
+        let s0 = child.start_position().row;
+        let indent = line_indent(lines, s0);
+        match child.kind() {
+            "contract_declaration"
+            | "abstract_contract_declaration"
+            | "interface_declaration"
+            | "library_declaration" => {
+                let Some(nn) = child.child_by_field_name("name") else {
+                    continue;
+                };
+                let cname = node_text(nn, src).to_string();
+                let kind = match child.kind() {
+                    "interface_declaration" => "interface",
+                    "library_declaration" => "library",
+                    "abstract_contract_declaration" => "abstract_contract",
+                    _ => {
+                        let mut hc = child.walk();
+                        let is_abs = child.children(&mut hc).any(|c| c.kind() == "abstract");
+                        if is_abs {
+                            "abstract_contract"
+                        } else {
+                            "contract"
+                        }
+                    }
+                };
+                items.push(SymbolSpan {
+                    qual: cname.clone(),
+                    short: cname.clone(),
+                    kind: kind.to_string(),
+                    start_line: s0 + 1,
+                    end_line: end_line_1idx(child),
+                    indent_col: indent,
+                });
+                if let Some(body) = child.child_by_field_name("body") {
+                    let mut bcur = body.walk();
+                    for sub in body.children(&mut bcur) {
+                        let ms0 = sub.start_position().row;
+                        let mindent = line_indent(lines, ms0);
+                        let mend = end_line_1idx(sub);
+                        match sub.kind() {
+                            "function_definition" => {
+                                if let Some(mn) = sub.child_by_field_name("name") {
+                                    let mname = node_text(mn, src).to_string();
+                                    let has_body = sub.child_by_field_name("body").is_some();
+                                    items.push(SymbolSpan {
+                                        qual: format!("{cname}.{mname}"),
+                                        short: mname,
+                                        kind: if has_body { "function" } else { "fn_decl" }
+                                            .to_string(),
+                                        start_line: ms0 + 1,
+                                        end_line: mend,
+                                        indent_col: mindent,
+                                    });
+                                }
+                            }
+                            "constructor_definition" => {
+                                items.push(SymbolSpan {
+                                    qual: format!("{cname}.constructor"),
+                                    short: "constructor".to_string(),
+                                    kind: "constructor".to_string(),
+                                    start_line: ms0 + 1,
+                                    end_line: mend,
+                                    indent_col: mindent,
+                                });
+                            }
+                            "fallback_receive_definition" => {
+                                let fr = sol_fallback_or_receive_name(sub, src);
+                                let has_body = sub.child_by_field_name("body").is_some();
+                                items.push(SymbolSpan {
+                                    qual: format!("{cname}.{fr}"),
+                                    short: fr.to_string(),
+                                    kind: if has_body {
+                                        fr.to_string()
+                                    } else {
+                                        format!("{fr}_decl")
+                                    },
+                                    start_line: ms0 + 1,
+                                    end_line: mend,
+                                    indent_col: mindent,
+                                });
+                            }
+                            "modifier_definition" => {
+                                if let Some(mn) = sub.child_by_field_name("name") {
+                                    let mname = node_text(mn, src).to_string();
+                                    let has_body = sub.child_by_field_name("body").is_some();
+                                    items.push(SymbolSpan {
+                                        qual: format!("{cname}.{mname}"),
+                                        short: mname,
+                                        kind: if has_body {
+                                            "modifier"
+                                        } else {
+                                            "modifier_decl"
+                                        }
+                                        .to_string(),
+                                        start_line: ms0 + 1,
+                                        end_line: mend,
+                                        indent_col: mindent,
+                                    });
+                                }
+                            }
+                            "event_definition"
+                            | "error_declaration"
+                            | "struct_declaration"
+                            | "enum_declaration"
+                            | "user_defined_type_definition"
+                            | "user_defined_value_type_definition"
+                            | "state_variable_declaration" => {
+                                if let Some(mn) = sub.child_by_field_name("name") {
+                                    let mname = node_text(mn, src).to_string();
+                                    let mkind = match sub.kind() {
+                                        "event_definition" => "event",
+                                        "error_declaration" => "error",
+                                        "struct_declaration" => "struct",
+                                        "enum_declaration" => "enum",
+                                        "state_variable_declaration" => "state_var",
+                                        _ => "type",
+                                    };
+                                    items.push(SymbolSpan {
+                                        qual: format!("{cname}.{mname}"),
+                                        short: mname,
+                                        kind: mkind.to_string(),
+                                        start_line: ms0 + 1,
+                                        end_line: mend,
+                                        indent_col: mindent,
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            "function_definition" => {
+                if let Some(nn) = child.child_by_field_name("name") {
+                    let nm = node_text(nn, src).to_string();
+                    let has_body = child.child_by_field_name("body").is_some();
+                    items.push(SymbolSpan {
+                        qual: nm.clone(),
+                        short: nm,
+                        kind: if has_body { "function" } else { "fn_decl" }.to_string(),
+                        start_line: s0 + 1,
+                        end_line: end_line_1idx(child),
+                        indent_col: indent,
+                    });
+                }
+            }
+            "event_definition"
+            | "error_declaration"
+            | "struct_declaration"
+            | "enum_declaration"
+            | "user_defined_type_definition"
+            | "user_defined_value_type_definition"
+            | "constant_variable_declaration"
+            | "state_variable_declaration" => {
+                if let Some(nn) = child.child_by_field_name("name") {
+                    let nm = node_text(nn, src).to_string();
+                    let kind = match child.kind() {
+                        "event_definition" => "event",
+                        "error_declaration" => "error",
+                        "struct_declaration" => "struct",
+                        "enum_declaration" => "enum",
+                        "constant_variable_declaration" | "state_variable_declaration" => "const",
+                        _ => "type",
+                    };
+                    items.push(SymbolSpan {
+                        qual: nm.clone(),
+                        short: nm,
+                        kind: kind.to_string(),
+                        start_line: s0 + 1,
+                        end_line: end_line_1idx(child),
+                        indent_col: indent,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 pub fn scan_symbols(source: &str, ext: &str) -> Vec<SymbolSpan> {
     let ext_l = ext.trim_start_matches('.').to_ascii_lowercase();
     let Some(lang) = language_for_ext(&ext_l) else {
@@ -657,6 +856,9 @@ pub fn scan_symbols(source: &str, ext: &str) -> Vec<SymbolSpan> {
         "rs" => {
             scan_rust_items(root, src, &lines, "", 0, &mut items);
         }
+        "sol" => {
+            scan_solidity_items(root, src, &lines, &mut items);
+        }
         "c" | "h" => {
             let mut cur = root.walk();
             for child in root.children(&mut cur) {
@@ -731,6 +933,15 @@ pub fn find_symbol_span(source: &str, ext: &str, symbol: &str) -> Option<SymbolS
     if short_hits.len() == 1 {
         return Some(short_hits[0].clone());
     }
+    if short_hits.len() > 1 {
+        let concrete_hits: Vec<&SymbolSpan> = short_hits
+            .into_iter()
+            .filter(|it| !it.kind.ends_with("_decl"))
+            .collect();
+        if concrete_hits.len() == 1 {
+            return Some(concrete_hits[0].clone());
+        }
+    }
     None
 }
 
@@ -753,7 +964,7 @@ fn merge_byte_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
 }
 
 /// Returns sorted, non-overlapping UTF-8 byte ranges for comments and string literals
-/// across Python, TypeScript/TSX, JavaScript, Go, Rust, and C.
+/// across Python, TypeScript/TSX, JavaScript, Go, Rust, C, and Solidity.
 pub fn collect_non_code_ranges(source: &str, ext: &str) -> Vec<(usize, usize)> {
     let Some(lang) = language_for_ext(ext) else {
         return Vec::new();
@@ -780,7 +991,9 @@ pub fn collect_non_code_ranges(source: &str, ext: &str) -> Vec<(usize, usize)> {
             | "char_literal"
             | "byte_string_literal"
             | "concatenated_string"
-            | "string_fragment" => {
+            | "string_fragment"
+            | "hex_string_literal"
+            | "unicode_string_literal" => {
                 let s = node.start_byte();
                 let e = node.end_byte();
                 if s < e {
@@ -895,6 +1108,42 @@ pub fn collect_test_block_ranges(source: &str, ext: &str) -> Vec<(usize, usize)>
                 stack.push(ch);
             }
         }
+    } else if ext_low == "sol" {
+        while let Some(node) = stack.pop() {
+            match node.kind() {
+                "function_definition" => {
+                    let is_test = node
+                        .child_by_field_name("name")
+                        .map(|n| {
+                            let nm = node_text(n, src);
+                            nm.starts_with("test") || nm.starts_with("invariant_")
+                        })
+                        .unwrap_or(false);
+                    if is_test {
+                        ranges.push((node.start_byte(), node.end_byte()));
+                        continue;
+                    }
+                }
+                "contract_declaration" | "abstract_contract_declaration" => {
+                    let is_test_contract = node
+                        .child_by_field_name("name")
+                        .map(|n| {
+                            let nm = node_text(n, src);
+                            nm.ends_with("Test") || nm.starts_with("Test")
+                        })
+                        .unwrap_or(false);
+                    if is_test_contract {
+                        ranges.push((node.start_byte(), node.end_byte()));
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            let mut cur = node.walk();
+            for ch in node.children(&mut cur) {
+                stack.push(ch);
+            }
+        }
     }
     merge_byte_ranges(ranges)
 }
@@ -971,5 +1220,198 @@ pub mod engine {
             "engine::nested::helper"
         );
         assert_eq!(find_symbol_span(src, "rs", "engine").unwrap().kind, "mod");
+    }
+
+    #[test]
+    fn scans_solidity_erc4626_vault_ast_and_resolves_qualified_and_bare_symbols() {
+        let sol = r#"// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import { IERC20 } from "./interfaces/IERC20.sol";
+
+type SharePrice is uint256;
+uint256 constant BPS_DENOMINATOR = 10_000;
+
+interface IERC4626 {
+    event Deposit(address indexed sender, address indexed owner, uint256 assets, uint256 shares);
+    error ZeroAssets();
+    function deposit(uint256 assets, address receiver) external returns (uint256 shares);
+    function totalAssets() external view returns (uint256);
+}
+
+library VaultMath {
+    function mulDivDown(uint256 x, uint256 y, uint256 d) internal pure returns (uint256) {
+        return (x * y) / d;
+    }
+}
+
+abstract contract ReentrancyBase {
+    uint256 private _locked;
+    error ReentrancyLocked();
+
+    modifier nonReentrant() {
+        if (_locked != 0) revert ReentrancyLocked();
+        _locked = 1;
+        _;
+        _locked = 0;
+    }
+}
+
+contract ERC4626Vault is IERC4626, ReentrancyBase {
+    enum VaultMode { Active, Paused }
+
+    struct VaultConfig {
+        uint16 feeBps;
+        uint240 depositCap;
+    }
+
+    address public immutable asset;
+    VaultConfig public config;
+    error ZeroShares();
+
+    constructor(address asset_, uint16 feeBps_) {
+        asset = asset_;
+        config = VaultConfig({ feeBps: feeBps_, depositCap: type(uint240).max });
+    }
+
+    function totalAssets() public view override returns (uint256) {
+        return 1_000_000;
+    }
+
+    function previewDeposit(uint256 assets) public view returns (uint256) {
+        return VaultMath.mulDivDown(assets, BPS_DENOMINATOR - config.feeBps, BPS_DENOMINATOR);
+    }
+
+    function deposit(uint256 assets, address receiver)
+        external
+        override
+        nonReentrant
+        returns (uint256 shares)
+    {
+        if (assets == 0) revert ZeroAssets();
+        shares = previewDeposit(assets);
+        if (shares == 0) revert ZeroShares();
+        emit Deposit(msg.sender, receiver, assets, shares);
+    }
+
+    receive() external payable {}
+
+    fallback() external payable {}
+}
+"#;
+        assert!(verify_syntax(sol, "sol").is_ok());
+        assert!(verify_syntax("contract Broken { function f( }", "sol").is_err());
+
+        // Verify exact tree-sitter-solidity 1.2.13 AST node kinds directly on parsed tree
+        let lang = language_for_ext("sol").expect("sol language");
+        let mut parser = Parser::new();
+        parser.set_language(&lang).unwrap();
+        let tree = parser.parse(sol, None).unwrap();
+        let mut seen_kinds = std::collections::HashSet::new();
+        let mut stack = vec![tree.root_node()];
+        while let Some(n) = stack.pop() {
+            seen_kinds.insert(n.kind().to_string());
+            let mut c = n.walk();
+            for ch in n.children(&mut c) {
+                stack.push(ch);
+            }
+        }
+        for expected_kind in [
+            "import_directive",
+            "user_defined_type_definition",
+            "constant_variable_declaration",
+            "interface_declaration",
+            "library_declaration",
+            "contract_declaration",
+            "enum_declaration",
+            "struct_declaration",
+            "state_variable_declaration",
+            "event_definition",
+            "error_declaration",
+            "modifier_definition",
+            "constructor_definition",
+            "function_definition",
+            "fallback_receive_definition",
+        ] {
+            assert!(
+                seen_kinds.contains(expected_kind),
+                "missing expected Solidity AST node kind `{expected_kind}` in {seen_kinds:?}"
+            );
+        }
+
+        let syms = scan_symbols(sol, "sol");
+        let pairs: Vec<(&str, &str)> = syms
+            .iter()
+            .map(|s| (s.kind.as_str(), s.qual.as_str()))
+            .collect();
+        for expected in [
+            ("type", "SharePrice"),
+            ("const", "BPS_DENOMINATOR"),
+            ("interface", "IERC4626"),
+            ("fn_decl", "IERC4626.deposit"),
+            ("library", "VaultMath"),
+            ("function", "VaultMath.mulDivDown"),
+            ("abstract_contract", "ReentrancyBase"),
+            ("modifier", "ReentrancyBase.nonReentrant"),
+            ("contract", "ERC4626Vault"),
+            ("enum", "ERC4626Vault.VaultMode"),
+            ("struct", "ERC4626Vault.VaultConfig"),
+            ("state_var", "ERC4626Vault.asset"),
+            ("error", "ERC4626Vault.ZeroShares"),
+            ("constructor", "ERC4626Vault.constructor"),
+            ("function", "ERC4626Vault.deposit"),
+            ("receive", "ERC4626Vault.receive"),
+            ("fallback", "ERC4626Vault.fallback"),
+        ] {
+            assert!(
+                pairs.contains(&expected),
+                "missing {expected:?} in {pairs:?}"
+            );
+        }
+
+        // Qualified lookups resolve both interface declarations and contract implementations
+        assert_eq!(
+            find_symbol_span(sol, "sol", "IERC4626.deposit")
+                .unwrap()
+                .kind,
+            "fn_decl"
+        );
+        assert_eq!(
+            find_symbol_span(sol, "sol", "ERC4626Vault.deposit")
+                .unwrap()
+                .kind,
+            "function"
+        );
+        assert_eq!(
+            find_symbol_span(sol, "sol", "ERC4626Vault.constructor")
+                .unwrap()
+                .short,
+            "constructor"
+        );
+
+        // Bare `deposit` prefers the unique concrete implementation over IERC4626's bodyless fn_decl
+        assert_eq!(
+            find_symbol_span(sol, "sol", "deposit").unwrap().qual,
+            "ERC4626Vault.deposit"
+        );
+        assert_eq!(
+            find_symbol_span(sol, "sol", "mulDivDown").unwrap().qual,
+            "VaultMath.mulDivDown"
+        );
+        assert_eq!(
+            find_symbol_span(sol, "sol", "nonReentrant").unwrap().qual,
+            "ReentrancyBase.nonReentrant"
+        );
+        assert_eq!(
+            find_symbol_span(sol, "sol", "receive").unwrap().qual,
+            "ERC4626Vault.receive"
+        );
+        assert_eq!(
+            find_symbol_span(sol, "sol", "fallback").unwrap().qual,
+            "ERC4626Vault.fallback"
+        );
+
+        let non_code = collect_non_code_ranges(sol, "sol");
+        assert!(!non_code.is_empty());
     }
 }

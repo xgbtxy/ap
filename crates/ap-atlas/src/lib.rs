@@ -77,6 +77,9 @@ const ENTRYPOINT_NAMES: &[&str] = &[
     "package.json",
     "Cargo.toml",
     "go.mod",
+    "foundry.toml",
+    "hardhat.config.ts",
+    "hardhat.config.js",
     "CMakeLists.txt",
     "Makefile",
 ];
@@ -785,6 +788,117 @@ fn extract_c_ast(text: &str) -> (Vec<String>, Vec<String>) {
     (symbols, imports)
 }
 
+fn extract_sol_ast(text: &str) -> (Vec<String>, Vec<String>) {
+    let mut parser = TsParser::new();
+    let _ = parser.set_language(&tree_sitter_solidity::LANGUAGE.into());
+    let Some(tree) = parser.parse(text, None) else {
+        return (Vec::new(), Vec::new());
+    };
+    let src = text.as_bytes();
+    let root = tree.root_node();
+    let mut symbols = Vec::new();
+    let mut imports = Vec::new();
+
+    let mut cur = root.walk();
+    for child in root.children(&mut cur) {
+        match child.kind() {
+            "import_directive" => {
+                if let Some(sn) = child.child_by_field_name("source") {
+                    let raw_s = node_text(sn, src)
+                        .trim()
+                        .trim_matches(|c| c == '"' || c == '\'');
+                    if !raw_s.is_empty() {
+                        imports.push(raw_s.to_string());
+                    }
+                }
+            }
+            "contract_declaration"
+            | "abstract_contract_declaration"
+            | "interface_declaration"
+            | "library_declaration" => {
+                if symbols.len() >= 8 {
+                    continue;
+                }
+                let Some(nn) = child.child_by_field_name("name") else {
+                    continue;
+                };
+                let cname = node_text(nn, src);
+                let kind = match child.kind() {
+                    "interface_declaration" => "interface",
+                    "library_declaration" => "library",
+                    "abstract_contract_declaration" => "abstract contract",
+                    _ => {
+                        let mut hc = child.walk();
+                        if child.children(&mut hc).any(|c| c.kind() == "abstract") {
+                            "abstract contract"
+                        } else {
+                            "contract"
+                        }
+                    }
+                };
+                let mut members = Vec::new();
+                if let Some(body) = child.child_by_field_name("body") {
+                    let mut bc = body.walk();
+                    for sub in body.children(&mut bc) {
+                        if members.len() >= 4 {
+                            break;
+                        }
+                        match sub.kind() {
+                            "function_definition" | "modifier_definition" => {
+                                if let Some(mn) = sub.child_by_field_name("name") {
+                                    let mname = node_text(mn, src);
+                                    if !mname.starts_with('_') {
+                                        members.push(mname.to_string());
+                                    }
+                                }
+                            }
+                            "fallback_receive_definition" => {
+                                let mut fc = sub.walk();
+                                let is_recv = sub
+                                    .children(&mut fc)
+                                    .any(|c| c.kind() == "receive" || node_text(c, src) == "receive");
+                                members.push(if is_recv { "receive" } else { "fallback" }.to_string());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let m_str = if members.is_empty() {
+                    String::new()
+                } else {
+                    format!("({})", members.join(","))
+                };
+                symbols.push(format!("{kind} {cname}{m_str}"));
+            }
+            "struct_declaration"
+            | "enum_declaration"
+            | "event_definition"
+            | "error_declaration"
+            | "user_defined_type_definition"
+            | "user_defined_value_type_definition"
+            | "function_definition" => {
+                if symbols.len() >= 8 {
+                    continue;
+                }
+                if let Some(nn) = child.child_by_field_name("name") {
+                    let nm = node_text(nn, src);
+                    let entry = match child.kind() {
+                        "struct_declaration" => format!("struct {nm}"),
+                        "enum_declaration" => format!("enum {nm}"),
+                        "event_definition" => format!("event {nm}"),
+                        "error_declaration" => format!("error {nm}"),
+                        "function_definition" => format!("fn {nm}()"),
+                        _ => format!("type {nm}"),
+                    };
+                    symbols.push(entry);
+                }
+            }
+            _ => {}
+        }
+    }
+    (symbols, imports)
+}
+
 fn detect_git_dirty_paths(root: &Path) -> HashSet<String> {
     if !root.join(".git").exists() {
         return HashSet::new();
@@ -949,6 +1063,7 @@ pub fn scan_workspace(root: &Path, focus: &str, max_files: usize, stale_days: u6
                 | "cpp"
                 | "h"
                 | "hpp"
+                | "sol"
         ) && !fname.ends_with(".d.ts");
 
         if is_code {
@@ -961,6 +1076,7 @@ pub fn scan_workspace(root: &Path, focus: &str, max_files: usize, stale_days: u6
                 "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => extract_ts_js_ast(&txt, &ext),
                 "go" => extract_go_ast(&txt),
                 "rs" => extract_rs_ast(&txt),
+                "sol" => extract_sol_ast(&txt),
                 "c" | "h" | "cc" | "cpp" | "hpp" => extract_c_ast(&txt),
                 _ => (Vec::new(), Vec::new()),
             };
@@ -1106,6 +1222,27 @@ pub fn scan_workspace(root: &Path, focus: &str, max_files: usize, stale_days: u6
                         let rs = rel_h.to_string_lossy().replace('\\', "/");
                         if known_rel.contains(&rs) {
                             matched_rel = rs;
+                        }
+                    }
+                }
+            } else if ext == "sol" {
+                let mut cands = Vec::new();
+                if imp.starts_with('.') {
+                    cands.push(src_dir.join(&imp));
+                } else {
+                    let clean = imp.trim_start_matches('/');
+                    cands.push(root_canon.join(clean));
+                    cands.push(root_canon.join("src").join(clean));
+                    cands.push(root_canon.join("contracts").join(clean));
+                }
+                for cand in cands {
+                    if let Ok(canon_s) = fs::canonicalize(&cand) {
+                        if let Ok(rel_s) = canon_s.strip_prefix(&root_canon) {
+                            let rs = rel_s.to_string_lossy().replace('\\', "/");
+                            if known_rel.contains(&rs) {
+                                matched_rel = rs;
+                                break;
+                            }
                         }
                     }
                 }
@@ -1738,4 +1875,234 @@ pub fn run_cli(args: &[String]) -> i32 {
         print!("{}", render_atlas_md(&data));
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atlas_solidity_erc4626_map_deps_impact_locate_trace_variants_and_surface() {
+        let dir = std::env::temp_dir().join(format!("ap_atlas_sol_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src").join("interfaces")).unwrap();
+        fs::create_dir_all(dir.join("src").join("libraries")).unwrap();
+        fs::create_dir_all(dir.join("test")).unwrap();
+
+        fs::write(
+            dir.join("foundry.toml"),
+            "[profile.default]\nsrc = \"src\"\ntest = \"test\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src").join("interfaces").join("IERC4626.sol"),
+            r#"// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+interface IERC4626 {
+    event Deposit(address indexed caller, address indexed owner, uint256 assets, uint256 shares);
+    error ZeroShares();
+    function deposit(uint256 assets, address receiver) external returns (uint256 shares);
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src").join("libraries").join("VaultMath.sol"),
+            r#"// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+library VaultMath {
+    function mulDivDown(uint256 x, uint256 y, uint256 d) internal pure returns (uint256) {
+        return (x * y) / d;
+    }
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src").join("ERC4626Vault.sol"),
+            r#"// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import { IERC4626 } from "./interfaces/IERC4626.sol";
+import "./libraries/VaultMath.sol";
+
+abstract contract ReentrancyBase {
+    uint256 private _status;
+    modifier nonReentrant() {
+        _status = 1;
+        _;
+        _status = 0;
+    }
+}
+
+contract ERC4626Vault is IERC4626, ReentrancyBase {
+    address public owner;
+    uint256 public totalAssetsStored;
+
+    constructor(address owner_) {
+        owner = owner_;
+    }
+
+    function previewDeposit(uint256 assets) public pure returns (uint256) {
+        return VaultMath.mulDivDown(assets, 9970, 10000);
+    }
+
+    function deposit(uint256 assets, address receiver)
+        external
+        nonReentrant
+        returns (uint256 shares)
+    {
+        shares = previewDeposit(assets);
+        if (shares == 0) revert ZeroShares();
+        totalAssetsStored += assets;
+        emit Deposit(msg.sender, receiver, assets, shares);
+    }
+
+    function guardedUpgrade(address target, bytes calldata payload) external {
+        authorize(msg.sender);
+        target.delegatecall(payload);
+    }
+
+    function unguardedUpgrade(address target, bytes calldata payload) external {
+        target.delegatecall(payload);
+    }
+
+    function authorize(address caller) internal view {
+        require(caller == owner, "not owner");
+    }
+
+    receive() external payable {}
+    fallback() external payable {}
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("test").join("ERC4626Vault.t.sol"),
+            r#"// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import "../src/ERC4626Vault.sol";
+
+contract ERC4626VaultTest {
+    function testDepositMintsShares() public {
+        ERC4626Vault v = new ERC4626Vault(address(this));
+        v.deposit(1000, address(this));
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        // 1. Atlas Map: entrypoints + Solidity symbols + cross-file import hub refs
+        let map = scan_workspace(&dir, "", 20, 90);
+        assert!(
+            map.entrypoints.iter().any(|e| e == "foundry.toml"),
+            "{:?}",
+            map.entrypoints
+        );
+        let vault_rec = map
+            .top_code
+            .iter()
+            .find(|r| r.path == "src/ERC4626Vault.sol")
+            .expect("ERC4626Vault.sol in top_code");
+        assert!(
+            vault_rec
+                .symbols
+                .iter()
+                .any(|s| s.starts_with("abstract contract ReentrancyBase")),
+            "{:?}",
+            vault_rec.symbols
+        );
+        assert!(
+            vault_rec
+                .symbols
+                .iter()
+                .any(|s| s.starts_with("contract ERC4626Vault(")),
+            "{:?}",
+            vault_rec.symbols
+        );
+        let math_rec = map
+            .top_code
+            .iter()
+            .find(|r| r.path == "src/libraries/VaultMath.sol")
+            .expect("VaultMath.sol in top_code");
+        assert!(math_rec.hub_refs >= 1, "{math_rec:?}");
+
+        // 2. Deps: import_directive edges + exported symbols
+        let deps_rep = deps::analyze_module_deps(&dir, "src/ERC4626Vault.sol", 2, SKIP_DIRS);
+        let out_files: Vec<&str> = deps_rep
+            .outbound_imports
+            .iter()
+            .map(|h| h.file.as_str())
+            .collect();
+        assert!(out_files.contains(&"src/interfaces/IERC4626.sol"), "{out_files:?}");
+        assert!(
+            out_files.contains(&"src/libraries/VaultMath.sol"),
+            "{out_files:?}"
+        );
+        assert!(deps_rep.exported_symbols.contains(&"ERC4626Vault".to_string()));
+
+        // 3. Impact: definitions, enclosing `ERC4626Vault.previewDeposit`, and `.t.sol` test_refs separation
+        let imp = impact::analyze_symbol_impact(
+            &dir,
+            &["mulDivDown".to_string(), "deposit".to_string()],
+            SKIP_DIRS,
+        );
+        assert!(imp
+            .definitions
+            .iter()
+            .any(|d| d.symbol == "mulDivDown" && d.file == "src/libraries/VaultMath.sol"));
+        assert!(imp.callers_and_refs.iter().any(|c| {
+            c.symbol == "mulDivDown"
+                && c.file == "src/ERC4626Vault.sol"
+                && c.enclosing == "ERC4626Vault.previewDeposit"
+        }));
+        assert!(imp
+            .test_refs
+            .iter()
+            .any(|t| t.symbol == "deposit" && t.file == "test/ERC4626Vault.t.sol"));
+
+        // 4. Locate: BM25 + Tree-sitter ranks concrete Vault functions and skips `.t.sol`
+        let loc = locate::locate_faults(&dir, "previewDeposit ZeroShares totalAssetsStored", 5);
+        assert!(!loc.hits.is_empty());
+        assert_eq!(loc.hits[0].file, "src/ERC4626Vault.sol");
+        assert_eq!(loc.hits[0].symbol, "deposit");
+
+        // 5. Trace & Variants: multi-hop call chain + PARAM_TAINTED delegatecall & guard asymmetry
+        let tr = trace::trace_symbol_chain_to_opts(
+            &dir,
+            "deposit",
+            Some("mulDivDown"),
+            false,
+            true,
+            4,
+        );
+        assert!(
+            !tr.reachability_paths.is_empty(),
+            "expected deposit -> previewDeposit -> mulDivDown path: {tr:?}"
+        );
+        assert_eq!(tr.reachability_paths[0].hops.len(), 2);
+        assert_eq!(tr.reachability_paths[0].hops[0].arg_taint, "PARAM_TAINTED");
+
+        let var_rep = variants::analyze_variants_with_opts(
+            &dir,
+            Some("delegatecall"),
+            None,
+            None,
+            true,
+        );
+        assert_eq!(var_rep.total_siblings, 2, "{var_rep:?}");
+        assert_eq!(var_rep.guarded_before_count, 1);
+        assert_eq!(var_rep.unguarded_count, 1);
+        assert_eq!(var_rep.siblings[0].function, "unguardedUpgrade");
+        assert!(var_rep.siblings[0].is_outlier);
+
+        // 6. Surface: scans `.sol` files cleanly while skipping `.t.sol` test files
+        let surf = surface::build_surface_map(&dir, 100, 10, false, false);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(surf.scanned_files >= 3, "{surf:?}");
+    }
 }

@@ -13,7 +13,7 @@ use ap_hook::file_lease::{
 use ap_hook::policy_loader::{
     load_policy_from_path_fail_open, resolve_policy_path, validate_policy_file,
 };
-use ap_hook::quiet_frontier::pre_invocation_output;
+use ap_hook::quiet_frontier::pre_invocation_output_with_options;
 use ap_hook::stop_gate::evaluate_stop;
 use ap_hook::wal_undo::{
     extract_edit_target, is_file_modifying_tool, list_entries, resolve_wal_dir, restore_entry,
@@ -89,6 +89,8 @@ struct PreInvocationOpts {
     calls: u64,
     denies: u64,
     alert: Option<String>,
+    policy: Option<PathBuf>,
+    emit_metadata_map: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -166,6 +168,7 @@ where
     let mut workspace: Option<PathBuf> = None;
     let (mut turn, mut calls, mut denies) = (0u64, 0u64, 0u64);
     let mut alert: Option<String> = None;
+    let mut emit_metadata_map = false;
 
     let take_val = |items: &[String], idx: usize, flag: &str| -> Result<String, String> {
         items
@@ -304,6 +307,10 @@ where
                 alert = Some(take_val(&items, i, "--alert")?);
                 i += 2;
             }
+            "--emit-metadata-map" => {
+                emit_metadata_map = true;
+                i += 1;
+            }
             "--scan-ipi" => {
                 scan_ipi = true;
                 i += 1;
@@ -368,6 +375,8 @@ where
             calls,
             denies,
             alert,
+            policy: policy_override,
+            emit_metadata_map,
         }));
     }
     if stop_gate {
@@ -473,7 +482,7 @@ fn print_help() {
          \x20 ap-hook --wal-snapshot [--wal-dir <dir>]   (PreToolUse JSON on stdin)\n\
          \x20 ap-hook wal-list [--wal-dir <dir>]\n\
          \x20 ap-hook wal-restore <id> [--wal-dir <dir>]\n\
-         \x20 ap-hook --pre-invocation --turn <N> --calls <M> --denies <D> [--alert <str>]\n\
+         \x20 ap-hook --pre-invocation --turn <N> --calls <M> --denies <D> [--alert <str>] [--policy <path>] [--emit-metadata-map]\n\
          \x20 ap-hook --stop-gate [--workspace <dir>] [--policy <path>]   (Stop JSON on stdin)\n\
          \x20 ap-hook --version\n\
          \n\
@@ -483,6 +492,19 @@ fn print_help() {
          \x20 3. $XDG_CONFIG_HOME/agent-os/policy.json\n\
          \x20 4. ~/.config/agent-os/policy.json"
     );
+}
+
+fn render_pre_invocation(o: &PreInvocationOpts) -> serde_json::Value {
+    let active =
+        load_policy_from_path_fail_open(resolve_policy_path(o.policy.as_deref()).as_deref());
+    let emit_metadata = o.emit_metadata_map || active.emit_metadata_map;
+    pre_invocation_output_with_options(
+        o.turn,
+        o.calls,
+        o.denies,
+        o.alert.as_deref(),
+        emit_metadata,
+    )
 }
 
 fn main() {
@@ -552,10 +574,7 @@ fn main() {
             }
         }
         HookAction::PreInvocation(o) => {
-            println!(
-                "{}",
-                pre_invocation_output(o.turn, o.calls, o.denies, o.alert.as_deref())
-            );
+            println!("{}", render_pre_invocation(&o));
         }
         HookAction::StopGate(o) => {
             let input: serde_json::Value =
@@ -880,13 +899,133 @@ mod tests {
             })
         );
         assert!(parse_args(vec!["wal-restore".into()]).is_err());
-        assert!(matches!(
+        assert_eq!(
             parse_args(vec!["--pre-invocation".into(), "--turn".into(), "2".into()]).unwrap(),
-            HookAction::PreInvocation(PreInvocationOpts { turn: 2, .. })
-        ));
+            HookAction::PreInvocation(PreInvocationOpts {
+                turn: 2,
+                calls: 0,
+                denies: 0,
+                alert: None,
+                policy: None,
+                emit_metadata_map: false,
+            })
+        );
+        assert_eq!(
+            parse_args(vec![
+                "--pre-invocation".into(),
+                "--turn".into(),
+                "4".into(),
+                "--calls".into(),
+                "9".into(),
+                "--denies".into(),
+                "1".into(),
+                "--alert".into(),
+                "quota low".into(),
+                "--policy".into(),
+                "p.json".into(),
+                "--emit-metadata-map".into(),
+            ])
+            .unwrap(),
+            HookAction::PreInvocation(PreInvocationOpts {
+                turn: 4,
+                calls: 9,
+                denies: 1,
+                alert: Some("quota low".into()),
+                policy: Some(PathBuf::from("p.json")),
+                emit_metadata_map: true,
+            })
+        );
         assert!(parse_args(vec!["--turn".into(), "x".into()]).is_err());
         assert!(parse_args(vec!["--lease-acquire".into()]).is_err());
         assert!(parse_args(vec!["--heal-command".into()]).is_err());
         assert!(parse_args(vec!["--bogus".into()]).is_err());
+    }
+
+    #[test]
+    fn pre_invocation_cli_respects_default_false_policy_and_cli_opt_in() {
+        let dir =
+            std::env::temp_dir().join(format!("ap_hook_preinv_cli_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let missing_policy = dir.join("missing.json");
+        let off_policy = dir.join("off.json");
+        let on_policy = dir.join("on.json");
+        fs::write(
+            &off_policy,
+            r#"{"schema_version": 1, "hooks": {"emit_metadata_map": false}}"#,
+        )
+        .unwrap();
+        fs::write(
+            &on_policy,
+            r#"{"schema_version": 1, "hooks": {"emit_metadata_map": true}}"#,
+        )
+        .unwrap();
+
+        // 1. Default (missing policy, no flag, no alert): {} with zero metadata
+        let out_noop = render_pre_invocation(&PreInvocationOpts {
+            turn: 5,
+            calls: 12,
+            denies: 1,
+            alert: None,
+            policy: Some(missing_policy.clone()),
+            emit_metadata_map: false,
+        });
+        assert_eq!(out_noop, json!({}));
+        assert!(!out_noop.to_string().contains("\"metadata\""));
+
+        // 2. Default (policy emit_metadata_map=false) + alert: scalar systemMessage only, NO metadata
+        let out_alert = render_pre_invocation(&PreInvocationOpts {
+            turn: 5,
+            calls: 12,
+            denies: 1,
+            alert: Some("context 85%".into()),
+            policy: Some(off_policy.clone()),
+            emit_metadata_map: false,
+        });
+        assert_eq!(
+            out_alert["injectSteps"][0]["systemMessage"]["systemMessage"],
+            "context 85%"
+        );
+        assert!(out_alert["injectSteps"][0]["systemMessage"]
+            .get("metadata")
+            .is_none());
+        assert!(!out_alert.to_string().contains("\"metadata\""));
+
+        // 3. Policy opt-in (emit_metadata_map=true) without alert: emits metadata.user_markdown
+        let out_pol_on = render_pre_invocation(&PreInvocationOpts {
+            turn: 5,
+            calls: 12,
+            denies: 1,
+            alert: None,
+            policy: Some(on_policy),
+            emit_metadata_map: false,
+        });
+        assert_eq!(
+            out_pol_on["injectSteps"][0]["systemMessage"]["systemMessage"],
+            ""
+        );
+        assert_eq!(
+            out_pol_on["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"],
+            "[meter] turn=5 | calls=12 | denies=1"
+        );
+
+        // 4. CLI flag opt-in (--emit-metadata-map) overrides false policy
+        let out_cli_on = render_pre_invocation(&PreInvocationOpts {
+            turn: 2,
+            calls: 3,
+            denies: 0,
+            alert: Some("budget alert".into()),
+            policy: Some(off_policy),
+            emit_metadata_map: true,
+        });
+        assert_eq!(
+            out_cli_on["injectSteps"][0]["systemMessage"]["systemMessage"],
+            "budget alert"
+        );
+        assert_eq!(
+            out_cli_on["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"],
+            "[meter] turn=2 | calls=3 | denies=0"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

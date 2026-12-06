@@ -178,7 +178,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum SubCmd {
-    /// Read exact symbol/method (Py/TS/JS/Go/Rust/C), line range, or Markdown heading across 1+ files
+    /// Read exact symbol/method (Py/TS/JS/Go/Rust/C/Solidity), line range, or Markdown heading across 1+ files
     View {
         #[arg(required = true)]
         paths: Vec<PathBuf>,
@@ -232,7 +232,7 @@ enum SubCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Tree-sitter AST-exact workspace symbol rename across Py/TS/JS/Go/Rust/C (ignores comments & strings)
+    /// Tree-sitter AST-exact workspace symbol rename across Py/TS/JS/Go/Rust/C/Solidity (ignores comments & strings)
     Rename {
         old_name: String,
         new_name: String,
@@ -249,7 +249,7 @@ enum SubCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Tree-sitter structural AST pattern codemod/rewrite across Py/TS/JS/Go/Rust/C (supports $VAR & $$$ARGS)
+    /// Tree-sitter structural AST pattern codemod/rewrite across Py/TS/JS/Go/Rust/C/Solidity (supports $VAR & $$$ARGS)
     Rewrite {
         pattern: String,
         replacement: String,
@@ -1308,6 +1308,7 @@ fn is_post_edit_supported_ext(ext: &str) -> bool {
             | "rs"
             | "c"
             | "h"
+            | "sol"
             | "json"
             | "jsonc"
             | "toml"
@@ -1788,6 +1789,108 @@ mod tests {
             "UTF-8 BOM json & UTF-16 BOM py must pass check: {:?}",
             chk.issues
         );
+    }
+
+    #[test]
+    fn solidity_erc4626_view_symbol_atomic_replace_and_rename() {
+        let dir = std::env::temp_dir().join(format!("ap_splice_sol_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("foundry.toml"), "[profile.default]\nsrc = \"src\"\n").unwrap();
+
+        let vault_path = dir.join("src").join("Vault.sol");
+        let sol = r#"// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+interface IVault {
+    function deposit(uint256 assets, address receiver) external returns (uint256 shares);
+}
+
+contract Vault is IVault {
+    uint256 public totalManaged;
+    error ZeroShares();
+
+    constructor(uint256 seed) {
+        totalManaged = seed;
+    }
+
+    function previewDeposit(uint256 assets) public pure returns (uint256) {
+        // previewDeposit comment must not be renamed
+        return assets;
+    }
+
+    function deposit(uint256 assets, address receiver) external returns (uint256 shares) {
+        shares = previewDeposit(assets);
+        totalManaged += assets;
+        if (receiver == address(0)) revert ZeroShares();
+    }
+
+    receive() external payable {}
+}
+"#;
+        fs::write(&vault_path, sol).unwrap();
+
+        // 1. Symbol view works for both qualified `Vault.deposit` and bare `deposit` / `receive`
+        let v_qual = view_single_file(
+            &vault_path,
+            &["Vault.deposit".to_string(), "receive".to_string()],
+            "",
+            "",
+        )
+        .unwrap();
+        assert_eq!(v_qual.blocks.len(), 2);
+        assert!(v_qual.blocks[0]
+            .numbered_source
+            .contains("shares = previewDeposit(assets);"));
+        assert!(v_qual.blocks[1]
+            .numbered_source
+            .contains("receive() external payable"));
+
+        let v_bare = view_single_file(&vault_path, &["deposit".to_string()], "", "").unwrap();
+        assert_eq!(v_bare.blocks[0].start_line, v_qual.blocks[0].start_line);
+
+        // 2. Malformed Solidity symbol edit is rejected by Tree-sitter syntax gate without touching disk
+        let bad_spec = json!([{
+            "op": "replace_symbol",
+            "path": "src/Vault.sol",
+            "symbol": "Vault.deposit",
+            "new": "function deposit(uint256 assets, address receiver) external returns (uint256 shares) {\n    shares = ;\n}"
+        }]);
+        let bad_rc = apply_spec_str(&dir, &bad_spec.to_string(), false, "", false, true);
+        assert_ne!(bad_rc, 0, "malformed Solidity edit must fail syntax gate");
+        assert_eq!(fs::read_to_string(&vault_path).unwrap(), sol);
+
+        // 3. Valid atomic `replace_symbol` applies cleanly and passes `splice check`
+        let good_spec = json!([{
+            "op": "replace_symbol",
+            "path": "src/Vault.sol",
+            "symbol": "Vault.deposit",
+            "new": "function deposit(uint256 assets, address receiver) external returns (uint256 shares) {\n    shares = previewDeposit(assets);\n    if (shares == 0 || receiver == address(0)) revert ZeroShares();\n    totalManaged += assets;\n}"
+        }]);
+        let good_rc = apply_spec_str(&dir, &good_spec.to_string(), false, "", false, true);
+        assert_eq!(good_rc, 0, "valid Solidity symbol replace failed: rc={good_rc}");
+        let updated = fs::read_to_string(&vault_path).unwrap();
+        assert!(updated.contains("if (shares == 0 || receiver == address(0)) revert ZeroShares();"));
+
+        // 4. Workspace AST rename renames identifier across `.sol` while skipping comments
+        let ren = crate::rename::rename_symbol_workspace(
+            &dir,
+            "previewDeposit",
+            "quoteDepositShares",
+            false,
+            false,
+            "",
+            false,
+        );
+        assert!(ren.ok && ren.total_replacements == 2, "{ren:?}");
+        let after_ren = fs::read_to_string(&vault_path).unwrap();
+        assert!(after_ren.contains("function quoteDepositShares(uint256 assets)"));
+        assert!(after_ren.contains("shares = quoteDepositShares(assets);"));
+        assert!(after_ren.contains("// previewDeposit comment must not be renamed"));
+
+        let chk = collect_check_payload(&dir, false, "");
+        let _ = fs::remove_dir_all(&dir);
+        assert!(chk.ok, "Solidity workspace check failed: {:?}", chk.issues);
     }
 
     #[cfg(unix)]

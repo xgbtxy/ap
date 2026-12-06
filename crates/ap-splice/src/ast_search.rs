@@ -33,7 +33,12 @@ pub enum AstQuery {
 
 fn expand_kind_alias(raw: &str) -> Vec<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "call" | "calls" => vec!["call_expression", "call", "invocation_expression"],
+        "call" | "calls" => vec![
+            "call_expression",
+            "call",
+            "invocation_expression",
+            "yul_function_call",
+        ],
         "fn" | "func" | "function" | "method" => vec![
             "function_item",
             "function_definition",
@@ -41,6 +46,10 @@ fn expand_kind_alias(raw: &str) -> Vec<&'static str> {
             "method_definition",
             "method_declaration",
             "arrow_function",
+            "constructor_definition",
+            "fallback_receive_definition",
+            "modifier_definition",
+            "yul_function_definition",
         ],
         "class" | "struct" | "type" => vec![
             "class_definition",
@@ -52,12 +61,28 @@ fn expand_kind_alias(raw: &str) -> Vec<&'static str> {
             "type_spec",
             "type_alias_declaration",
             "type_item",
+            "contract_declaration",
+            "abstract_contract_declaration",
+            "library_declaration",
+            "struct_declaration",
+            "enum_declaration",
+            "user_defined_type_definition",
         ],
+        "contract" | "contracts" => vec![
+            "contract_declaration",
+            "abstract_contract_declaration",
+            "interface_declaration",
+            "library_declaration",
+        ],
+        "modifier" | "modifiers" => vec!["modifier_definition"],
+        "event" | "events" => vec!["event_definition", "emit_statement"],
+        "error" | "errors" => vec!["error_declaration", "revert_statement"],
         "import" | "imports" | "use" => vec![
             "import_statement",
             "import_from_statement",
             "use_declaration",
             "import_declaration",
+            "import_directive",
             "preproc_include",
         ],
         "try" | "catch" | "except" => vec!["try_statement", "catch_clause", "except_clause"],
@@ -65,15 +90,19 @@ fn expand_kind_alias(raw: &str) -> Vec<&'static str> {
             "assignment_expression",
             "assignment",
             "augmented_assignment",
+            "augmented_assignment_expression",
             "short_var_declaration",
+            "yul_assignment",
         ],
-        "if" => vec!["if_statement", "if_expression"],
+        "if" => vec!["if_statement", "if_expression", "yul_if_statement"],
         "loop" | "for" | "while" => vec![
             "for_statement",
             "for_expression",
             "while_statement",
             "while_expression",
+            "do_while_statement",
             "loop_expression",
+            "yul_for_statement",
         ],
         _ => Vec::new(),
     }
@@ -243,6 +272,8 @@ fn is_atomic_literal_kind(kind: &str) -> bool {
             | "template_string"
             | "char_literal"
             | "system_lib_string"
+            | "hex_string_literal"
+            | "unicode_string_literal"
     )
 }
 
@@ -696,5 +727,46 @@ function helper(v: number) { return v + 1; }
         let chits = search_ast_source(ts, "ts", &kcall, 20);
         assert_eq!(chits.len(), 1, "{chits:?}");
         assert!(chits[0].snippet.contains("helper(x)"));
+    }
+
+    #[test]
+    fn solidity_ast_search_matches_contract_modifier_import_and_patterns() {
+        let sol = r#"// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+import { IERC20 } from "./IERC20.sol";
+
+contract Vault {
+    error ZeroShares();
+    event Deposit(address indexed user, uint256 assets);
+    modifier nonReentrant() { _; }
+    function deposit(uint256 assets) external nonReentrant {
+        // target.delegatecall(payload) in comment must be ignored
+        if (assets == 0) revert ZeroShares();
+        uint256 shares = VaultMath.mulDivDown(assets, 9970, 10000);
+        emit Deposit(msg.sender, shares);
+    }
+}
+"#;
+        assert_eq!(
+            search_ast_source(sol, "sol", &AstQuery::parse("kind:import").unwrap(), 10).len(),
+            1
+        );
+        assert_eq!(
+            search_ast_source(sol, "sol", &AstQuery::parse("kind:contract").unwrap(), 10).len(),
+            1
+        );
+        assert_eq!(
+            search_ast_source(sol, "sol", &AstQuery::parse("kind:modifier").unwrap(), 10).len(),
+            1
+        );
+        let mhits = search_ast_source(
+            sol,
+            "sol",
+            &AstQuery::parse("VaultMath.mulDivDown($X, $Y, $D)").unwrap(),
+            10,
+        );
+        assert_eq!(mhits.len(), 1, "{mhits:?}");
+        assert_eq!(mhits[0].captures.get("X").map(String::as_str), Some("assets"));
+        assert!(mhits[0].scope.contains("Vault.deposit"), "{}", mhits[0].scope);
     }
 }

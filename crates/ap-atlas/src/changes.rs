@@ -39,11 +39,27 @@ pub(crate) fn lang_for_ext(ext: &str) -> Option<Language> {
         "go" => Some(tree_sitter_go::LANGUAGE.into()),
         "rs" => Some(tree_sitter_rust::LANGUAGE.into()),
         "c" | "h" => Some(tree_sitter_c::LANGUAGE.into()),
+        "sol" => Some(tree_sitter_solidity::LANGUAGE.into()),
         _ => None,
     }
 }
 
 fn extract_node_name<'a>(node: Node<'a>, src: &'a [u8]) -> Option<&'a str> {
+    if node.kind() == "constructor_definition" {
+        return Some("constructor");
+    }
+    if node.kind() == "fallback_receive_definition" {
+        let mut cur = node.walk();
+        for ch in node.children(&mut cur) {
+            if ch.kind() == "receive" || ch.utf8_text(src).ok() == Some("receive") {
+                return Some("receive");
+            }
+            if ch.kind() == "(" || ch.kind() == "parameter" {
+                break;
+            }
+        }
+        return Some("fallback");
+    }
     if let Some(n) = node.child_by_field_name("name") {
         if let Ok(s) = n.utf8_text(src) {
             let t = s.trim();
@@ -79,6 +95,19 @@ pub(crate) fn collect_symbol_spans(node: Node, src: &[u8], out: &mut Vec<(String
             | "type_alias_declaration"
             | "type_item"
             | "type_spec"
+            | "contract_declaration"
+            | "abstract_contract_declaration"
+            | "library_declaration"
+            | "constructor_definition"
+            | "fallback_receive_definition"
+            | "modifier_definition"
+            | "event_definition"
+            | "error_declaration"
+            | "struct_declaration"
+            | "enum_declaration"
+            | "user_defined_type_definition"
+            | "user_defined_value_type_definition"
+            | "state_variable_declaration"
     );
     if is_decl {
         if let Some(nm) = extract_node_name(node, src) {
@@ -137,6 +166,7 @@ pub fn build_suggested_test_cmds(
         let is_test = is_py_test_rel(&low)
             || is_jsts_test_rel(&low)
             || low.ends_with("_test.go")
+            || low.ends_with(".t.sol")
             || (low.starts_with("tests/") && low.ends_with(".rs"));
         if is_test && seen_paths.insert(norm.clone()) {
             all_paths.push(norm);
@@ -218,6 +248,12 @@ pub fn build_suggested_test_cmds(
     }
     for pkg in go_dirs {
         push_unique(&mut cmds, format!("go test {pkg}"));
+    }
+    if root.join("foundry.toml").is_file()
+        && (all_paths.iter().any(|p| p.to_ascii_lowercase().ends_with(".sol"))
+            || files.iter().any(|f| f.path.to_ascii_lowercase().ends_with(".sol")))
+    {
+        push_unique(&mut cmds, "forge test".to_string());
     }
     cmds
 }

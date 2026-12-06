@@ -66,6 +66,7 @@
     "consecutive_err_hint_threshold": 2,
     "state_gc_max_age_secs": 604800,
     "block_git_no_verify": true,
+    "emit_metadata_map": false,
     "telemetry_rotate_mb": 10,
     "extra_sieve_prefixes": [
       "mvn test",

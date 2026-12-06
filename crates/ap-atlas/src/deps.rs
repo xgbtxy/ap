@@ -96,6 +96,7 @@ fn is_source_ext(ext: &str) -> bool {
             | "go"
             | "c"
             | "h"
+            | "sol"
     )
 }
 
@@ -232,6 +233,94 @@ fn resolve_rust_mod(base_dir: &str, name: &str, known: &HashSet<String>) -> Opti
     ]
     .into_iter()
     .find(|cand| known.contains(cand))
+}
+
+fn load_solidity_remappings(root: &Path) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut parse_entry = |raw: &str| {
+        let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'' || c == ',');
+        if let Some((lhs, rhs)) = trimmed.split_once('=') {
+            // Strip optional context prefix (`ctx:prefix=target`)
+            let key = lhs.rsplit_once(':').map(|(_, k)| k).unwrap_or(lhs).trim();
+            let val = rhs.trim().trim_start_matches("./");
+            if !key.is_empty() && !val.is_empty() {
+                out.push((key.to_string(), val.to_string()));
+            }
+        }
+    };
+    if let Ok(text) = fs::read_to_string(root.join("remappings.txt")) {
+        for line in text.lines() {
+            let l = line.trim();
+            if !l.is_empty() && !l.starts_with('#') {
+                parse_entry(l);
+            }
+        }
+    }
+    if let Ok(text) = fs::read_to_string(root.join("foundry.toml")) {
+        if let Ok(re) = Regex::new(r#"["']([^"'\r\n]+?=[^"'\r\n]+?)["']"#) {
+            let mut in_remap = false;
+            for line in text.lines() {
+                let l = line.trim();
+                if l.starts_with("remappings") && l.contains('=') {
+                    in_remap = true;
+                }
+                if in_remap {
+                    for cap in re.captures_iter(l) {
+                        if let Some(m) = cap.get(1) {
+                            parse_entry(m.as_str());
+                        }
+                    }
+                    if l.contains(']') {
+                        in_remap = false;
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+    out
+}
+
+fn resolve_solidity_import(
+    base_dir: &str,
+    spec: &str,
+    known: &HashSet<String>,
+    remappings: &[(String, String)],
+) -> Option<String> {
+    if spec.starts_with("./") || spec.starts_with("../") {
+        return norm_rel_join(base_dir, spec).filter(|p| known.contains(p));
+    }
+    for (prefix, target) in remappings {
+        if let Some(rest) = spec.strip_prefix(prefix.as_str()) {
+            let joined = format!("{}{}", target.trim_end_matches('/'), if rest.is_empty() || rest.starts_with('/') { rest.to_string() } else { format!("/{rest}") });
+            if let Some(norm) = norm_rel_join("", &joined) {
+                if known.contains(&norm) {
+                    return Some(norm);
+                }
+            }
+        }
+    }
+    let clean = spec.trim_start_matches('/');
+    let mut cands = vec![
+        clean.to_string(),
+        format!("src/{clean}"),
+        format!("contracts/{clean}"),
+        format!("lib/{clean}"),
+        format!("node_modules/{clean}"),
+    ];
+    if let Some((pkg, rest)) = clean.split_once('/') {
+        let pkg_clean = pkg.trim_start_matches('@');
+        cands.push(format!("lib/{pkg_clean}/src/{rest}"));
+        cands.push(format!("lib/{pkg_clean}/contracts/{rest}"));
+    }
+    for cand in cands {
+        if let Some(norm) = norm_rel_join("", &cand) {
+            if known.contains(&norm) {
+                return Some(norm);
+            }
+        }
+    }
+    None
 }
 
 fn collect_file_edges(
@@ -418,6 +507,37 @@ fn collect_file_edges(
                 }
             }
         }
+        "sol" => {
+            let mut parser = Parser::new();
+            if parser
+                .set_language(&tree_sitter_solidity::LANGUAGE.into())
+                .is_ok()
+            {
+                if let Some(tree) = parser.parse(text, None) {
+                    let src = text.as_bytes();
+                    let remappings = load_solidity_remappings(root);
+                    let root_n = tree.root_node();
+                    let mut cur = root_n.walk();
+                    for child in root_n.children(&mut cur) {
+                        if child.kind() == "import_directive" {
+                            if let Some(sn) = child.child_by_field_name("source") {
+                                if let Ok(raw_s) = sn.utf8_text(src) {
+                                    let spec =
+                                        raw_s.trim().trim_matches(|c| c == '"' || c == '\'');
+                                    if !spec.is_empty() {
+                                        if let Some(t) =
+                                            resolve_solidity_import(dir, spec, known, &remappings)
+                                        {
+                                            push_edge(t, format!("import \"{spec}\""));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         _ => {}
     }
 
@@ -594,6 +714,8 @@ fn is_test_or_entry_rel(rel: &str) -> bool {
     fname.starts_with("test_")
         || fname.ends_with("_test.go")
         || fname.ends_with("_test.py")
+        || fname.ends_with(".t.sol")
+        || fname.ends_with(".s.sol")
         || matches!(
             stem,
             "main"
@@ -614,7 +736,13 @@ fn is_test_or_entry_rel(rel: &str) -> bool {
 
 fn load_manifest_blob(root: &Path) -> String {
     let mut out = String::new();
-    for cand in ["package.json", "Cargo.toml", "pyproject.toml", "index.html"] {
+    for cand in [
+        "package.json",
+        "Cargo.toml",
+        "pyproject.toml",
+        "foundry.toml",
+        "index.html",
+    ] {
         let p = root.join(cand);
         if let Ok(bytes) = fs::read(p) {
             let take = bytes.len().min(256 * 1024);
@@ -755,6 +883,8 @@ fn collect_dead_code(
         "setup",
         "teardown",
         "constructor",
+        "fallback",
+        "receive",
         "toString",
         "valueOf",
         "serialize",

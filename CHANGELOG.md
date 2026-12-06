@@ -1,5 +1,10 @@
 # Changelog
 
+## v2.99.0
+- feat(ast): native Solidity (`.sol`, `tree-sitter-solidity 1.2.13`) Tree-sitter AST support across `ap-atlas` (outline, deps + Foundry remappings, impact, locate, surface, trace `delegatecall`/`selfdestruct` taint & guard-asymmetry variants), `ap-splice` (`read --symbol`, `Contract.fn` qualified lookup, atomic replace/rename/rewrite), and `ap` CLI/MCP (7 compiled grammars).
+- fix(ap-hook): default `emit_metadata_map: false` on `PreInvocation` to eliminate Antigravity v2.38.0 `hookcaller.go:56` (`utils.scrubMessage`) protobuf map-scrub panics; opt-in via policy or `--emit-metadata-map`.
+- feat(toolkits): zero-dependency Python `toolkits/offload` (elastic compute spillover planner, fail-closed air-gap/device-path/symlink guard, ReDoS-safe secret scrubber, strict finite-JSON Schema validator).
+
 ## v2.98.0
 - feat(toolkits): zero-dependency Python `toolkits/codemode` (BM25 MCP tool-schema compression + fail-closed exec validator) and `toolkits/otel` (OpenTelemetry GenAI bridge with redaction); CI `toolkits-test` job.
 

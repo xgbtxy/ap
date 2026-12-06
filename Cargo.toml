@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2.98.0"
+version = "2.99.0"
 edition = "2021"
 rust-version = "1.80"
 license = "MIT"
@@ -39,6 +39,7 @@ tree-sitter-go = "0.25"
 tree-sitter-javascript = "0.25"
 tree-sitter-python = "0.25"
 tree-sitter-rust = "0.24"
+tree-sitter-solidity = "1.2.13"
 tree-sitter-typescript = "0.23"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
 

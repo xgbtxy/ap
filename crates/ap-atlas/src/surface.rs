@@ -515,6 +515,7 @@ fn is_scannable_text_ext(ext: &str, file_name: &str) -> bool {
             | "cpp"
             | "h"
             | "hpp"
+            | "sol"
             | "java"
             | "kt"
             | "cs"
@@ -688,7 +689,8 @@ fn scan_text_into(
         || low_rel.contains("/tests/")
         || low_rel.contains(".test.")
         || low_rel.contains(".spec.")
-        || low_rel.contains("_test.");
+        || low_rel.contains("_test.")
+        || low_rel.ends_with(".t.sol");
     if is_test {
         return;
     }

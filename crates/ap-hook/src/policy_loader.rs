@@ -38,6 +38,9 @@ pub struct PolicyHooks {
     pub blocked_stop_phrases: Vec<String>,
     /// WAL undo directory override.
     pub wal_dir: Option<String>,
+    /// Opt-in emission of `metadata.user_markdown` map in `PreInvocation` output.
+    /// Defaults to `false` to prevent runtime panics on Antigravity v2.38.0 (`hookcaller.go:56`).
+    pub emit_metadata_map: bool,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -51,6 +54,7 @@ pub struct PolicyFile {
     pub denied_content_indicators: Vec<String>,
     pub extra_sieve_prefixes: Vec<String>,
     pub telemetry_rotate_mb: Option<u64>,
+    pub emit_metadata_map: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -64,6 +68,7 @@ pub struct ActivePolicy {
     pub handoff_path: Option<String>,
     pub blocked_stop_phrases: Vec<String>,
     pub wal_dir: Option<String>,
+    pub emit_metadata_map: bool,
 }
 
 impl Default for ActivePolicy {
@@ -78,6 +83,7 @@ impl Default for ActivePolicy {
             handoff_path: None,
             blocked_stop_phrases: Vec::new(),
             wal_dir: None,
+            emit_metadata_map: false,
         }
     }
 }
@@ -250,6 +256,7 @@ pub fn compile_policy(pf: &PolicyFile) -> ActivePolicy {
         handoff_path: non_empty(&pf.hooks.handoff_path),
         blocked_stop_phrases,
         wal_dir: non_empty(&pf.hooks.wal_dir).map(|s| expand_tilde_prefix(&s)),
+        emit_metadata_map: pf.hooks.emit_metadata_map || pf.emit_metadata_map.unwrap_or(false),
     }
 }
 
@@ -366,6 +373,7 @@ pub fn validate_policy_file(path: &Path) -> (i32, Value) {
             "ok": true,
             "path": path_str,
             "schema_version": sv,
+            "emit_metadata_map": compiled.emit_metadata_map,
             "counts": {
                 "denied_path_patterns": compiled.denied_path_patterns.len(),
                 "denied_content_indicators": compiled.denied_content_indicators.len(),
@@ -474,8 +482,10 @@ mod tests {
         assert_eq!(code, 0, "rep={rep}");
         assert_eq!(rep["ok"], true);
         assert_eq!(rep["schema_version"], 1);
+        assert_eq!(rep["emit_metadata_map"], false);
         assert_eq!(rep["counts"]["extra_sieve_prefixes"], 2);
         let pol = load_policy_from_path_fail_open(Some(&example));
+        assert!(!pol.emit_metadata_map);
         assert!(pol.matches_extra_sieve_prefix("mvn test -q"));
         assert!(pol.matches_extra_sieve_prefix("gradle test --info"));
         assert_eq!(
@@ -501,5 +511,41 @@ mod tests {
         };
         let compiled = compile_policy(&pf);
         assert_eq!(compiled.extra_sieve_prefixes, vec!["cargo test"]);
+    }
+
+    #[test]
+    fn emit_metadata_map_defaults_false_and_honours_opt_in() {
+        assert!(!ActivePolicy::default().emit_metadata_map);
+        assert!(!PolicyHooks::default().emit_metadata_map);
+
+        let dir = std::env::temp_dir().join(format!("ap_policy_meta_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+
+        // Omitted -> defaults to false
+        let p_default = dir.join("default.json");
+        fs::write(&p_default, r#"{"schema_version": 1, "hooks": {}}"#).unwrap();
+        let (code, rep) = validate_policy_file(&p_default);
+        assert_eq!(code, 0, "rep={rep}");
+        assert_eq!(rep["emit_metadata_map"], false);
+        assert!(!load_policy_from_path_fail_open(Some(&p_default)).emit_metadata_map);
+
+        // Explicit opt-in via hooks.emit_metadata_map -> true
+        let p_opt_in = dir.join("opt_in.json");
+        fs::write(
+            &p_opt_in,
+            r#"{"schema_version": 1, "hooks": {"emit_metadata_map": true}}"#,
+        )
+        .unwrap();
+        let (code, rep) = validate_policy_file(&p_opt_in);
+        assert_eq!(code, 0, "rep={rep}");
+        assert_eq!(rep["emit_metadata_map"], true);
+        assert!(load_policy_from_path_fail_open(Some(&p_opt_in)).emit_metadata_map);
+
+        // Flat top-level alias -> true
+        let p_flat = dir.join("flat.json");
+        fs::write(&p_flat, r#"{"schema_version": 1, "emit_metadata_map": true}"#).unwrap();
+        assert!(load_policy_from_path_fail_open(Some(&p_flat)).emit_metadata_map);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

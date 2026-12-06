@@ -21,7 +21,21 @@ const SKIP_DIRS: &[&str] = &[
 ];
 
 const GENERIC_SYMS: &[&str] = &[
-    "new", "main", "run", "get", "set", "init", "default", "drop", "fmt", "from", "into", "test",
+    "new",
+    "main",
+    "run",
+    "get",
+    "set",
+    "init",
+    "default",
+    "drop",
+    "fmt",
+    "from",
+    "into",
+    "test",
+    "constructor",
+    "fallback",
+    "receive",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

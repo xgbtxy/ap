@@ -135,7 +135,7 @@ fn infer_seed_sinks(all_fns: &[FnDef], seed: &str) -> Vec<String> {
     }
 }
 
-/// AST structural sibling & guard-asymmetry sweeper across Py/TS/JS/Go/Rust/C/C++.
+/// AST structural sibling & guard-asymmetry sweeper across Py/TS/JS/Go/Rust/C/C++/Solidity.
 /// Finds all sibling functions invoking matching sink(s), classifies `GUARD_BEFORE` / `GUARD_AFTER` /
 /// `UNGUARDED`, computes sibling guard-asymmetry ratio, and ranks unguarded outliers first.
 pub fn analyze_variants(

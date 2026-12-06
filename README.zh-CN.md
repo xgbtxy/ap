@@ -32,8 +32,8 @@
   ```bash
   docker build -t ap-mcp . && docker run -i --rm -v "$PWD:/workspace:ro" ap-mcp
   ```
-- **Cargo：** `cargo install --git https://github.com/xgbtxy/ap --tag v2.98.0 --locked`
-- **发布二进制 + 校验和：** 从 [v2.98.0](https://github.com/xgbtxy/ap/releases/tag/v2.98.0) 下载，对照 `SHA256SUMS` 校验（`sha256sum -c SHA256SUMS --ignore-missing`，Windows 用 `Get-FileHash -Algorithm SHA256`）。
+- **Cargo：** `cargo install --git https://github.com/xgbtxy/ap --tag v2.99.0 --locked`
+- **发布二进制 + 校验和：** 从 [v2.99.0](https://github.com/xgbtxy/ap/releases/tag/v2.99.0) 下载，对照 `SHA256SUMS` 校验（`sha256sum -c SHA256SUMS --ignore-missing`，Windows 用 `Get-FileHash -Algorithm SHA256`）。
 - **Antigravity：** 复制自包含 [`plugin/`](./plugin/plugin.json) 包并运行 `plugin/install.ps1` / `plugin/install.sh`。
 
 **一行快装（跟随 `main`，未固定版本）：**
@@ -172,7 +172,7 @@ ap audit --maintainer
 
 <br/>
 
-- **纯 Rust 零耦合单文件架构**：1 个原生二进制内聚 7 个物理隔离 crate（`crates/ap-{atlas,splice,probe,sieve,guard,recall,baton}`），子 crate 之间 `0` 相互依赖，内置 SQLite FTS5 与 6 语言编译态 Tree-sitter C 语法树，常驻提示词仅 `390` Tokens。
+- **纯 Rust 零耦合单文件架构**：1 个原生二进制内聚 7 个物理隔离 crate（`crates/ap-{atlas,splice,probe,sieve,guard,recall,baton}`），子 crate 之间 `0` 相互依赖，内置 SQLite FTS5 与 7 语言编译态 Tree-sitter C 语法树（Py/TS/JS/Go/Rust/C/Solidity），常驻提示词仅 `390` Tokens。
 - **一键复现底层微基准**：运行 `ap bench`（详见 [`bench/results.json`](./bench/results.json)）。
 - **深度工程文档**：
   - [四源递归共维护指南与一键提示词 (`CONTRIBUTING.zh-CN.md`)](./CONTRIBUTING.zh-CN.md) | [Contributing (`CONTRIBUTING.md`)](./CONTRIBUTING.md) | [PR 交付规范 (`.github/PULL_REQUEST_TEMPLATE.md`)](./.github/PULL_REQUEST_TEMPLATE.md)
@@ -187,6 +187,7 @@ ap audit --maintainer
 
 - `toolkits/codemode`：BM25 MCP 工具 schema 压缩 + 失败即拒绝的执行校验器（仅标准库）。
 - `toolkits/otel`：OpenTelemetry GenAI 桥，含脱敏与策略化路径校验（仅标准库）。
+- `toolkits/offload`：弹性算力外溢规划器，含失败即拒绝隔离/符号链接守卫、线性时间密钥脱敏与严格 JSON Schema 校验器（仅标准库）。
 
 运行：`python3 -m unittest discover -s toolkits -v`。
 

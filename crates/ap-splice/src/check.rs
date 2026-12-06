@@ -297,6 +297,9 @@ fn detect_test_command(
     if root.join("go.mod").is_file() && which_exists("go") {
         return Some(vec!["go".into(), "test".into(), "./...".into()]);
     }
+    if root.join("foundry.toml").is_file() && which_exists("forge") {
+        return Some(vec!["forge".into(), "test".into()]);
+    }
 
     let py_tests: Vec<&PathBuf> = py_files
         .iter()
@@ -479,6 +482,7 @@ pub fn collect_check_payload(
                 | "rs"
                 | "c"
                 | "h"
+                | "sol"
                 | "ts"
                 | "tsx"
                 | "js"
@@ -509,7 +513,18 @@ pub fn collect_check_payload(
 
         if matches!(
             ext.as_str(),
-            "py" | "json" | "go" | "rs" | "c" | "h" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs"
+            "py" | "json"
+                | "go"
+                | "rs"
+                | "c"
+                | "h"
+                | "sol"
+                | "ts"
+                | "tsx"
+                | "js"
+                | "jsx"
+                | "mjs"
+                | "cjs"
         ) && !fname.ends_with(".d.ts")
         {
             if let Err(syn_err) = verify_syntax(txt, &ext) {
@@ -548,7 +563,7 @@ pub fn collect_check_payload(
             "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" if !fname.ends_with(".d.ts") => {
                 ts_js_files.push(p);
             }
-            "rs" | "go" | "c" | "h" => {
+            "rs" | "go" | "c" | "h" | "sol" => {
                 rs_go_c_files += 1;
             }
             _ => {}

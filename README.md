@@ -32,8 +32,8 @@ No `Python`, no `Node`, no `Playwright`, no `Docker`, and **zero new commands to
   ```bash
   docker build -t ap-mcp . && docker run -i --rm -v "$PWD:/workspace:ro" ap-mcp
   ```
-- **Cargo:** `cargo install --git https://github.com/xgbtxy/ap --tag v2.98.0 --locked`
-- **Release binary + checksum:** download from [v2.98.0](https://github.com/xgbtxy/ap/releases/tag/v2.98.0), then verify against `SHA256SUMS` (`sha256sum -c SHA256SUMS --ignore-missing`, or `Get-FileHash -Algorithm SHA256` on Windows).
+- **Cargo:** `cargo install --git https://github.com/xgbtxy/ap --tag v2.99.0 --locked`
+- **Release binary + checksum:** download from [v2.99.0](https://github.com/xgbtxy/ap/releases/tag/v2.99.0), then verify against `SHA256SUMS` (`sha256sum -c SHA256SUMS --ignore-missing`, or `Get-FileHash -Algorithm SHA256` on Windows).
 - **Antigravity:** copy the self-contained [`plugin/`](./plugin/plugin.json) bundle and run `plugin/install.ps1` / `plugin/install.sh`.
 
 **Quick one-liner (tracks `main`, unpinned):**
@@ -173,7 +173,7 @@ ap audit --maintainer
 
 <br/>
 
-- **Zero-Coupling Single Binary**: 1 native Rust binary backed by 7 isolated crates (`crates/ap-{atlas,splice,probe,sieve,guard,recall,baton}`) with `0` sibling crate dependencies, bundled SQLite FTS5, 6 compiled Tree-sitter C grammars (Py/TS/JS/Go/Rust/C), and `390` total idle frontmatter tokens.
+- **Zero-Coupling Single Binary**: 1 native Rust binary backed by 7 isolated crates (`crates/ap-{atlas,splice,probe,sieve,guard,recall,baton}`) with `0` sibling crate dependencies, bundled SQLite FTS5, 7 compiled Tree-sitter C grammars (Py/TS/JS/Go/Rust/C/Solidity), and `390` total idle frontmatter tokens.
 - **Reproduce Micro-Benchmarks**: Run `ap bench` (see [`bench/results.json`](./bench/results.json)).
 - **Engineering Docs**:
   - [Co-Maintaining `ap` &amp; 4-Source Recursive Prompt (`CONTRIBUTING.md`)](./CONTRIBUTING.md) | [共同维护指南 (`CONTRIBUTING.zh-CN.md`)](./CONTRIBUTING.zh-CN.md) | [PR Spec (`.github/PULL_REQUEST_TEMPLATE.md`)](./.github/PULL_REQUEST_TEMPLATE.md)
@@ -188,6 +188,7 @@ ap audit --maintainer
 
 - `toolkits/codemode`: BM25 MCP tool-schema compression and a fail-closed exec validator (stdlib only).
 - `toolkits/otel`: OpenTelemetry GenAI bridge with redaction and policy-driven path validation (stdlib only).
+- `toolkits/offload`: Elastic compute spillover planner with fail-closed air-gap/symlink guard, linear-time secret scrubber, and strict JSON Schema validator (stdlib only).
 
 Run: `python3 -m unittest discover -s toolkits -v`.
 

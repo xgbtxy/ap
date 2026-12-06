@@ -39,6 +39,7 @@ fn lang_for_ext(ext: &str) -> Option<Language> {
         "go" => Some(tree_sitter_go::LANGUAGE.into()),
         "rs" => Some(tree_sitter_rust::LANGUAGE.into()),
         "c" | "h" => Some(tree_sitter_c::LANGUAGE.into()),
+        "sol" => Some(tree_sitter_solidity::LANGUAGE.into()),
         _ => None,
     }
 }
@@ -54,6 +55,7 @@ fn is_test_path(rel: &str) -> bool {
         || low.rsplit('/').next().unwrap_or("").starts_with("test_")
         || low.ends_with("_test.go")
         || low.ends_with("_test.py")
+        || low.ends_with(".t.sol")
 }
 
 fn classify_ident_node(node: Node) -> &'static str {
@@ -80,6 +82,18 @@ fn classify_ident_node(node: Node) -> &'static str {
                 | "type_alias_declaration"
                 | "type_item"
                 | "type_spec"
+                | "contract_declaration"
+                | "abstract_contract_declaration"
+                | "library_declaration"
+                | "modifier_definition"
+                | "event_definition"
+                | "error_declaration"
+                | "struct_declaration"
+                | "enum_declaration"
+                | "user_defined_type_definition"
+                | "user_defined_value_type_definition"
+                | "state_variable_declaration"
+                | "constant_variable_declaration"
         ) {
             if let Some(nm) = p.child_by_field_name("name") {
                 if nm.id() == node.id()
@@ -99,10 +113,20 @@ fn classify_ident_node(node: Node) -> &'static str {
         if depth <= 2
             && matches!(
                 pk,
-                "call_expression" | "new_expression" | "macro_invocation"
+                "call_expression"
+                    | "new_expression"
+                    | "macro_invocation"
+                    | "emit_statement"
+                    | "revert_statement"
+                    | "modifier_invocation"
             )
         {
-            if let Some(func_n) = p.child_by_field_name("function").or_else(|| p.child(0)) {
+            if let Some(func_n) = p
+                .child_by_field_name("function")
+                .or_else(|| p.child_by_field_name("name"))
+                .or_else(|| p.child_by_field_name("error"))
+                .or_else(|| p.child(0))
+            {
                 if func_n.start_byte() <= node.start_byte() && node.end_byte() <= func_n.end_byte()
                 {
                     return "call";
@@ -137,10 +161,28 @@ fn find_enclosing_symbol(node: Node, src: &[u8]) -> String {
                     | "function_item"
                     | "method_definition"
                     | "method_declaration"
+                    | "constructor_definition"
+                    | "fallback_receive_definition"
+                    | "modifier_definition"
             )
             && !is_own_decl_name(p)
         {
-            if let Some(nm) = p
+            if pk == "constructor_definition" {
+                fn_name = Some("constructor".to_string());
+            } else if pk == "fallback_receive_definition" {
+                let mut is_recv = false;
+                let mut fc = p.walk();
+                for c in p.children(&mut fc) {
+                    if c.kind() == "receive" || c.utf8_text(src).ok() == Some("receive") {
+                        is_recv = true;
+                        break;
+                    }
+                    if c.kind() == "(" || c.kind() == "parameter" {
+                        break;
+                    }
+                }
+                fn_name = Some(if is_recv { "receive" } else { "fallback" }.to_string());
+            } else if let Some(nm) = p
                 .child_by_field_name("name")
                 .and_then(|n| n.utf8_text(src).ok())
             {
@@ -169,7 +211,14 @@ fn find_enclosing_symbol(node: Node, src: &[u8]) -> String {
         } else if owner_name.is_none()
             && matches!(
                 pk,
-                "class_declaration" | "class_definition" | "struct_item" | "impl_item"
+                "class_declaration"
+                    | "class_definition"
+                    | "struct_item"
+                    | "impl_item"
+                    | "contract_declaration"
+                    | "abstract_contract_declaration"
+                    | "interface_declaration"
+                    | "library_declaration"
             )
             && !is_own_decl_name(p)
         {
@@ -206,7 +255,7 @@ fn collect_ast_hits(
     if kind.contains("comment") || kind.contains("string") {
         return;
     }
-    if kind.contains("identifier") && node.child_count() == 0 {
+    if (kind.contains("identifier") || kind == "enum_value") && node.child_count() == 0 {
         if let Ok(txt) = node.utf8_text(src) {
             if targets.contains(txt) {
                 let ln = node.start_position().row + 1;

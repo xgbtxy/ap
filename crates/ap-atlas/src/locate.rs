@@ -140,6 +140,7 @@ fn parser_for_ext(ext: &str) -> Option<Parser> {
         "go" => tree_sitter_go::LANGUAGE.into(),
         "rs" => tree_sitter_rust::LANGUAGE.into(),
         "c" | "h" => tree_sitter_c::LANGUAGE.into(),
+        "sol" => tree_sitter_solidity::LANGUAGE.into(),
         _ => return None,
     };
     p.set_language(&lang).ok()?;
@@ -147,6 +148,21 @@ fn parser_for_ext(ext: &str) -> Option<Parser> {
 }
 
 fn node_name(node: Node, src: &[u8]) -> Option<String> {
+    if node.kind() == "constructor_definition" {
+        return Some("constructor".to_string());
+    }
+    if node.kind() == "fallback_receive_definition" {
+        let mut cur = node.walk();
+        for ch in node.children(&mut cur) {
+            if ch.kind() == "receive" || ch.utf8_text(src).ok() == Some("receive") {
+                return Some("receive".to_string());
+            }
+            if ch.kind() == "(" || ch.kind() == "parameter" {
+                break;
+            }
+        }
+        return Some("fallback".to_string());
+    }
     if let Some(n) = node.child_by_field_name("name") {
         if let Ok(s) = n.utf8_text(src) {
             return Some(s.trim().to_string());
@@ -173,8 +189,17 @@ fn extract_units_from_tree(
             | "method_definition"
             | "function_item"
             | "method_declaration"
+            | "constructor_definition"
+            | "fallback_receive_definition"
+            | "modifier_definition"
     );
-    if is_fn {
+    let skip_bodyless_sol = rel.to_ascii_lowercase().ends_with(".sol")
+        && matches!(
+            kind,
+            "function_definition" | "fallback_receive_definition" | "modifier_definition"
+        )
+        && node.child_by_field_name("body").is_none();
+    if is_fn && !skip_bodyless_sol {
         if let Some(name) = node_name(node, src.as_bytes()) {
             let s_line = node.start_position().row + 1;
             let e_line = (node.end_position().row + 1).min(src_lines.len());
@@ -247,7 +272,8 @@ pub fn locate_faults(root: &Path, query: &str, top_k: usize) -> LocateReport {
                 || rel_low.starts_with("tests/")
                 || rel_low.contains(".test.")
                 || rel_low.contains(".spec.")
-                || rel_low.contains("_test."))
+                || rel_low.contains("_test.")
+                || rel_low.ends_with(".t.sol"))
         {
             continue;
         }

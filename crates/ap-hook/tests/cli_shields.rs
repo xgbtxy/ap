@@ -240,8 +240,25 @@ fn cli_wal_snapshot_ignores_non_edit_tools_and_secrets() {
 }
 
 #[test]
-fn cli_pre_invocation_meter_is_zero_token() {
-    let out = Command::new(ap_hook_bin())
+fn cli_pre_invocation_default_is_zero_panic_and_supports_opt_in_metadata() {
+    let tmp = tempfile::tempdir().unwrap();
+    let policy_on = tmp.path().join("policy_on.json");
+    fs::write(
+        &policy_on,
+        r#"{"schema_version":1,"hooks":{"emit_metadata_map":true}}"#,
+    )
+    .unwrap();
+    let policy_off = tmp.path().join("policy_off.json");
+    fs::write(
+        &policy_off,
+        r#"{"schema_version":1,"hooks":{"emit_metadata_map":false}}"#,
+    )
+    .unwrap();
+
+    // 1. Default (no alert, no opt-in): empty JSON object, NEVER contains "metadata"
+    let out_default = Command::new(ap_hook_bin())
+        .env_remove("AGENT_OS_POLICY")
+        .env("XDG_CONFIG_HOME", tmp.path())
         .args([
             "--pre-invocation",
             "--turn",
@@ -253,11 +270,83 @@ fn cli_pre_invocation_meter_is_zero_token() {
         ])
         .output()
         .unwrap();
-    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    let sm = &v["injectSteps"][0]["systemMessage"];
-    assert_eq!(sm["systemMessage"], "");
+    assert!(out_default.status.success());
+    let raw_default = String::from_utf8_lossy(&out_default.stdout);
+    assert!(!raw_default.contains("\"metadata\""), "raw={raw_default}");
+    let v_default: Value = serde_json::from_str(raw_default.trim()).unwrap();
+    assert_eq!(v_default, serde_json::json!({}));
+
+    // 2. Default (policy emit_metadata_map=false) + alert: scalar systemMessage ONLY, NO metadata
+    let out_alert = Command::new(ap_hook_bin())
+        .args([
+            "--pre-invocation",
+            "--turn",
+            "4",
+            "--calls",
+            "9",
+            "--denies",
+            "2",
+            "--alert",
+            "budget 90% used",
+            "--policy",
+            policy_off.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out_alert.status.success());
+    let raw_alert = String::from_utf8_lossy(&out_alert.stdout);
+    assert!(!raw_alert.contains("\"metadata\""), "raw={raw_alert}");
+    let v_alert: Value = serde_json::from_str(raw_alert.trim()).unwrap();
+    let sm_alert = &v_alert["injectSteps"][0]["systemMessage"];
+    assert_eq!(sm_alert["systemMessage"], "budget 90% used");
+    assert!(sm_alert.get("metadata").is_none());
+
+    // 3. Opt-in via --emit-metadata-map flag: emits metadata.user_markdown with empty systemMessage
+    let out_cli_opt_in = Command::new(ap_hook_bin())
+        .env_remove("AGENT_OS_POLICY")
+        .env("XDG_CONFIG_HOME", tmp.path())
+        .args([
+            "--pre-invocation",
+            "--turn",
+            "4",
+            "--calls",
+            "9",
+            "--denies",
+            "2",
+            "--emit-metadata-map",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_cli_opt_in.status.success());
+    let v_cli: Value = serde_json::from_slice(&out_cli_opt_in.stdout).unwrap();
+    let sm_cli = &v_cli["injectSteps"][0]["systemMessage"];
+    assert_eq!(sm_cli["systemMessage"], "");
     assert_eq!(
-        sm["metadata"]["user_markdown"],
+        sm_cli["metadata"]["user_markdown"],
+        "[meter] turn=4 | calls=9 | denies=2"
+    );
+
+    // 4. Opt-in via policy hooks.emit_metadata_map=true: emits metadata.user_markdown
+    let out_pol_opt_in = Command::new(ap_hook_bin())
+        .args([
+            "--pre-invocation",
+            "--turn",
+            "4",
+            "--calls",
+            "9",
+            "--denies",
+            "2",
+            "--policy",
+            policy_on.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out_pol_opt_in.status.success());
+    let v_pol: Value = serde_json::from_slice(&out_pol_opt_in.stdout).unwrap();
+    let sm_pol = &v_pol["injectSteps"][0]["systemMessage"];
+    assert_eq!(sm_pol["systemMessage"], "");
+    assert_eq!(
+        sm_pol["metadata"]["user_markdown"],
         "[meter] turn=4 | calls=9 | denies=2"
     );
 }

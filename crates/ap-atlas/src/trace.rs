@@ -55,6 +55,8 @@ pub(crate) const NOTABLE_SINKS: &[&str] = &[
     "ShellExecute",
     "CreateProcess",
     "dangerouslySetInnerHTML",
+    "delegatecall",
+    "selfdestruct",
 ];
 
 fn is_false(b: &bool) -> bool {
@@ -189,6 +191,7 @@ fn parser_for_ext(ext: &str) -> Option<Parser> {
         "js" | "jsx" | "mjs" | "cjs" => tree_sitter_javascript::LANGUAGE.into(),
         "go" => tree_sitter_go::LANGUAGE.into(),
         "rs" => tree_sitter_rust::LANGUAGE.into(),
+        "sol" => tree_sitter_solidity::LANGUAGE.into(),
         "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => tree_sitter_c::LANGUAGE.into(),
         _ => return None,
     };
@@ -287,6 +290,21 @@ pub(crate) fn clean_fn_name(raw: &str) -> String {
 }
 
 fn node_name(node: Node, src: &[u8]) -> Option<String> {
+    if node.kind() == "constructor_definition" {
+        return Some("constructor".to_string());
+    }
+    if node.kind() == "fallback_receive_definition" {
+        let mut cur = node.walk();
+        for ch in node.children(&mut cur) {
+            if ch.kind() == "receive" || ch.utf8_text(src).ok() == Some("receive") {
+                return Some("receive".to_string());
+            }
+            if ch.kind() == "(" || ch.kind() == "parameter" {
+                break;
+            }
+        }
+        return Some("fallback".to_string());
+    }
     if let Some(n) = node.child_by_field_name("name") {
         if let Ok(s) = n.utf8_text(src) {
             let cleaned = clean_fn_name(s);
@@ -341,6 +359,21 @@ fn find_param_names(fn_node: Node, src: &[u8]) -> Vec<String> {
             for field in ["parameters", "parameter_list"] {
                 if let Some(pn) = decl.child_by_field_name(field) {
                     collect_param_idents_ordered(pn, src, &mut params);
+                }
+            }
+        }
+    }
+    if params.is_empty() {
+        let mut stack = vec![fn_node];
+        while let Some(cur_n) = stack.pop() {
+            let mut cur = cur_n.walk();
+            for ch in cur_n.children(&mut cur) {
+                if ch.kind() == "parameter" {
+                    if let Some(nm) = ch.child_by_field_name("name") {
+                        collect_param_idents_ordered(nm, src, &mut params);
+                    }
+                } else if ch.kind() == "parameter_list" {
+                    stack.push(ch);
                 }
             }
         }
@@ -512,6 +545,77 @@ fn extract_callee_short_name(fn_expr: Node, src: &[u8]) -> Option<String> {
 
 type CallDepList = Vec<(String, Vec<u32>)>;
 
+fn extract_call_value_args_and_preview<'a>(
+    node: Node<'a>,
+    callee_node: Node<'a>,
+    src: &'a [u8],
+) -> Option<(Vec<Node<'a>>, String)> {
+    if let Some(an) = node
+        .child_by_field_name("arguments")
+        .or_else(|| node.child_by_field_name("argument_list"))
+    {
+        let mut value_args = Vec::new();
+        let mut acur = an.walk();
+        for ch in an.children(&mut acur) {
+            if !matches!(ch.kind(), "(" | ")" | "," | ";") && !ch.kind().contains("comment") {
+                value_args.push(ch);
+            }
+        }
+        let preview = an
+            .utf8_text(src)
+            .ok()
+            .map(|s| {
+                s.split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(72)
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
+        return Some((value_args, preview));
+    }
+    // Solidity grammar places `call_argument` children directly under `call_expression` / `new_expression`
+    let mut first_paren_byte: Option<usize> = None;
+    let mut has_paren_or_arg = false;
+    let mut value_args = Vec::new();
+    let mut acur = node.walk();
+    for ch in node.children(&mut acur) {
+        if ch.kind() == "(" {
+            if first_paren_byte.is_none() {
+                first_paren_byte = Some(ch.start_byte());
+            }
+            has_paren_or_arg = true;
+        } else if ch.kind() == "call_argument" {
+            has_paren_or_arg = true;
+            value_args.push(ch);
+        }
+    }
+    if has_paren_or_arg {
+        let s = first_paren_byte
+            .unwrap_or_else(|| callee_node.end_byte())
+            .min(src.len());
+        let e = node.end_byte().min(src.len());
+        let preview = if s <= e {
+            std::str::from_utf8(&src[s..e])
+                .ok()
+                .map(|t| {
+                    t.split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(72)
+                        .collect::<String>()
+                })
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        return Some((value_args, preview));
+    }
+    None
+}
+
 fn collect_expr_call_deps(
     node: Node,
     src: &[u8],
@@ -534,19 +638,13 @@ fn collect_expr_call_deps(
                 if is_sanitizer_callee(&nm) {
                     return;
                 }
-                if let Some(an) = node
-                    .child_by_field_name("arguments")
-                    .or_else(|| node.child_by_field_name("argument_list"))
+                if let Some((value_args, _)) =
+                    extract_call_value_args_and_preview(node, fn_node, src)
                 {
-                    let mut dep_masks = Vec::new();
-                    let mut acur = an.walk();
-                    for ch in an.children(&mut acur) {
-                        if !matches!(ch.kind(), "(" | ")" | "," | ";")
-                            && !ch.kind().contains("comment")
-                        {
-                            dep_masks.push(expr_param_mask(ch, src, params, tainted_vars));
-                        }
-                    }
+                    let dep_masks: Vec<u32> = value_args
+                        .into_iter()
+                        .map(|ch| expr_param_mask(ch, src, params, tainted_vars))
+                        .collect();
                     out_calls.push((nm, dep_masks));
                     return;
                 }
@@ -608,7 +706,18 @@ fn update_local_bindings(
             .or_else(|| node.child_by_field_name("declarator"));
         let r = node.child_by_field_name("value");
         (l, r)
-    } else if matches!(k, "assignment_expression" | "assignment") {
+    } else if k == "variable_declaration_statement" {
+        let mut vc = node.walk();
+        let l = node
+            .children(&mut vc)
+            .find(|c| c.kind() == "variable_declaration")
+            .and_then(|vd| vd.child_by_field_name("name"));
+        let r = node.child_by_field_name("value");
+        (l, r)
+    } else if matches!(
+        k,
+        "assignment_expression" | "assignment" | "augmented_assignment_expression"
+    ) {
         (
             node.child_by_field_name("left"),
             node.child_by_field_name("right"),
@@ -698,81 +807,62 @@ fn collect_called_idents(node: Node, src: &[u8], st: &mut FnBodyState<'_>) {
             .child_by_field_name("function")
             .or_else(|| node.child_by_field_name("constructor"))
             .or_else(|| node.named_child(0));
-        let args_node = node
-            .child_by_field_name("arguments")
-            .or_else(|| node.child_by_field_name("argument_list"));
-        if let (Some(cn), Some(an)) = (callee_node, args_node) {
-            if let Some(callee_nm) = extract_callee_short_name(cn, src) {
-                let mut value_args: Vec<Node> = Vec::new();
-                let mut acur = an.walk();
-                for ch in an.children(&mut acur) {
-                    if !matches!(ch.kind(), "(" | ")" | "," | ";") && !ch.kind().contains("comment")
-                    {
-                        value_args.push(ch);
-                    }
-                }
-                let mut arg_param_masks = Vec::with_capacity(value_args.len().min(32));
-                let mut arg_const_mask = 0u32;
-                let mut combined_param_mask = 0u32;
-                let mut arg_call_deps: Vec<(usize, String, Vec<u32>)> = Vec::new();
-                for (idx, arg) in value_args.iter().enumerate() {
-                    let pm = expr_param_mask(*arg, src, st.params, &st.tainted_vars);
-                    if idx < 32 {
-                        arg_param_masks.push(pm);
-                        if pm == 0 && is_const_literal_expr(*arg, src, &st.const_vars) {
-                            arg_const_mask |= 1u32 << idx;
-                        }
-                        let mut deps = Vec::new();
-                        let mut dir_m = 0u32;
-                        collect_expr_call_deps(
-                            *arg,
-                            src,
-                            st.params,
-                            &st.tainted_vars,
-                            &st.var_call_deps,
-                            &mut deps,
-                            &mut dir_m,
-                        );
-                        if dir_m == 0 {
-                            for (dc, dm) in deps {
-                                arg_call_deps.push((idx, dc, dm));
+        if let Some(cn) = callee_node {
+            if let Some((value_args, arg_preview)) =
+                extract_call_value_args_and_preview(node, cn, src)
+            {
+                if let Some(callee_nm) = extract_callee_short_name(cn, src) {
+                    let mut arg_param_masks = Vec::with_capacity(value_args.len().min(32));
+                    let mut arg_const_mask = 0u32;
+                    let mut combined_param_mask = 0u32;
+                    let mut arg_call_deps: Vec<(usize, String, Vec<u32>)> = Vec::new();
+                    for (idx, arg) in value_args.iter().enumerate() {
+                        let pm = expr_param_mask(*arg, src, st.params, &st.tainted_vars);
+                        if idx < 32 {
+                            arg_param_masks.push(pm);
+                            if pm == 0 && is_const_literal_expr(*arg, src, &st.const_vars) {
+                                arg_const_mask |= 1u32 << idx;
+                            }
+                            let mut deps = Vec::new();
+                            let mut dir_m = 0u32;
+                            collect_expr_call_deps(
+                                *arg,
+                                src,
+                                st.params,
+                                &st.tainted_vars,
+                                &st.var_call_deps,
+                                &mut deps,
+                                &mut dir_m,
+                            );
+                            if dir_m == 0 {
+                                for (dc, dm) in deps {
+                                    arg_call_deps.push((idx, dc, dm));
+                                }
                             }
                         }
+                        combined_param_mask |= pm;
                     }
-                    combined_param_mask |= pm;
+                    let taint = if value_args.is_empty()
+                        || value_args
+                            .iter()
+                            .all(|a| is_const_literal_expr(*a, src, &st.const_vars))
+                    {
+                        "CONST_LITERAL"
+                    } else if combined_param_mask != 0 {
+                        "PARAM_TAINTED"
+                    } else {
+                        "VAR_DYNAMIC"
+                    };
+                    st.call_args.push(CallArgInfo {
+                        callee: callee_nm,
+                        line: node.start_position().row + 1,
+                        arg_taint: taint.to_string(),
+                        arg_preview,
+                        arg_param_masks,
+                        arg_const_mask,
+                        arg_call_deps,
+                    });
                 }
-                let taint = if value_args.is_empty()
-                    || value_args
-                        .iter()
-                        .all(|a| is_const_literal_expr(*a, src, &st.const_vars))
-                {
-                    "CONST_LITERAL"
-                } else if combined_param_mask != 0 {
-                    "PARAM_TAINTED"
-                } else {
-                    "VAR_DYNAMIC"
-                };
-                let arg_preview = an
-                    .utf8_text(src)
-                    .ok()
-                    .map(|s| {
-                        s.split_whitespace()
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                            .chars()
-                            .take(72)
-                            .collect::<String>()
-                    })
-                    .unwrap_or_default();
-                st.call_args.push(CallArgInfo {
-                    callee: callee_nm,
-                    line: node.start_position().row + 1,
-                    arg_taint: taint.to_string(),
-                    arg_preview,
-                    arg_param_masks,
-                    arg_const_mask,
-                    arg_call_deps,
-                });
             }
         }
     }
@@ -1205,8 +1295,17 @@ fn extract_fns(node: Node, src: &str, src_lines: &[&str], rel: &str, out: &mut V
             | "method_definition"
             | "function_item"
             | "method_declaration"
+            | "constructor_definition"
+            | "fallback_receive_definition"
+            | "modifier_definition"
     );
-    if is_fn {
+    let skip_bodyless_sol = rel.to_ascii_lowercase().ends_with(".sol")
+        && matches!(
+            node.kind(),
+            "function_definition" | "fallback_receive_definition" | "modifier_definition"
+        )
+        && node.child_by_field_name("body").is_none();
+    if is_fn && !skip_bodyless_sol {
         if let Some(name) = node_name(node, src.as_bytes()) {
             let facts = collect_fn_body_facts(node, src.as_bytes());
             let start_line = node.start_position().row + 1;
