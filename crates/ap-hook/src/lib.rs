@@ -5,6 +5,8 @@ pub mod error_classifier;
 pub mod file_lease;
 pub mod policy_loader;
 pub mod quiet_frontier;
+pub mod stop_gate;
+pub mod wal_undo;
 
 pub use camel_ipi::{detect_camel_ipi, quarantine_advisory, SCAN_MAX_BYTES};
 pub use canonical_path_shield::{expand_canonical_candidates, resolve_canonical_path_with_tail};

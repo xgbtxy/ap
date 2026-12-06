@@ -30,6 +30,32 @@ pub fn format_quiet_frontier_meter(snap: &MeterSnapshot) -> String {
     format!("[meter] {}", parts.join(" | "))
 }
 
+/// Concise `[meter] turn=N | calls=M | denies=D` line (all three fields always present).
+pub fn format_user_markdown_meter(turn: u64, calls: u64, denies: u64) -> String {
+    format!("[meter] turn={turn} | calls={calls} | denies={denies}")
+}
+
+/// Build the `PreInvocation` output. Routine ticks carry the meter only in
+/// `metadata.user_markdown` (empty `systemMessage` => zero model-context tokens); a non-empty
+/// `alert` (budget / hard alerts) is the only case that fills `systemMessage`.
+pub fn pre_invocation_output(
+    turn: u64,
+    calls: u64,
+    denies: u64,
+    alert: Option<&str>,
+) -> serde_json::Value {
+    let meter = format_user_markdown_meter(turn, calls, denies);
+    let msg = alert.map(str::trim).unwrap_or("");
+    serde_json::json!({
+        "injectSteps": [{
+            "systemMessage": {
+                "systemMessage": msg,
+                "metadata": { "user_markdown": meter }
+            }
+        }]
+    })
+}
+
 /// Separate safety-critical advisories (always delivered verbatim) from non-safety
 /// coaching advisories (folded when `quiet_mode && !is_subworker`).
 pub fn fold_frontier_advisories(
@@ -125,6 +151,27 @@ mod tests {
         assert_eq!(
             format_quiet_frontier_meter(&full),
             "[meter] turn=40/140 | calls=62 | ctx=215K/500K | cache=97% | denies=1"
+        );
+    }
+
+    #[test]
+    fn pre_invocation_meter_is_zero_token_unless_alert() {
+        let v = pre_invocation_output(3, 7, 1, None);
+        let sm = &v["injectSteps"][0]["systemMessage"];
+        assert_eq!(sm["systemMessage"], "");
+        assert_eq!(
+            sm["metadata"]["user_markdown"],
+            "[meter] turn=3 | calls=7 | denies=1"
+        );
+        let a = pre_invocation_output(3, 7, 1, Some("budget 90% used"));
+        assert_eq!(
+            a["injectSteps"][0]["systemMessage"]["systemMessage"],
+            "budget 90% used"
+        );
+        let blank = pre_invocation_output(1, 0, 0, Some("   "));
+        assert_eq!(
+            blank["injectSteps"][0]["systemMessage"]["systemMessage"],
+            ""
         );
     }
 

@@ -13,6 +13,12 @@ use ap_hook::file_lease::{
 use ap_hook::policy_loader::{
     load_policy_from_path_fail_open, resolve_policy_path, validate_policy_file,
 };
+use ap_hook::quiet_frontier::pre_invocation_output;
+use ap_hook::stop_gate::evaluate_stop;
+use ap_hook::wal_undo::{
+    extract_edit_target, is_file_modifying_tool, list_entries, resolve_wal_dir, restore_entry,
+    snapshot_before_edit, SnapshotOutcome,
+};
 use serde_json::json;
 use std::env;
 use std::fs;
@@ -71,7 +77,33 @@ struct HealCommandOpts {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+struct WalOpts {
+    wal_dir: Option<PathBuf>,
+    policy: Option<PathBuf>,
+    id: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PreInvocationOpts {
+    turn: u64,
+    calls: u64,
+    denies: u64,
+    alert: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct StopGateOpts {
+    workspace: PathBuf,
+    policy: Option<PathBuf>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 enum HookAction {
+    WalSnapshot(WalOpts),
+    WalList(WalOpts),
+    WalRestore(WalOpts),
+    PreInvocation(PreInvocationOpts),
+    StopGate(StopGateOpts),
     Version,
     Help,
     ValidatePolicy(Option<PathBuf>),
@@ -125,6 +157,15 @@ where
     let mut strict = false;
     let mut cmd_arg: Option<String> = None;
     let mut exit_code_arg: Option<i32> = None;
+
+    let mut wal_mode: Option<&'static str> = None;
+    let mut wal_dir: Option<PathBuf> = None;
+    let mut wal_id = String::new();
+    let mut pre_inv = false;
+    let mut stop_gate = false;
+    let mut workspace: Option<PathBuf> = None;
+    let (mut turn, mut calls, mut denies) = (0u64, 0u64, 0u64);
+    let mut alert: Option<String> = None;
 
     let take_val = |items: &[String], idx: usize, flag: &str| -> Result<String, String> {
         items
@@ -218,6 +259,51 @@ where
                 exempt_prefixes.push(take_val(&items, i, "--exempt-prefix")?);
                 i += 2;
             }
+            "--wal-snapshot" => {
+                wal_mode = Some("snapshot");
+                i += 1;
+            }
+            "wal-list" | "--wal-list" => {
+                wal_mode = Some("list");
+                i += 1;
+            }
+            "wal-restore" | "--wal-restore" => {
+                wal_mode = Some("restore");
+                wal_id = take_val(&items, i, "wal-restore")?;
+                i += 2;
+            }
+            "--wal-dir" => {
+                wal_dir = Some(PathBuf::from(take_val(&items, i, "--wal-dir")?));
+                i += 2;
+            }
+            "--pre-invocation" => {
+                pre_inv = true;
+                i += 1;
+            }
+            "--stop-gate" => {
+                stop_gate = true;
+                i += 1;
+            }
+            "--workspace" => {
+                workspace = Some(PathBuf::from(take_val(&items, i, "--workspace")?));
+                i += 2;
+            }
+            "--turn" | "--calls" | "--denies" => {
+                let raw = take_val(&items, i, tok)?;
+                let n = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid {tok} '{raw}'"))?;
+                match tok.as_str() {
+                    "--turn" => turn = n,
+                    "--calls" => calls = n,
+                    _ => denies = n,
+                }
+                i += 2;
+            }
+            "--alert" => {
+                alert = Some(take_val(&items, i, "--alert")?);
+                i += 2;
+            }
             "--scan-ipi" => {
                 scan_ipi = true;
                 i += 1;
@@ -264,6 +350,32 @@ where
         }
     }
 
+    if let Some(mode) = wal_mode {
+        let o = WalOpts {
+            wal_dir,
+            policy: policy_override,
+            id: wal_id,
+        };
+        return Ok(match mode {
+            "snapshot" => HookAction::WalSnapshot(o),
+            "list" => HookAction::WalList(o),
+            _ => HookAction::WalRestore(o),
+        });
+    }
+    if pre_inv {
+        return Ok(HookAction::PreInvocation(PreInvocationOpts {
+            turn,
+            calls,
+            denies,
+            alert,
+        }));
+    }
+    if stop_gate {
+        return Ok(HookAction::StopGate(StopGateOpts {
+            workspace: workspace.unwrap_or_else(|| PathBuf::from(".")),
+            policy: policy_override,
+        }));
+    }
     if scan_ipi {
         return Ok(HookAction::ScanIpi(ScanIpiOpts {
             tool_name: if tool_name.is_empty() {
@@ -358,6 +470,11 @@ fn print_help() {
          \x20 ap-hook --scan-ipi [--tool <name>] [--text <str> | --file <path>] [--strict]\n\
          \x20 ap-hook --classify-error [--tool <name>] [--text <str>] [--cmd <str>] [--exit-code <N>]\n\
          \x20 ap-hook --heal-command --cmd <str>\n\
+         \x20 ap-hook --wal-snapshot [--wal-dir <dir>]   (PreToolUse JSON on stdin)\n\
+         \x20 ap-hook wal-list [--wal-dir <dir>]\n\
+         \x20 ap-hook wal-restore <id> [--wal-dir <dir>]\n\
+         \x20 ap-hook --pre-invocation --turn <N> --calls <M> --denies <D> [--alert <str>]\n\
+         \x20 ap-hook --stop-gate [--workspace <dir>] [--policy <path>]   (Stop JSON on stdin)\n\
          \x20 ap-hook --version\n\
          \n\
          Policy resolution precedence:\n\
@@ -379,6 +496,78 @@ fn main() {
 
     match action {
         HookAction::Version => println!("ap-hook {VERSION}"),
+        HookAction::WalSnapshot(o) => {
+            let payload: serde_json::Value =
+                serde_json::from_str(&read_stdin_lossy()).unwrap_or(json!({}));
+            let mut out = json!({"ok": true, "saved": false});
+            if let Some((tool, path)) = extract_edit_target(&payload) {
+                if is_file_modifying_tool(&tool) {
+                    let active = load_policy_from_path_fail_open(
+                        resolve_policy_path(o.policy.as_deref()).as_deref(),
+                    );
+                    let dir = resolve_wal_dir(o.wal_dir.as_deref(), active.wal_dir.as_deref());
+                    let ms = now_epoch_secs().saturating_mul(1000);
+                    out = match snapshot_before_edit(&dir, std::path::Path::new(&path), ms) {
+                        Ok(SnapshotOutcome::Saved(e)) => {
+                            json!({"ok": true, "saved": true, "entry": e})
+                        }
+                        Ok(SnapshotOutcome::Skipped(r)) => {
+                            json!({"ok": true, "saved": false, "skipped": r})
+                        }
+                        // Fail-open: a WAL error must never block the edit.
+                        Err(e) => json!({"ok": false, "saved": false, "error": e}),
+                    };
+                }
+            }
+            println!("{out}");
+        }
+        HookAction::WalList(o) => {
+            let active = load_policy_from_path_fail_open(
+                resolve_policy_path(o.policy.as_deref()).as_deref(),
+            );
+            let dir = resolve_wal_dir(o.wal_dir.as_deref(), active.wal_dir.as_deref());
+            let entries = list_entries(&dir);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "wal_dir": dir.to_string_lossy(),
+                    "count": entries.len(),
+                    "entries": entries
+                }))
+                .unwrap_or_default()
+            );
+        }
+        HookAction::WalRestore(o) => {
+            let active = load_policy_from_path_fail_open(
+                resolve_policy_path(o.policy.as_deref()).as_deref(),
+            );
+            let dir = resolve_wal_dir(o.wal_dir.as_deref(), active.wal_dir.as_deref());
+            match restore_entry(&dir, &o.id) {
+                Ok(e) => println!("{}", json!({"ok": true, "restored": e})),
+                Err(msg) => {
+                    println!("{}", json!({"ok": false, "error": msg}));
+                    std::process::exit(2);
+                }
+            }
+        }
+        HookAction::PreInvocation(o) => {
+            println!(
+                "{}",
+                pre_invocation_output(o.turn, o.calls, o.denies, o.alert.as_deref())
+            );
+        }
+        HookAction::StopGate(o) => {
+            let input: serde_json::Value =
+                serde_json::from_str(&read_stdin_lossy()).unwrap_or(json!({}));
+            let active = load_policy_from_path_fail_open(
+                resolve_policy_path(o.policy.as_deref()).as_deref(),
+            );
+            match evaluate_stop(&input, &o.workspace, &active) {
+                Some(v) => println!("{v}"),
+                None => println!("{{}}"),
+            }
+        }
         HookAction::Help => print_help(),
         HookAction::ValidatePolicy(cli_path) => {
             let Some(resolved) = resolve_policy_path(cli_path.as_deref()) else {
@@ -676,6 +865,26 @@ mod tests {
                 cmd: "python -c \"print(1)\"".into(),
             })
         );
+        assert_eq!(
+            parse_args(vec![
+                "wal-restore".into(),
+                "00000001".into(),
+                "--wal-dir".into(),
+                "w".into()
+            ])
+            .unwrap(),
+            HookAction::WalRestore(WalOpts {
+                wal_dir: Some(PathBuf::from("w")),
+                policy: None,
+                id: "00000001".into()
+            })
+        );
+        assert!(parse_args(vec!["wal-restore".into()]).is_err());
+        assert!(matches!(
+            parse_args(vec!["--pre-invocation".into(), "--turn".into(), "2".into()]).unwrap(),
+            HookAction::PreInvocation(PreInvocationOpts { turn: 2, .. })
+        ));
+        assert!(parse_args(vec!["--turn".into(), "x".into()]).is_err());
         assert!(parse_args(vec!["--lease-acquire".into()]).is_err());
         assert!(parse_args(vec!["--heal-command".into()]).is_err());
         assert!(parse_args(vec!["--bogus".into()]).is_err());

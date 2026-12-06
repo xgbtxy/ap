@@ -32,8 +32,8 @@
   ```bash
   docker build -t ap-mcp . && docker run -i --rm -v "$PWD:/workspace:ro" ap-mcp
   ```
-- **Cargo：** `cargo install --git https://github.com/xgbtxy/ap --tag v2.96.2 --locked`
-- **发布二进制 + 校验和：** 从 [v2.96.2](https://github.com/xgbtxy/ap/releases/tag/v2.96.2) 下载，对照 `SHA256SUMS` 校验（`sha256sum -c SHA256SUMS --ignore-missing`，Windows 用 `Get-FileHash -Algorithm SHA256`）。
+- **Cargo：** `cargo install --git https://github.com/xgbtxy/ap --tag v2.97.0 --locked`
+- **发布二进制 + 校验和：** 从 [v2.97.0](https://github.com/xgbtxy/ap/releases/tag/v2.97.0) 下载，对照 `SHA256SUMS` 校验（`sha256sum -c SHA256SUMS --ignore-missing`，Windows 用 `Get-FileHash -Algorithm SHA256`）。
 - **Antigravity：** 复制自包含 [`plugin/`](./plugin/plugin.json) 包并运行 `plugin/install.ps1` / `plugin/install.sh`。
 
 **一行快装（跟随 `main`，未固定版本）：**
@@ -50,7 +50,7 @@ curl -fsSL https://raw.githubusercontent.com/xgbtxy/ap/main/install.sh | sh
 
 > **喜欢直接下载单文件？** 点击直链下载（**[Windows 64位 `ap.exe` (.zip)](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-pc-windows-msvc.zip)** · **[macOS M芯片](https://github.com/xgbtxy/ap/releases/latest/download/ap-aarch64-apple-darwin.tar.gz)** · **[macOS Intel](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-apple-darwin.tar.gz)** · **[Linux x64](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-unknown-linux-musl.tar.gz)** · **[Linux ARM64](https://github.com/xgbtxy/ap/releases/latest/download/ap-aarch64-unknown-linux-gnu.tar.gz)**），解压运行 `ap init` 即可。随时可用 `ap uninstall` 一键干净还原。
 
-> **v2.96.2 官方 Antigravity 插件包：** 新增自包含 [`plugin/`](./plugin/plugin.json) 插件包（`mcp_config.json` `--profile core`、`<15ms` `SessionStart` 仓库快照钩子、`rules/AGENTS.md`、`skills/ap-primitives` 与一键 [`plugin/install.ps1`](./plugin/install.ps1) / [`plugin/install.sh`](./plugin/install.sh) 安装脚本），并为 `ap-winjob` 同步 `--max-mem-mb` / `--max-ram-mb` 内存上限别名。
+> **v2.97.0 官方 Antigravity 插件包：** 新增自包含 [`plugin/`](./plugin/plugin.json) 插件包（`mcp_config.json` `--profile core`、`<15ms` `SessionStart` 仓库快照钩子、`rules/AGENTS.md`、`skills/ap-primitives` 与一键 [`plugin/install.ps1`](./plugin/install.ps1) / [`plugin/install.sh`](./plugin/install.sh) 安装脚本），并为 `ap-winjob` 同步 `--max-mem-mb` / `--max-ram-mb` 内存上限别名。
 
 > **v2.95.0 Windows Agent Kit 亮点：** 提供 [`scripts/install-windows-agent-kit.ps1`](./scripts/install-windows-agent-kit.ps1) 一键环境体检与安装、`ap-winjob` 低内存/低 I/O 优先级（`--io-low`）+ EcoQoS 进程笼，以及 `ap-hook` 的 `quiet_frontier` 单行协调器仪表盘与 `canonical_path_shield` NTFS 联接/符号链接规范路径护盾。详见 [Windows Agent Kit 实测基准](./docs/WINDOWS_AGENT_KIT_BENCH.md)。
 

@@ -141,3 +141,157 @@ fn cli_classify_error_and_heal_command_work_end_to_end() {
         .unwrap_or("")
         .contains("base64.b64decode("));
 }
+
+fn run_stdin(args: &[&str], stdin: &str, envs: &[(&str, &str)]) -> (Option<i32>, String) {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut cmd = Command::new(ap_hook_bin());
+    cmd.args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    )
+}
+
+#[test]
+fn cli_wal_snapshot_list_restore_roundtrip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let wal = tmp.path().join("wal");
+    let f = tmp.path().join("demo-app").join("main.rs");
+    fs::create_dir_all(f.parent().unwrap()).unwrap();
+    fs::write(&f, "fn main() {}\n").unwrap();
+    let payload = serde_json::json!({
+        "tool_name": "edit_file",
+        "tool_input": {"TargetFile": f.to_str().unwrap()}
+    })
+    .to_string();
+    let (code, out) = run_stdin(
+        &["--wal-snapshot"],
+        &payload,
+        &[("AP_HOOK_WAL_DIR", wal.to_str().unwrap())],
+    );
+    assert_eq!(code, Some(0));
+    let rep: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(rep["saved"], true);
+    let id = rep["entry"]["id"].as_str().unwrap().to_string();
+    fs::write(&f, "oops").unwrap();
+
+    let list = Command::new(ap_hook_bin())
+        .args(["wal-list", "--wal-dir", wal.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let lrep: Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(lrep["count"], 1);
+
+    let restore = Command::new(ap_hook_bin())
+        .args(["wal-restore", &id, "--wal-dir", wal.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(restore.status.success());
+    assert_eq!(fs::read_to_string(&f).unwrap(), "fn main() {}\n");
+
+    let bad = Command::new(ap_hook_bin())
+        .args([
+            "wal-restore",
+            "99999999",
+            "--wal-dir",
+            wal.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+}
+
+#[test]
+fn cli_wal_snapshot_ignores_non_edit_tools_and_secrets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let wal = tmp.path().join("wal");
+    let secret = tmp.path().join(".env");
+    fs::write(&secret, "K=1").unwrap();
+    let envs = [("AP_HOOK_WAL_DIR", wal.to_str().unwrap())];
+    let p1 = serde_json::json!({"tool_name":"write_file","tool_input":{"TargetFile": secret.to_str().unwrap()}}).to_string();
+    let (_, o1) = run_stdin(&["--wal-snapshot"], &p1, &envs);
+    assert_eq!(
+        serde_json::from_str::<Value>(o1.trim()).unwrap()["skipped"],
+        "secret_filename"
+    );
+    let p2 = serde_json::json!({"tool_name":"read_file","tool_input":{"TargetFile": secret.to_str().unwrap()}}).to_string();
+    let (c2, o2) = run_stdin(&["--wal-snapshot"], &p2, &envs);
+    assert_eq!(c2, Some(0));
+    assert_eq!(
+        serde_json::from_str::<Value>(o2.trim()).unwrap()["saved"],
+        false
+    );
+    assert!(!wal.exists());
+}
+
+#[test]
+fn cli_pre_invocation_meter_is_zero_token() {
+    let out = Command::new(ap_hook_bin())
+        .args([
+            "--pre-invocation",
+            "--turn",
+            "4",
+            "--calls",
+            "9",
+            "--denies",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let sm = &v["injectSteps"][0]["systemMessage"];
+    assert_eq!(sm["systemMessage"], "");
+    assert_eq!(
+        sm["metadata"]["user_markdown"],
+        "[meter] turn=4 | calls=9 | denies=2"
+    );
+}
+
+#[test]
+fn cli_stop_gate_is_policy_driven_and_non_looping() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(tmp.path().join(".baton")).unwrap();
+    fs::write(tmp.path().join(".baton/HANDOFF.md"), "z".repeat(200)).unwrap();
+    let policy = tmp.path().join("policy.json");
+    fs::write(
+        &policy,
+        r#"{"schema_version":1,"hooks":{"handoff_max_chars":50}}"#,
+    )
+    .unwrap();
+    let ws = tmp.path().to_str().unwrap();
+    let pol = policy.to_str().unwrap();
+    let args = ["--stop-gate", "--workspace", ws, "--policy", pol];
+    let eligible =
+        r#"{"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"continuationActive":false}"#;
+    let (_, out) = run_stdin(&args, eligible, &[]);
+    assert_eq!(
+        serde_json::from_str::<Value>(out.trim()).unwrap()["decision"],
+        "continue"
+    );
+    let looping =
+        r#"{"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"continuationActive":true}"#;
+    let (_, out2) = run_stdin(&args, looping, &[]);
+    assert_eq!(out2.trim(), "{}");
+    // No policy => default OFF
+    let (_, out3) = run_stdin(
+        &["--stop-gate", "--workspace", ws, "--policy", "missing.json"],
+        eligible,
+        &[],
+    );
+    assert_eq!(out3.trim(), "{}");
+}

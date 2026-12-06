@@ -30,6 +30,14 @@ pub struct PolicyIsolation {
 pub struct PolicyHooks {
     pub extra_sieve_prefixes: Vec<String>,
     pub telemetry_rotate_mb: Option<u64>,
+    /// Stop guard: max chars allowed in the handoff file (default OFF).
+    pub handoff_max_chars: Option<u64>,
+    /// Stop guard: handoff file path (relative to workspace root); default .baton/HANDOFF.md.
+    pub handoff_path: Option<String>,
+    /// Stop guard: case-insensitive phrases that block a stop when found in the last assistant message.
+    pub blocked_stop_phrases: Vec<String>,
+    /// WAL undo directory override.
+    pub wal_dir: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -52,6 +60,10 @@ pub struct ActivePolicy {
     pub exempt_meta_paths: Vec<String>,
     pub extra_sieve_prefixes: Vec<String>,
     pub telemetry_rotate_bytes: u64,
+    pub handoff_max_chars: Option<u64>,
+    pub handoff_path: Option<String>,
+    pub blocked_stop_phrases: Vec<String>,
+    pub wal_dir: Option<String>,
 }
 
 impl Default for ActivePolicy {
@@ -62,6 +74,10 @@ impl Default for ActivePolicy {
             exempt_meta_paths: vec![".agents".into(), ".baton".into()],
             extra_sieve_prefixes: Vec::new(),
             telemetry_rotate_bytes: DEFAULT_TELEMETRY_ROTATE_BYTES,
+            handoff_max_chars: None,
+            handoff_path: None,
+            blocked_stop_phrases: Vec::new(),
+            wal_dir: None,
         }
     }
 }
@@ -211,12 +227,29 @@ pub fn compile_policy(pf: &PolicyFile) -> ActivePolicy {
         _ => DEFAULT_TELEMETRY_ROTATE_BYTES,
     };
 
+    let mut blocked_stop_phrases = Vec::new();
+    for raw in &pf.hooks.blocked_stop_phrases {
+        let clean = raw.trim().to_lowercase();
+        if !clean.is_empty() && !blocked_stop_phrases.contains(&clean) {
+            blocked_stop_phrases.push(clean);
+        }
+    }
+    let non_empty = |o: &Option<String>| {
+        o.as_ref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+
     ActivePolicy {
         denied_path_patterns,
         denied_content_indicators,
         exempt_meta_paths,
         extra_sieve_prefixes,
         telemetry_rotate_bytes,
+        handoff_max_chars: pf.hooks.handoff_max_chars.filter(|n| *n > 0),
+        handoff_path: non_empty(&pf.hooks.handoff_path),
+        blocked_stop_phrases,
+        wal_dir: non_empty(&pf.hooks.wal_dir).map(|s| expand_tilde_prefix(&s)),
     }
 }
 
@@ -462,6 +495,7 @@ mod tests {
                     "pytest | tee log".into(),
                 ],
                 telemetry_rotate_mb: Some(10),
+                ..Default::default()
             },
             ..Default::default()
         };

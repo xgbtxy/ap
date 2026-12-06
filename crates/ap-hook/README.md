@@ -48,3 +48,13 @@ ap-hook --heal-command --cmd "curl -s http://127.0.0.1:8080/health"
 ```
 
 See [`examples/policy.example.json`](../../examples/policy.example.json) for the canonical `schema_version: 1` reference policy template.
+
+## v2.97.0 shields
+
+| Capability | CLI | Policy (`hooks.*`) |
+|---|---|---|
+| Pre-edit WAL undo (50 circular slots, text <= 512 KiB, skips binary and secret-named files) | `ap-hook --wal-snapshot` (PreToolUse JSON on stdin), `ap-hook wal-list`, `ap-hook wal-restore <id>`, `--wal-dir <dir>` / `AP_HOOK_WAL_DIR` | `wal_dir` |
+| Zero-token meter (`injectSteps[].systemMessage.metadata.user_markdown`, empty `systemMessage` unless `--alert`) | `ap-hook --pre-invocation --turn N --calls M --denies D [--alert TEXT]` | - |
+| Non-looping Stop guard (only when `terminationReason == NO_TOOL_CALL`, `fullyIdle`, not `continuationActive`; default OFF) | `ap-hook --stop-gate [--workspace DIR]` (Stop JSON on stdin) | `handoff_max_chars`, `handoff_path`, `blocked_stop_phrases` |
+
+Example policy: `{"schema_version":1,"hooks":{"handoff_max_chars":1750,"blocked_stop_phrases":["todo later"]}}`.

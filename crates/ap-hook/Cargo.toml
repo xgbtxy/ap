@@ -12,3 +12,6 @@ description = "Generic Engine-vs-Policy loader/validator (schema_version: 1), in
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+
+[dev-dependencies]
+tempfile = "3.14"
