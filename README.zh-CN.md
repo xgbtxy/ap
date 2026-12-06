@@ -29,8 +29,8 @@
 - **Scoop（Windows）：** `scoop install https://raw.githubusercontent.com/xgbtxy/ap/main/packaging/scoop/ap.json`
 - **Homebrew（macOS/Linux）：** `brew install --formula https://raw.githubusercontent.com/xgbtxy/ap/main/packaging/homebrew/ap.rb`
 - **Docker / GHCR MCP（`linux/amd64` + `linux/arm64`，37 个工具）：** `docker run -i --rm ghcr.io/xgbtxy/ap:latest`（挂载本地仓库可附加 `-v "$PWD:/workspace:ro"`）。
-- **Cargo：** `cargo install --git https://github.com/xgbtxy/ap --tag v2.102.0 --locked`
-- **发布二进制 + 校验和：** 从 [v2.102.0](https://github.com/xgbtxy/ap/releases/tag/v2.102.0) 下载，对照 `SHA256SUMS` 校验（`sha256sum -c SHA256SUMS --ignore-missing`，Windows 用 `Get-FileHash -Algorithm SHA256`）。
+- **Cargo：** `cargo install --git https://github.com/xgbtxy/ap --tag v2.103.0 --locked`
+- **发布二进制 + 校验和：** 从 [v2.103.0](https://github.com/xgbtxy/ap/releases/tag/v2.103.0) 下载，对照 `SHA256SUMS` 校验（`sha256sum -c SHA256SUMS --ignore-missing`，Windows 用 `Get-FileHash -Algorithm SHA256`）。
 - **Antigravity：** 复制自包含 [`plugin/`](./plugin/plugin.json) 包并运行 `plugin/install.ps1` / `plugin/install.sh`。
 
 **一行快装（跟随 `main`，未固定版本）：**
@@ -46,6 +46,8 @@ curl -fsSL https://raw.githubusercontent.com/xgbtxy/ap/main/install.sh | sh
 ```
 
 > **喜欢直接下载单文件？** 点击直链下载（**[Windows 64位 `ap.exe` (.zip)](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-pc-windows-msvc.zip)** · **[macOS M芯片](https://github.com/xgbtxy/ap/releases/latest/download/ap-aarch64-apple-darwin.tar.gz)** · **[macOS Intel](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-apple-darwin.tar.gz)** · **[Linux x64](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-unknown-linux-musl.tar.gz)** · **[Linux ARM64](https://github.com/xgbtxy/ap/releases/latest/download/ap-aarch64-unknown-linux-gnu.tar.gz)**），解压运行 `ap init` 即可。随时可用 `ap uninstall` 一键干净还原。
+
+> **v2.103.0 原生 Move（Sui/Aptos）AST 与 Move + Solana/Anchor 12 轴 Web3 安全攻击面：** 零外部依赖全链路支持 **Move（`.move`，Sui Move 2024 与 Aptos Move）** 原生 AST（`module`、`public`/`entry`/`native`/`macro fun`、`struct` 能力约束、`enum`、`const`、`spec`、嵌套 `/* /* ... */ */` 注释、`Move.toml` `[addresses]`/`sources/` 模块依赖解析、`splice check` `move` 精确计数）、`.move` 门控 6 轴 Move DeFi 安全攻击面（`move_entry_access`/`move_value_transfer`/`move_unchecked_math`/`move_flash_hot_potato`/`move_dynamic_field_upgrade`/`move_oracle_clock_rand`）以及 Solana/Anchor 门控 6 轴 Rust 安全攻击面（`anchor_unchecked_account`/`anchor_cpi_invoke`/`anchor_pda_seeds`/`anchor_init_reinit_close`/`anchor_math_precision`/`anchor_signer_owner_auth`，普通 Rust 仓 0 误报），原生 AST 扩展至 **10 种语言**。
 
 > **v2.102.0 原生 C++20 Tree-sitter AST 与 4 轴系统安全攻击面：** 全链路支持 **C++20（`.cpp`/`.cc`/`.cxx`/`.hpp`/`.hh`/`.hxx`/`.ipp`/`.tpp`）** 原生 Tree-sitter AST（模板、嵌套命名空间、类外 `Class::method`、构造/析构、`concept`/`using`/`typedef`、`#include` 跨目录依赖与防路径穿越门禁、`splice check` 分语言精确计数）、`.c`/`.h`/`.cpp`/`.hpp` 门控 4 轴系统安全攻击面（`cpp_unsafe_mem`/`cpp_type_pun_asm`/`cpp_exec_ffi`/`cpp_concurrency_raw`）及 Cline MCP Marketplace 资产（`llms-install.md` + `assets/icon-400.png`），原生 AST 扩展至 **9 种语言**。
 
@@ -67,7 +69,7 @@ curl -fsSL https://raw.githubusercontent.com/xgbtxy/ap/main/install.sh | sh
 | :--- | :--- | :--- |
 | **1. 复杂代码、办公文档与二进制精准读写搜**<br>*(AST、Hashline、语义 Diff、Office、PE/ELF、前端)* | 缺 Python/`pefile` 读不了文档和二进制，传统 `grep` 搜出大量注释/字符串/单测噪音，或被 GNU `grep -rn` 卡死。 | **`ap ls` / `ap read` / `ap diff` / `ap search` / `ap query`**：限深列目录 `ap ls`；`--hashline`（`11:a3\|...`）内容哈希锚点直读、Markdown `--section`/`--around`/AST `--symbol`/C++ `--outline` 与 12 文件批读；`--ast` 元变量/节点结构搜索（`fetch($URL, $$$)`、`$X == $X`）及 `-o`/`-u`/`-F`/`--code-only --no-tests` 去噪；PE·ELF·Java·.NET·Protobuf 与 JS `--routes`/`--jwt`/`--secrets`；免 Python SQL。 |
 | **2. 开局盲猜、守卫不对称与接口/Win32 质检**<br>*(定向、依赖图、HTTP 角色/HAR、WS、Win32)* | 面对多文件客诉靠 `ls`/`rg` 盲搜，漏看守卫不对称、循环依赖与死代码，或手写 HTTP/WS/CDP/Win32 探测脚本。 | **`ap atlas` + `ap probe`**：`<15 ms` 全局骨架图、`<40 ms` `atlas deps --dead`、`atlas variants` 守卫不对称扫描、`<60 ms` 9 轴表面图、并行 `impact`/`trace`/`changes`，及 `http --roles-matrix/--flow/--from-har`、`ws --replay-har`、`cdp --export-role` 与 `win --all`。 |
-| **3. 安全创造、Hashline 零歧义锚点与命名检查点**<br>*(Hashline 锚点、Codex Diff、AST 重写与差异回滚)* | 全局替换误伤注释/字符串，多 Hunk Diff 撞重复代码块失配，或改码丢失 BOM/CRLF/文件权限、缺少命名快照。 | **`ap splice` + `ap undo`**：纯 Rust Hashline（`ap read/splice view --hashline` + `@@ HASHLINE:` / `ap splice apply --hashline` / `ap_edit` `anchor`，支持过期哈希闭环拦截与同文件多 Hunk 自底向上原子批改）、`*** Begin Patch` 与 Unified Diff、Tree-sitter `rename`/`rewrite`/`INSERT_AFTER`/`DELETE_SYMBOL`、BOM 与权限位保留、9 语言预检、`<5 ms` Hook 及 `ap undo --save/--diff/--keep`。 |
+| **3. 安全创造、Hashline 零歧义锚点与命名检查点**<br>*(Hashline 锚点、Codex Diff、AST 重写与差异回滚)* | 全局替换误伤注释/字符串，多 Hunk Diff 撞重复代码块失配，或改码丢失 BOM/CRLF/文件权限、缺少命名快照。 | **`ap splice` + `ap undo`**：纯 Rust Hashline（`ap read/splice view --hashline` + `@@ HASHLINE:` / `ap splice apply --hashline` / `ap_edit` `anchor`，支持过期哈希闭环拦截与同文件多 Hunk 自底向上原子批改）、`*** Begin Patch` 与 Unified Diff、Tree-sitter `rename`/`rewrite`/`INSERT_AFTER`/`DELETE_SYMBOL`、BOM 与权限位保留、10 语言预检、`<5 ms` Hook 及 `ap undo --save/--diff/--keep`。 |
 | **4. 终端水土不服、资源笼与死循环**<br>*(Windows/Mac Shell、Win32 Job 笼、策略 Hook 与编译噪音)* | 撞上 **`528+` 次 OS/Shell 崩溃**（GBK/BOM、PS `&&`/`$_` 剥离、`rg` 报错、`dir /b`、`sed -n`、`head`/`tail -n`、`Select-String`、`Get-Content`、`Get-ChildItem`）、孤儿进程泄漏与构建刷屏。 | **`ap exec` + `ap-winjob` + `ap-hook` + `ap sieve` + `ap guard`**：透明 Shell 自愈、单错脱水 **-98.8%** 与 `3x` 熔断；零依赖独立 `ap-winjob`（`CREATE_SUSPENDED` Win32 Job Object 内存/CPU 硬限与原子孤儿清零）；以及 `ap-hook` 通用 `schema_version: 1` 引擎-策略分离加载校验器（`examples/policy.example.json`）。 |
 | **5. 深度门禁、亚毫秒万级记忆、Worktree 共库与 Pi 缓存**<br>*(六重质检、AI 表面、0.33ms 万级记忆、Worktree 共库、22 项 Pi 补丁)* | 全量 MCP 空烧 **11k+ Token**，遗漏供应链/AI 信任边界风险，多 Worktree 割裂 `.baton`/`.recall`，或中途打穿 KV-Cache。 | **MCP（`--profile full\|core\|deferred`）** + **`ap guard scrub`/`ai-surface`/`sec`/`diff`/`verify --deep`** + **`ap baton`** &amp; **`ap recall`**（`0.33ms` 万级规则 `AND` 优先 FTS5、`--by human`/`--pin` 锁定保护、零子进程 `.git/commondir` Worktree 自动共库）+ **`ap audit`**（增量游标缓存）+ **`ap pi`（22 项补丁）**。 |
 
@@ -173,7 +175,7 @@ ap audit --maintainer
 
 <br/>
 
-- **纯 Rust 零耦合单文件架构**：1 个原生二进制内聚 7 个物理隔离 crate（`crates/ap-{atlas,splice,probe,sieve,guard,recall,baton}`），子 crate 之间 `0` 相互依赖，内置 SQLite FTS5、9 语言 AST（8 语言编译态 Tree-sitter C 语法树：Py/TS/JS/Go/Rust/C/C++/Solidity + 原生零依赖 Vyper `.vy`/`.vyi` AST）及 4 轴 C/C++ 系统安全与 7 轴 DeFi 安全攻击面分析，常驻提示词仅 `390` Tokens。
+- **纯 Rust 零耦合单文件架构**：1 个原生二进制内聚 7 个物理隔离 crate（`crates/ap-{atlas,splice,probe,sieve,guard,recall,baton}`），子 crate 之间 `0` 相互依赖，内置 SQLite FTS5、10 语言 AST（8 语言编译态 Tree-sitter C 语法树：Python、TypeScript、JavaScript、Go、Rust、C、C++20、Solidity + 原生零依赖 Vyper `.vy`/`.vyi` 与 Move `.move` AST）及 C/C++、Solidity、Vyper、Move 与 Solana/Anchor 安全攻击面分析，常驻提示词仅 `390` Tokens。
 - **一键复现底层微基准**：运行 `ap bench`（详见 [`bench/results.json`](./bench/results.json)）。
 - **深度工程文档**：
   - [四源递归共维护指南与一键提示词 (`CONTRIBUTING.zh-CN.md`)](./CONTRIBUTING.zh-CN.md) | [Contributing (`CONTRIBUTING.md`)](./CONTRIBUTING.md) | [PR 交付规范 (`.github/PULL_REQUEST_TEMPLATE.md`)](./.github/PULL_REQUEST_TEMPLATE.md)

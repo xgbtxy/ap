@@ -39,6 +39,24 @@ pub const CPP_AXES: &[&str] = &[
     "cpp_concurrency_raw",
 ];
 
+pub const MOVE_AXES: &[&str] = &[
+    "move_entry_access",
+    "move_value_transfer",
+    "move_unchecked_math",
+    "move_flash_hot_potato",
+    "move_dynamic_field_upgrade",
+    "move_oracle_clock_rand",
+];
+
+pub const ANCHOR_AXES: &[&str] = &[
+    "anchor_unchecked_account",
+    "anchor_cpi_invoke",
+    "anchor_pda_seeds",
+    "anchor_init_reinit_close",
+    "anchor_math_precision",
+    "anchor_signer_owner_auth",
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SurfaceItem {
     pub id: String,
@@ -226,6 +244,26 @@ pub(crate) fn guard_re() -> &'static Regex {
     })
 }
 
+pub(crate) fn move_guard_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"\b(?:assert!|assert_eq!|AdminCap|OwnerCap|UpgradeCap|GovernanceCap|OperatorCap|TreasuryCap|AuthCap|tx_context::sender|signer::address_of|check_admin|verify_cap|assert_admin|only_admin)\b|\.\s*sender\s*\(\s*\)",
+        )
+        .unwrap()
+    })
+}
+
+pub(crate) fn anchor_guard_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"\b(?:require!|require_keys_eq!|require_eq!|require_gt!|require_gte!|require_neq!|has_one\s*=|constraint\s*=|Signer\s*<|is_signer\b|assert_eq!)\b|\bowner\s*==|==\s*[A-Za-z0-9_.]*owner\b",
+        )
+        .unwrap()
+    })
+}
+
 fn is_fn_boundary_line(trimmed: &str) -> bool {
     trimmed.starts_with("function ")
         || trimmed.starts_with("constructor(")
@@ -235,21 +273,39 @@ fn is_fn_boundary_line(trimmed: &str) -> bool {
         || trimmed.starts_with("modifier ")
         || trimmed.starts_with("def ")
         || trimmed.starts_with("async def ")
+        || trimmed.starts_with("fn ")
+        || trimmed.starts_with("pub fn ")
+        || trimmed.starts_with("pub(crate) fn ")
+        || trimmed.starts_with("pub(super) fn ")
+        || trimmed.starts_with("async fn ")
+        || trimmed.starts_with("pub async fn ")
+        || trimmed.starts_with("fun ")
+        || trimmed.starts_with("public fun ")
+        || trimmed.starts_with("entry fun ")
+        || trimmed.starts_with("public entry fun ")
+        || trimmed.starts_with("entry public fun ")
+        || trimmed.starts_with("public(package) fun ")
+        || trimmed.starts_with("public(friend) fun ")
+        || trimmed.starts_with("public(script) fun ")
+        || trimmed.starts_with("macro fun ")
+        || trimmed.starts_with("public macro fun ")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mask_guard_window<'a>(
     text: &'a str,
     w_start: usize,
     w_end: usize,
     is_vy: bool,
     is_c_cpp: bool,
+    has_exact_non_code: bool,
     non_code_ranges: &[(usize, usize)],
 ) -> std::borrow::Cow<'a, str> {
     let slice = text.get(w_start..w_end).unwrap_or("");
     if slice.is_empty() {
         return std::borrow::Cow::Borrowed("");
     }
-    if is_vy || is_c_cpp {
+    if is_vy || is_c_cpp || has_exact_non_code {
         if !non_code_ranges.is_empty() {
             let mut has_overlap = false;
             for &(s, e) in non_code_ranges {
@@ -280,8 +336,10 @@ fn mask_guard_window<'a>(
         }
         let local_ranges = if is_vy {
             collect_vyper_comment_and_string_ranges(slice)
-        } else {
+        } else if is_c_cpp {
             collect_c_cpp_comment_and_string_ranges(slice)
+        } else {
+            return std::borrow::Cow::Borrowed(slice);
         };
         if local_ranges.is_empty() {
             return std::borrow::Cow::Borrowed(slice);
@@ -414,6 +472,7 @@ fn mask_guard_window<'a>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn classify_guard_proximity(
     text: &str,
     byte_start: usize,
@@ -421,6 +480,8 @@ fn classify_guard_proximity(
     is_sol: bool,
     is_vy: bool,
     is_c_cpp: bool,
+    is_move: bool,
+    is_anchor_rs: bool,
     non_code_ranges: &[(usize, usize)],
 ) -> (&'static str, i32) {
     // Minified single-line bundles (>400 chars on the match line): scan +-320 byte window
@@ -487,6 +548,11 @@ fn classify_guard_proximity(
                 || next_trimmed.starts_with("pub fn ")
                 || next_trimmed.starts_with("fn ")
                 || next_trimmed.starts_with("async fn ")
+                || next_trimmed.starts_with("pub struct ")
+                || next_trimmed.starts_with("public struct ")
+                || next_trimmed.starts_with("public enum ")
+                || next_trimmed.starts_with("spec ")
+                || next_trimmed.starts_with("#[derive(")
                 || next_trimmed.starts_with("interface ")
                 || next_trimmed.starts_with("struct ")
                 || next_trimmed.starts_with("event ")
@@ -501,27 +567,46 @@ fn classify_guard_proximity(
         (b0, a1)
     };
 
-    let before_clean = mask_guard_window(text, b0, byte_start, is_vy, is_c_cpp, non_code_ranges);
-    let after_clean = mask_guard_window(text, byte_end, a1, is_vy, is_c_cpp, non_code_ranges);
+    let has_exact_non_code = is_move || is_anchor_rs;
+    let before_clean = mask_guard_window(
+        text,
+        b0,
+        byte_start,
+        is_vy,
+        is_c_cpp,
+        has_exact_non_code,
+        non_code_ranges,
+    );
+    let after_clean = mask_guard_window(
+        text,
+        byte_end,
+        a1,
+        is_vy,
+        is_c_cpp,
+        has_exact_non_code,
+        non_code_ranges,
+    );
     let before = before_clean.as_ref();
     let after = after_clean.as_ref();
 
-    let mut has_before = gre.is_match(before);
-    // In Solidity, modifiers on the function signature (`function upgradeTo(...) external onlyOwner {`)
-    // appear syntactically after the function name but execute before the function body.
-    if !has_before && is_sol && !before.contains('{') {
+    let match_guard = |win: &str| -> bool {
+        gre.is_match(win)
+            || (is_move && move_guard_re().is_match(win))
+            || (is_anchor_rs && anchor_guard_re().is_match(win))
+    };
+
+    let mut has_before = match_guard(before);
+    if !has_before && (is_sol || is_move) && !before.contains('{') {
         if let Some((sig_tail, _)) = after.split_once('{') {
-            if gre.is_match(sig_tail) {
+            if match_guard(sig_tail) {
                 has_before = true;
             }
         }
     }
-    // In Vyper, a guard on an adjacent decorator or function entry (`assert msg.sender ...`) executes
-    // before `@raw_return` encodes the function return payload.
-    if !has_before && is_vy && on_decorator_line && gre.is_match(after) {
+    if !has_before && is_vy && on_decorator_line && match_guard(after) {
         has_before = true;
     }
-    let has_after = !has_before && gre.is_match(after);
+    let has_after = !has_before && match_guard(after);
     if has_before {
         ("guard_before", -10)
     } else if has_after {
@@ -604,6 +689,8 @@ enum RuleGate {
     SolOnly,
     VyOnly,
     CCppOnly,
+    MoveOnly,
+    AnchorOnly,
 }
 
 struct AxisRule {
@@ -877,6 +964,122 @@ fn axis_rules() -> &'static [AxisRule] {
                 )
                 .unwrap(),
             },
+            // Sui Move 2024 & Aptos Move 6-axis DeFi security surfaces (strictly gated to `.move` files)
+            AxisRule {
+                axis: "move_entry_access",
+                base_score: 89,
+                gate: RuleGate::MoveOnly,
+                re: Regex::new(
+                    r"\b(?:public\s+entry\s+fun|entry\s+public\s+fun|entry\s+fun)\s+[A-Za-z_`][A-Za-z0-9_`]*",
+                )
+                .unwrap(),
+            },
+            AxisRule {
+                axis: "move_entry_access",
+                base_score: 84,
+                gate: RuleGate::MoveOnly,
+                re: Regex::new(r"\bpublic\s+fun\s+[A-Za-z_`][A-Za-z0-9_`]*").unwrap(),
+            },
+            AxisRule {
+                axis: "move_value_transfer",
+                base_score: 93,
+                gate: RuleGate::MoveOnly,
+                re: Regex::new(
+                    r"\b(?:transfer::(?:public_transfer|transfer|public_share_object|share_object|public_freeze_object|freeze_object)|coin::(?:take|split|put|mint|from_balance|into_balance)|balance::(?:split|withdraw_all)|primary_fungible_store::(?:transfer|withdraw)|fungible_asset::(?:transfer|withdraw))\b",
+                )
+                .unwrap(),
+            },
+            AxisRule {
+                axis: "move_unchecked_math",
+                base_score: 87,
+                gate: RuleGate::MoveOnly,
+                re: Regex::new(
+                    r"\bas\s+u(?:8|16|32|64|128)\b|<<=|>>=|<<|>>|[A-Za-z0-9_)\]]\s*(?:/=|%=|/|%)\s*[A-Za-z0-9_(\[]",
+                )
+                .unwrap(),
+            },
+            AxisRule {
+                axis: "move_flash_hot_potato",
+                base_score: 91,
+                gate: RuleGate::MoveOnly,
+                re: Regex::new(
+                    r"\b(?:public\s+)?struct\s+[A-Za-z_][A-Za-z0-9_]*|\b(?:flash_loan|flash_borrow|flash_swap|repay_flash|flash_repay|repay)\s*(?:<[^>{\r\n]*>)?\s*\(|\bborrow_mut\s*(?:<[^>{\r\n]*>)?\s*\(|\bborrow_global_mut\s*<",
+                )
+                .unwrap(),
+            },
+            AxisRule {
+                axis: "move_dynamic_field_upgrade",
+                base_score: 92,
+                gate: RuleGate::MoveOnly,
+                re: Regex::new(
+                    r"\b(?:dynamic_field::[A-Za-z_][A-Za-z0-9_]*|dynamic_object_field::[A-Za-z_][A-Za-z0-9_]*|dof::(?:add|borrow|borrow_mut|remove)|df::(?:add|borrow|borrow_mut|remove)|package::(?:authorize_upgrade|commit_upgrade|make_immutable)|code::publish_package_txn|UpgradeCap|UpgradeTicket|UpgradeReceipt|table::borrow_mut)\b",
+                )
+                .unwrap(),
+            },
+            AxisRule {
+                axis: "move_oracle_clock_rand",
+                base_score: 90,
+                gate: RuleGate::MoveOnly,
+                re: Regex::new(
+                    r"\b(?:clock::timestamp_ms|timestamp::now_(?:seconds|microseconds)|random::[A-Za-z_][A-Za-z0-9_]*|randomness::[A-Za-z_][A-Za-z0-9_]*|pyth::[A-Za-z_][A-Za-z0-9_]*|price_info::[A-Za-z_][A-Za-z0-9_]*|switchboard::[A-Za-z_][A-Za-z0-9_]*|tx_context::epoch(?:_timestamp_ms)?)\b|\.\s*(?:timestamp_ms|epoch|epoch_timestamp_ms)\s*\(",
+                )
+                .unwrap(),
+            },
+            // Solana / Anchor 6-axis Web3 security surfaces (strictly gated to `.rs` files with verified Anchor/Solana code markers)
+            AxisRule {
+                axis: "anchor_unchecked_account",
+                base_score: 92,
+                gate: RuleGate::AnchorOnly,
+                re: Regex::new(
+                    r"\b(?:UncheckedAccount|AccountLoader|try_from_unchecked)\b|\bAccountInfo\s*<",
+                )
+                .unwrap(),
+            },
+            AxisRule {
+                axis: "anchor_cpi_invoke",
+                base_score: 93,
+                gate: RuleGate::AnchorOnly,
+                re: Regex::new(
+                    r"\b(?:invoke_signed|invoke)\s*\(|\bCpiContext::new(?:_with_signer)?\b|\b(?:token(?:_2022|_interface)?::(?:transfer(?:_checked)?|mint_to|burn|close_account|approve)|transfer_checked)\b",
+                )
+                .unwrap(),
+            },
+            AxisRule {
+                axis: "anchor_pda_seeds",
+                base_score: 89,
+                gate: RuleGate::AnchorOnly,
+                re: Regex::new(
+                    r"\b(?:find_program_address|create_program_address)\s*\(|\bseeds\s*=|\bbump\b",
+                )
+                .unwrap(),
+            },
+            AxisRule {
+                axis: "anchor_init_reinit_close",
+                base_score: 91,
+                gate: RuleGate::AnchorOnly,
+                re: Regex::new(
+                    r"\binit_if_needed\b|\b(?:close|realloc)\s*=|\bzero_copy\b",
+                )
+                .unwrap(),
+            },
+            AxisRule {
+                axis: "anchor_math_precision",
+                base_score: 87,
+                gate: RuleGate::AnchorOnly,
+                re: Regex::new(
+                    r"\bas\s+(?:u8|u16|u32|u64|u128|i64|i128)\b|\b(?:wrapping|unchecked|saturating)_(?:add|sub|mul|div|rem|shl|shr|neg|pow)\b",
+                )
+                .unwrap(),
+            },
+            AxisRule {
+                axis: "anchor_signer_owner_auth",
+                base_score: 92,
+                gate: RuleGate::AnchorOnly,
+                re: Regex::new(
+                    r"\b(?:remaining_accounts|set_authority)\b|#\s*\[\s*account\s*\([^]]*\bmut\b[^]]*\)\s*\]",
+                )
+                .unwrap(),
+            },
         ]
     })
 }
@@ -977,6 +1180,7 @@ fn is_scannable_text_ext(ext: &str, file_name: &str) -> bool {
             | "sol"
             | "vy"
             | "vyi"
+            | "move"
             | "java"
             | "kt"
             | "cs"
@@ -1001,6 +1205,8 @@ struct ScanAcc {
     candidates: Vec<SurfaceItem>,
     saw_vyper: bool,
     saw_c_cpp: bool,
+    saw_move: bool,
+    saw_anchor: bool,
 }
 
 impl ScanAcc {
@@ -1012,6 +1218,8 @@ impl ScanAcc {
             candidates: Vec::new(),
             saw_vyper: false,
             saw_c_cpp: false,
+            saw_move: false,
+            saw_anchor: false,
         }
     }
 }
@@ -1056,6 +1264,8 @@ fn is_cpp_digit_separator(b: &[u8], quote_idx: usize) -> bool {
             let exp = &body[p_pos + 1..];
             !mant.is_empty()
                 && !exp.is_empty()
+                && !exp.iter().any(|&c| matches!(c, b'p' | b'P'))
+                && mant.iter().filter(|&&c| c == b'.').count() <= 1
                 && mant
                     .iter()
                     .all(|&c| c.is_ascii_hexdigit() || matches!(c, b'\'' | b'.'))
@@ -1063,8 +1273,10 @@ fn is_cpp_digit_separator(b: &[u8], quote_idx: usize) -> bool {
                 && prev.is_ascii_digit()
                 && next.is_ascii_digit()
         } else {
-            body.iter()
-                .all(|&c| c.is_ascii_hexdigit() || matches!(c, b'\'' | b'.'))
+            body.iter().filter(|&&c| c == b'.').count() <= 1
+                && body
+                    .iter()
+                    .all(|&c| c.is_ascii_hexdigit() || matches!(c, b'\'' | b'.'))
                 && prev.is_ascii_hexdigit()
                 && next.is_ascii_hexdigit()
         }
@@ -1074,8 +1286,21 @@ fn is_cpp_digit_separator(b: &[u8], quote_idx: usize) -> bool {
             && matches!(prev, b'0' | b'1')
             && matches!(next, b'0' | b'1')
     } else {
-        span.iter()
-            .all(|&c| c.is_ascii_digit() || matches!(c, b'\'' | b'.' | b'e' | b'E'))
+        let dot_cnt = span.iter().filter(|&&c| c == b'.').count();
+        let exp_cnt = span.iter().filter(|&&c| matches!(c, b'e' | b'E')).count();
+        let exp_ok = if let Some(e_pos) = span.iter().position(|&c| matches!(c, b'e' | b'E')) {
+            !span[..e_pos].is_empty()
+                && !span[e_pos + 1..].is_empty()
+                && !span[e_pos + 1..].contains(&b'.')
+        } else {
+            true
+        };
+        dot_cnt <= 1
+            && exp_cnt <= 1
+            && exp_ok
+            && span
+                .iter()
+                .all(|&c| c.is_ascii_digit() || matches!(c, b'\'' | b'.' | b'e' | b'E'))
             && prev.is_ascii_digit()
             && next.is_ascii_digit()
     }
@@ -1252,6 +1477,542 @@ fn collect_vyper_comment_and_string_ranges(text: &str) -> Vec<(usize, usize)> {
     ranges
 }
 
+fn merge_surface_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    if ranges.is_empty() {
+        return ranges;
+    }
+    ranges.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges {
+        if let Some(last) = out.last_mut() {
+            if s <= last.1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        out.push((s, e));
+    }
+    out
+}
+
+fn collect_move_comment_string_and_test_ranges(text: &str) -> Vec<(usize, usize)> {
+    let b = text.as_bytes();
+    let n = b.len();
+    let mut ranges = Vec::new();
+    let mut i = 0usize;
+    let is_id_cont = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+
+    while i < n {
+        if b[i] == b'/' && i + 1 < n && b[i + 1] == b'/' {
+            let s = i;
+            i += 2;
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            ranges.push((s, i));
+            continue;
+        }
+        if b[i] == b'/' && i + 1 < n && b[i + 1] == b'*' {
+            let s = i;
+            let mut depth = 1usize;
+            i += 2;
+            while i < n && depth > 0 {
+                if b[i] == b'/' && i + 1 < n && b[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && i + 1 < n && b[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            ranges.push((s, i));
+            continue;
+        }
+        let str_spec = if b[i] == b'"' {
+            Some((i, i, false))
+        } else if (b[i] == b'b' || b[i] == b'x')
+            && i + 1 < n
+            && b[i + 1] == b'"'
+            && (i == 0 || (!is_id_cont(b[i - 1]) && b[i - 1] != b'.'))
+        {
+            Some((i, i + 1, b[i] == b'x'))
+        } else {
+            None
+        };
+        if let Some((s, qp, is_hex)) = str_spec {
+            i = qp + 1;
+            while i < n {
+                if !is_hex && b[i] == b'\\' {
+                    if i + 1 < n && b[i + 1] == b'\r' && i + 2 < n && b[i + 2] == b'\n' {
+                        i += 3;
+                    } else {
+                        i = (i + 2).min(n);
+                    }
+                    continue;
+                }
+                if b[i] == b'\n' {
+                    break;
+                }
+                if b[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            ranges.push((s, i));
+            continue;
+        }
+        if b[i] == b'#' && i + 1 < n && b[i + 1] == b'[' {
+            let attr_start = i;
+            let mut cursor = i;
+            let mut is_test_attr = false;
+            loop {
+                while cursor < n && b[cursor].is_ascii_whitespace() {
+                    cursor += 1;
+                }
+                if cursor + 1 < n && b[cursor] == b'#' && b[cursor + 1] == b'[' {
+                    let ab_start = cursor + 2;
+                    let mut d = 1usize;
+                    cursor += 2;
+                    while cursor < n && d > 0 {
+                        if b[cursor] == b'[' {
+                            d += 1;
+                        } else if b[cursor] == b']' {
+                            d -= 1;
+                        }
+                        cursor += 1;
+                    }
+                    let attr_inner = text.get(ab_start..cursor.saturating_sub(1)).unwrap_or("");
+                    if attr_inner
+                        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .any(|w| matches!(w, "test" | "test_only" | "expected_failure"))
+                    {
+                        is_test_attr = true;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if is_test_attr {
+                let mut scan = cursor;
+                let mut paren_d = 0usize;
+                while scan < n {
+                    if b[scan] == b'/' && scan + 1 < n && b[scan + 1] == b'/' {
+                        scan += 2;
+                        while scan < n && b[scan] != b'\n' {
+                            scan += 1;
+                        }
+                        continue;
+                    }
+                    if b[scan] == b'/' && scan + 1 < n && b[scan + 1] == b'*' {
+                        let mut cd = 1usize;
+                        scan += 2;
+                        while scan < n && cd > 0 {
+                            if b[scan] == b'/' && scan + 1 < n && b[scan + 1] == b'*' {
+                                cd += 1;
+                                scan += 2;
+                            } else if b[scan] == b'*' && scan + 1 < n && b[scan + 1] == b'/' {
+                                cd -= 1;
+                                scan += 2;
+                            } else {
+                                scan += 1;
+                            }
+                        }
+                        continue;
+                    }
+                    match b[scan] {
+                        b'(' => paren_d += 1,
+                        b')' => paren_d = paren_d.saturating_sub(1),
+                        b';' if paren_d == 0 => {
+                            scan += 1;
+                            break;
+                        }
+                        b'{' if paren_d == 0 => {
+                            let mut bd = 1usize;
+                            scan += 1;
+                            while scan < n && bd > 0 {
+                                if b[scan] == b'/' && scan + 1 < n && b[scan + 1] == b'/' {
+                                    scan += 2;
+                                    while scan < n && b[scan] != b'\n' {
+                                        scan += 1;
+                                    }
+                                    continue;
+                                }
+                                if b[scan] == b'/' && scan + 1 < n && b[scan + 1] == b'*' {
+                                    let mut cd = 1usize;
+                                    scan += 2;
+                                    while scan < n && cd > 0 {
+                                        if b[scan] == b'/' && scan + 1 < n && b[scan + 1] == b'*' {
+                                            cd += 1;
+                                            scan += 2;
+                                        } else if b[scan] == b'*'
+                                            && scan + 1 < n
+                                            && b[scan + 1] == b'/'
+                                        {
+                                            cd -= 1;
+                                            scan += 2;
+                                        } else {
+                                            scan += 1;
+                                        }
+                                    }
+                                    continue;
+                                }
+                                let t_str = if b[scan] == b'"' {
+                                    Some((scan, false))
+                                } else if (b[scan] == b'b' || b[scan] == b'x')
+                                    && scan + 1 < n
+                                    && b[scan + 1] == b'"'
+                                    && (scan == 0
+                                        || (!is_id_cont(b[scan - 1]) && b[scan - 1] != b'.'))
+                                {
+                                    Some((scan + 1, b[scan] == b'x'))
+                                } else {
+                                    None
+                                };
+                                if let Some((t_qp, t_hex)) = t_str {
+                                    scan = t_qp + 1;
+                                    while scan < n {
+                                        if !t_hex && b[scan] == b'\\' {
+                                            if scan + 1 < n
+                                                && b[scan + 1] == b'\r'
+                                                && scan + 2 < n
+                                                && b[scan + 2] == b'\n'
+                                            {
+                                                scan += 3;
+                                            } else {
+                                                scan = (scan + 2).min(n);
+                                            }
+                                            continue;
+                                        }
+                                        if b[scan] == b'\n' {
+                                            break;
+                                        }
+                                        if b[scan] == b'"' {
+                                            scan += 1;
+                                            break;
+                                        }
+                                        scan += 1;
+                                    }
+                                    continue;
+                                }
+                                if b[scan] == b'{' {
+                                    bd += 1;
+                                } else if b[scan] == b'}' {
+                                    bd -= 1;
+                                }
+                                scan += 1;
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                    scan += 1;
+                }
+                ranges.push((attr_start, scan));
+                i = scan;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    merge_surface_ranges(ranges)
+}
+
+fn collect_rust_comment_string_and_test_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut parser = tree_sitter::Parser::new();
+    if parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .is_err()
+    {
+        return Vec::new();
+    }
+    let Some(tree) = parser.parse(text, None) else {
+        return Vec::new();
+    };
+    let src = text.as_bytes();
+    let mut ranges = Vec::new();
+
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "line_comment" | "block_comment" | "string_literal" | "raw_string_literal"
+            | "char_literal" => {
+                let s = node.start_byte();
+                let e = node.end_byte();
+                if s < e {
+                    ranges.push((s, e));
+                }
+            }
+            _ => {
+                let mut cur = node.walk();
+                for ch in node.children(&mut cur) {
+                    stack.push(ch);
+                }
+            }
+        }
+    }
+
+    let mut mod_stack = vec![tree.root_node()];
+    while let Some(parent) = mod_stack.pop() {
+        let mut cur = parent.walk();
+        let mut pending_test_attr_sb: Option<usize> = None;
+        for ch in parent.children(&mut cur) {
+            match ch.kind() {
+                "attribute_item" => {
+                    let raw = ch.utf8_text(src).unwrap_or("");
+                    let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+                    if compact.contains("cfg(test)")
+                        || compact.contains("#[test]")
+                        || compact.contains("#[test(")
+                        || compact.contains("::test]")
+                        || compact.contains("::test(")
+                    {
+                        pending_test_attr_sb.get_or_insert(ch.start_byte());
+                    }
+                }
+                "mod_item" | "function_item" => {
+                    if let Some(asb) = pending_test_attr_sb.take() {
+                        ranges.push((asb, ch.end_byte()));
+                        continue;
+                    }
+                    if ch.kind() == "mod_item" {
+                        if let Some(body) = ch.child_by_field_name("body") {
+                            mod_stack.push(body);
+                        }
+                    }
+                }
+                "line_comment" | "block_comment" => {}
+                _ => {
+                    pending_test_attr_sb = None;
+                }
+            }
+        }
+    }
+
+    merge_surface_ranges(ranges)
+}
+
+fn has_anchor_solana_program_markers(text: &str, non_code: &[(usize, usize)]) -> bool {
+    static CRATE_MARKER_RE: OnceLock<Regex> = OnceLock::new();
+    let crate_re = CRATE_MARKER_RE.get_or_init(|| {
+        Regex::new(
+            r"(?:\buse\s+(?:anchor_lang|anchor_spl|solana_program|solana_sdk|spl_token(?:_2022)?)\b|\b(?:anchor_lang|anchor_spl|solana_program|solana_sdk|spl_token(?:_2022)?)::)",
+        )
+        .unwrap()
+    });
+    for m in crate_re.find_iter(text) {
+        if !non_code
+            .iter()
+            .any(|&(s, e)| m.start() >= s && m.start() < e)
+        {
+            return true;
+        }
+    }
+    // Structural AST check: require a real `#[program]` attribute on a `mod_item`
+    // or a `#[derive(...Accounts...)]` attribute on a `struct_item` outside non-code/test ranges.
+    let mut parser = tree_sitter::Parser::new();
+    if parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .is_err()
+    {
+        return false;
+    }
+    let Some(tree) = parser.parse(text, None) else {
+        return false;
+    };
+    let src = text.as_bytes();
+    let mut stack = vec![tree.root_node()];
+    while let Some(parent) = stack.pop() {
+        let mut cur = parent.walk();
+        let mut saw_program_attr = false;
+        let mut saw_accounts_derive = false;
+        for ch in parent.children(&mut cur) {
+            let sb = ch.start_byte();
+            if non_code.iter().any(|&(s, e)| sb >= s && sb < e) {
+                continue;
+            }
+            match ch.kind() {
+                "attribute_item" => {
+                    let raw = ch.utf8_text(src).unwrap_or("");
+                    let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+                    if compact == "#[program]" || compact.ends_with("::program]") {
+                        saw_program_attr = true;
+                    }
+                    if let Some(d_idx) = compact.find("derive(") {
+                        let inner = &compact[d_idx + 7..];
+                        let args = inner.split(')').next().unwrap_or("");
+                        if args
+                            .split(',')
+                            .any(|t| t == "Accounts" || t.ends_with("::Accounts"))
+                        {
+                            saw_accounts_derive = true;
+                        }
+                    }
+                }
+                "mod_item" => {
+                    if saw_program_attr {
+                        return true;
+                    }
+                    saw_program_attr = false;
+                    saw_accounts_derive = false;
+                    if let Some(body) = ch.child_by_field_name("body") {
+                        stack.push(body);
+                    }
+                }
+                "struct_item" => {
+                    if saw_accounts_derive {
+                        return true;
+                    }
+                    saw_program_attr = false;
+                    saw_accounts_derive = false;
+                }
+                "line_comment" | "block_comment" => {}
+                _ => {
+                    saw_program_attr = false;
+                    saw_accounts_derive = false;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_generic_closing_shr(text: &str, shr_pos: usize, non_code: &[(usize, usize)]) -> bool {
+    let bytes = text.as_bytes();
+    let scan_floor = shr_pos.saturating_sub(2048);
+    let mut win_start = scan_floor;
+    let mut back = shr_pos;
+    while back > scan_floor {
+        back -= 1;
+        if non_code.iter().any(|&(s, e)| back >= s && back < e) {
+            continue;
+        }
+        if matches!(bytes[back], b';' | b'{' | b'}') {
+            win_start = back + 1;
+            break;
+        }
+    }
+    let mut open_angles = 0i32;
+    let mut i = win_start;
+    while i < shr_pos {
+        if let Some(&(_, end)) = non_code.iter().find(|&&(s, e)| i >= s && i < e) {
+            i = end.min(shr_pos);
+            continue;
+        }
+        match bytes[i] {
+            b'-' if i + 1 < shr_pos && bytes[i + 1] == b'>' => {
+                i += 2;
+                continue;
+            }
+            b'=' if i + 1 < shr_pos && bytes[i + 1] == b'>' => {
+                i += 2;
+                continue;
+            }
+            b'<' if i + 1 < shr_pos && matches!(bytes[i + 1], b'=' | b'<') => {
+                i += 2;
+                continue;
+            }
+            b'>' if i + 1 < shr_pos && bytes[i + 1] == b'=' => {
+                i += 2;
+                continue;
+            }
+            b'<' => open_angles += 1,
+            b'>' if open_angles > 0 => open_angles -= 1,
+            b';' | b'{' | b'}' => open_angles = 0,
+            _ => {}
+        }
+        i += 1;
+    }
+    open_angles >= 2
+}
+
+fn is_move_abilityless_hot_potato_struct(
+    text: &str,
+    struct_start: usize,
+    non_code: &[(usize, usize)],
+) -> bool {
+    let b = text.as_bytes();
+    let n = b.len();
+    let mut i = struct_start;
+    let line_start = text[..struct_start].rfind('\n').map(|p| p + 1).unwrap_or(0);
+    if text[line_start..struct_start].contains("native") {
+        return false;
+    }
+
+    let mut header_end = i;
+    while header_end < n && !matches!(b[header_end], b'{' | b'(' | b';') {
+        header_end += 1;
+    }
+    if header_end >= n || b[header_end] == b';' {
+        return false;
+    }
+    let header_masked =
+        mask_guard_window(text, struct_start, header_end, false, false, true, non_code);
+    static HAS_RE: OnceLock<Regex> = OnceLock::new();
+    let has_re = HAS_RE.get_or_init(|| Regex::new(r"\bhas\s+(?:key|store|copy|drop)\b").unwrap());
+    if has_re.is_match(header_masked.as_ref()) {
+        return false;
+    }
+
+    let open_ch = b[header_end];
+    let close_ch = if open_ch == b'{' { b'}' } else { b')' };
+    i = header_end + 1;
+    let mut depth = 1usize;
+    while i < n && depth > 0 {
+        if non_code.iter().any(|&(s, e)| i >= s && i < e) {
+            i += 1;
+            continue;
+        }
+        if b[i] == open_ch {
+            depth += 1;
+        } else if b[i] == close_ch {
+            depth -= 1;
+        }
+        i += 1;
+    }
+    while i < n && !text.is_char_boundary(i) {
+        i += 1;
+    }
+    let mut post_end = (i + 96).min(n);
+    while post_end > i && !text.is_char_boundary(post_end) {
+        post_end -= 1;
+    }
+    let post_slice = text.get(i..post_end).unwrap_or("");
+    let post_before_semi = post_slice.split([';', '{']).next().unwrap_or("");
+    !has_re.is_match(post_before_semi)
+}
+
+fn is_guarded_anchor_mut_account_attr(text: &str, attr_start: usize, attr_end: usize) -> bool {
+    let attr_txt = text.get(attr_start..attr_end).unwrap_or("");
+    static ATTR_GUARD_RE: OnceLock<Regex> = OnceLock::new();
+    let agre = ATTR_GUARD_RE
+        .get_or_init(|| Regex::new(r"\b(?:has_one|constraint|signer|address|init)\b").unwrap());
+    if agre.is_match(attr_txt) {
+        return true;
+    }
+    let rest = text
+        .get(attr_end..(attr_end + 320).min(text.len()))
+        .unwrap_or("");
+    for raw_ln in rest.lines() {
+        let ln = raw_ln.trim();
+        if ln.is_empty() || ln.starts_with("//") {
+            continue;
+        }
+        if ln.starts_with("#[") {
+            if agre.is_match(ln) {
+                return true;
+            }
+            continue;
+        }
+        let field_decl = ln.split([',', '}']).next().unwrap_or(ln);
+        return field_decl.contains("Signer<") || field_decl.ends_with("Signer");
+    }
+    false
+}
+
 fn normalize_surface_target(raw: &str) -> String {
     let mut s = raw.replace('\\', "/");
     for ext in [".asar!", ".zip!", ".vsix!", ".jar!", ".whl!", ".apk!"] {
@@ -1388,6 +2149,8 @@ fn scan_text_into(
     let low_rel = rel_target.to_ascii_lowercase();
     let is_sol = !is_binary_strings && low_rel.ends_with(".sol");
     let is_vy = !is_binary_strings && (low_rel.ends_with(".vy") || low_rel.ends_with(".vyi"));
+    let is_move = !is_binary_strings && low_rel.ends_with(".move");
+    let is_rs = !is_binary_strings && low_rel.ends_with(".rs");
     let is_c_cpp = !is_binary_strings
         && (low_rel.ends_with(".c")
             || low_rel.ends_with(".h")
@@ -1409,7 +2172,9 @@ fn scan_text_into(
         || low_rel.contains("_test.")
         || low_rel.ends_with(".t.sol")
         || low_rel.ends_with(".t.vy")
-        || ((is_vy || is_c_cpp) && fname.starts_with("test_"));
+        || low_rel.ends_with("_tests.move")
+        || low_rel.ends_with("_test.move")
+        || ((is_vy || is_c_cpp || is_move) && fname.starts_with("test_"));
     if is_test {
         return;
     }
@@ -1418,6 +2183,9 @@ fn scan_text_into(
     }
     if is_c_cpp {
         acc.saw_c_cpp = true;
+    }
+    if is_move {
+        acc.saw_move = true;
     }
     let vy_non_code_ranges = if is_vy && text.len() <= 512_000 {
         collect_vyper_comment_and_string_ranges(text)
@@ -1429,8 +2197,24 @@ fn scan_text_into(
     } else {
         Vec::new()
     };
+    let move_non_code_ranges = if is_move && text.len() <= 768_000 {
+        collect_move_comment_string_and_test_ranges(text)
+    } else {
+        Vec::new()
+    };
+    let (is_anchor_rs, rust_non_code_ranges) = if is_rs && text.len() <= 768_000 {
+        let rs_ranges = collect_rust_comment_string_and_test_ranges(text);
+        let is_anc = has_anchor_solana_program_markers(text, &rs_ranges);
+        if is_anc {
+            acc.saw_anchor = true;
+        }
+        (is_anc, rs_ranges)
+    } else {
+        (false, Vec::new())
+    };
     let multiline_import_ranges = if !is_binary_strings
         && !is_vy
+        && !is_move
         && text.len() <= 512_000
         && (text.contains("import") || text.contains("export"))
     {
@@ -1444,6 +2228,8 @@ fn scan_text_into(
             RuleGate::SolOnly if !is_sol => continue,
             RuleGate::VyOnly if !is_vy => continue,
             RuleGate::CCppOnly if !is_c_cpp => continue,
+            RuleGate::MoveOnly if !is_move => continue,
+            RuleGate::AnchorOnly if !is_anchor_rs => continue,
             _ => {}
         }
         let mut seen_symbols: HashMap<String, usize> = HashMap::new();
@@ -1463,10 +2249,17 @@ fn scan_text_into(
                         || directive.starts_with("warning")
                         || directive.starts_with("line")
                         || directive.starts_with("undef")
+                } else if is_rs || is_move {
+                    snippet.starts_with('#')
+                        && !snippet.starts_with("#[")
+                        && !snippet.starts_with("#![")
                 } else {
                     snippet.starts_with('#')
                 };
-                let is_star_comment = if is_c_cpp && !c_cpp_non_code_ranges.is_empty() {
+                let is_star_comment = if (is_c_cpp && !c_cpp_non_code_ranges.is_empty())
+                    || (is_move && !move_non_code_ranges.is_empty())
+                    || (is_rs && !rust_non_code_ranges.is_empty())
+                {
                     false
                 } else {
                     snippet == "*"
@@ -1497,6 +2290,20 @@ fn scan_text_into(
                 {
                     continue;
                 }
+                if is_move
+                    && move_non_code_ranges
+                        .iter()
+                        .any(|&(s, e)| m.start() >= s && m.start() < e)
+                {
+                    continue;
+                }
+                if is_rs
+                    && rust_non_code_ranges
+                        .iter()
+                        .any(|&(s, e)| m.start() >= s && m.start() < e)
+                {
+                    continue;
+                }
                 let line_start = text[..m.start()].rfind('\n').map(|i| i + 1).unwrap_or(0);
                 let line_end = text[m.end()..]
                     .find('\n')
@@ -1521,6 +2328,45 @@ fn scan_text_into(
                     {
                         continue;
                     }
+                }
+                if rule.gate == RuleGate::MoveOnly {
+                    let cur_line = text[line_start..line_end].trim_start();
+                    let matched_s = m.as_str().trim();
+                    if rule.axis == "move_entry_access" && cur_line.contains("use fun ") {
+                        continue;
+                    }
+                    if rule.axis == "move_unchecked_math" {
+                        if cur_line.starts_with("use ") || cur_line.starts_with("public use ") {
+                            continue;
+                        }
+                        if matched_s == ">>"
+                            && is_generic_closing_shr(text, m.start(), &move_non_code_ranges)
+                        {
+                            continue;
+                        }
+                    }
+                    if rule.axis == "move_flash_hot_potato" {
+                        if matched_s.starts_with("struct ") || matched_s.starts_with("public") {
+                            if !is_move_abilityless_hot_potato_struct(
+                                text,
+                                m.start(),
+                                &move_non_code_ranges,
+                            ) {
+                                continue;
+                            }
+                        } else if matched_s.starts_with("borrow_mut")
+                            && text[line_start..m.start()].trim_end().ends_with("table::")
+                        {
+                            continue;
+                        }
+                    }
+                }
+                if rule.gate == RuleGate::AnchorOnly
+                    && rule.axis == "anchor_signer_owner_auth"
+                    && m.as_str().trim_start().starts_with('#')
+                    && is_guarded_anchor_mut_account_attr(text, m.start(), m.end())
+                {
+                    continue;
                 }
                 // Evaluate single-line ES import/export ONLY on the `;`-delimited statement slice
                 // containing `m.start()` so `import { a } from 'x'; execSync(y);` keeps `execSync`.
@@ -1560,6 +2406,10 @@ fn scan_text_into(
                     &vy_non_code_ranges
                 } else if is_c_cpp {
                     &c_cpp_non_code_ranges
+                } else if is_move {
+                    &move_non_code_ranges
+                } else if is_rs {
+                    &rust_non_code_ranges
                 } else {
                     &[]
                 };
@@ -1570,6 +2420,8 @@ fn scan_text_into(
                     is_sol,
                     is_vy,
                     is_c_cpp,
+                    is_move,
+                    is_anchor_rs,
                     active_non_code,
                 )
             };
@@ -1601,8 +2453,13 @@ fn scan_text_into(
                 continue;
             }
             let per_rule_cap = if rule.base_score == 83
-                || matches!(rule.gate, RuleGate::VyOnly | RuleGate::CCppOnly)
-            {
+                || matches!(
+                    rule.gate,
+                    RuleGate::VyOnly
+                        | RuleGate::CCppOnly
+                        | RuleGate::MoveOnly
+                        | RuleGate::AnchorOnly
+                ) {
                 6
             } else {
                 3
@@ -2038,6 +2895,8 @@ pub fn try_build_surface_map_with_excludes(
         candidates,
         saw_vyper,
         saw_c_cpp,
+        saw_move,
+        saw_anchor,
     } = acc;
 
     // Rank & diversify per axis (module diversity first, then score)
@@ -2050,6 +2909,8 @@ pub fn try_build_surface_map_with_excludes(
         .iter()
         .chain(VYPER_AXES.iter())
         .chain(CPP_AXES.iter())
+        .chain(MOVE_AXES.iter())
+        .chain(ANCHOR_AXES.iter())
     {
         let Some(mut list) = by_axis.remove(*ax) else {
             continue;
@@ -2158,6 +3019,48 @@ pub fn try_build_surface_map_with_excludes(
                 distinct_modules: mods,
             });
         } else if saw_c_cpp {
+            axes_absent.push((*ax).to_string());
+        }
+    }
+
+    for ax in MOVE_AXES {
+        let hits = *axis_hits.get(*ax).unwrap_or(&0);
+        if hits > 0 {
+            axes_present.push((*ax).to_string());
+            let mut mods: Vec<String> = axis_modules
+                .get(*ax)
+                .map(|s| s.iter().cloned().collect())
+                .unwrap_or_default();
+            mods.sort();
+            mods.truncate(8);
+            axis_summaries.push(AxisSummary {
+                axis: (*ax).to_string(),
+                total_hits: hits,
+                distinct_files: axis_files.get(*ax).map(|s| s.len()).unwrap_or(0),
+                distinct_modules: mods,
+            });
+        } else if saw_move {
+            axes_absent.push((*ax).to_string());
+        }
+    }
+
+    for ax in ANCHOR_AXES {
+        let hits = *axis_hits.get(*ax).unwrap_or(&0);
+        if hits > 0 {
+            axes_present.push((*ax).to_string());
+            let mut mods: Vec<String> = axis_modules
+                .get(*ax)
+                .map(|s| s.iter().cloned().collect())
+                .unwrap_or_default();
+            mods.sort();
+            mods.truncate(8);
+            axis_summaries.push(AxisSummary {
+                axis: (*ax).to_string(),
+                total_hits: hits,
+                distinct_files: axis_files.get(*ax).map(|s| s.len()).unwrap_or(0),
+                distinct_modules: mods,
+            });
+        } else if saw_anchor {
             axes_absent.push((*ax).to_string());
         }
     }
@@ -3268,15 +4171,397 @@ void guarded_copy(char* dst, const char* src) {
         assert!(!is_cpp_digit_separator(b"0x'FF", 2));
         assert!(!is_cpp_digit_separator(b"1''0", 1));
         assert!(!is_cpp_digit_separator(b"1''0", 2));
+        assert!(!is_cpp_digit_separator(b"1.2.3'4", 5));
+        assert!(!is_cpp_digit_separator(b"1e2e3'4", 5));
+        assert!(!is_cpp_digit_separator(b"0x1.2.3p1'2", 9));
 
         // P3: mask_guard_window must never silently return the unmasked slice if a range splits UTF-8
         let win = "/* lock_guard café */ system(cmd);";
         // Byte 18 splits the 2-byte UTF-8 `'é'` (bytes 17..19), forcing String::from_utf8(buf) to fail
-        let cow = mask_guard_window(win, 0, win.len(), false, true, &[(0, 18)]);
+        let cow = mask_guard_window(win, 0, win.len(), false, true, false, &[(0, 18)]);
         assert!(
             !cow.contains("lock_guard"),
             "mask_guard_window must use lossy masking instead of falling back to unmasked slice: `{cow}`"
         );
         assert!(cow.contains("system(cmd);"));
+    }
+
+    #[test]
+    fn sui_move_six_axis_security_surface_guards_nested_comments_and_zero_non_move_fps() {
+        let non_move_dir =
+            std::env::temp_dir().join(format!("ap_surf_non_move_fp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&non_move_dir);
+        fs::create_dir_all(non_move_dir.join("src")).unwrap();
+        fs::write(
+            non_move_dir.join("src/decoys.rs"),
+            "pub fn transfer_stub() { /* transfer::public_transfer clock::timestamp_ms package::authorize_upgrade */ }\n",
+        )
+        .unwrap();
+        fs::write(
+            non_move_dir.join("src/decoys.ts"),
+            "export const note = 'public entry fun drain transfer::public_transfer coin::take dynamic_field::borrow_mut';\n",
+        )
+        .unwrap();
+        let nm_map = build_surface_map(&non_move_dir, 200, 10, false, false);
+        let _ = fs::remove_dir_all(&non_move_dir);
+        assert!(
+            nm_map.items.iter().all(|it| !it.axis.starts_with("move_")),
+            "MoveOnly rules must emit ZERO hits on non-.move files: {:?}",
+            nm_map.items
+        );
+        assert!(
+            nm_map.axes_absent.iter().all(|ax| !ax.starts_with("move_")),
+            "MOVE_AXES must not pollute axes_absent on non-Move repos: {:?}",
+            nm_map.axes_absent
+        );
+
+        let mv_dir = std::env::temp_dir().join(format!("ap_surf_sui_move_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&mv_dir);
+        fs::create_dir_all(mv_dir.join("sources")).unwrap();
+        fs::write(
+            mv_dir.join("sources/fluid_pool.move"),
+            r#"module fluid::pool;
+
+use sui::coin::{Self, Coin};
+use sui::balance::Balance;
+use sui::transfer;
+use sui::clock::{Self, Clock};
+use sui::dynamic_field;
+use sui::package::{Self, UpgradeCap};
+
+public struct AdminCap has key, store { id: UID }
+public struct Pool<phantom T> has key, store { id: UID, nested: Option<Balance<T>> }
+
+public struct FlashLoanReceipt {
+    pool_id: ID,
+    repay_amount: u64,
+}
+
+/* Outer comment
+   /* Nested comment:
+      transfer::public_transfer(c, @0x1);
+      assert!(is_admin, 0);
+   */
+   package::commit_upgrade(cap, receipt);
+*/
+const TAG_BYTES: vector<u8> = b"clock::timestamp_ms transfer::public_transfer";
+
+public entry fun admin_sweep(_cap: &AdminCap, vault: &mut Balance<SUI>, to: address, ctx: &mut TxContext) {
+    assert!(tx_context::sender(ctx) != @0x0, 1);
+    let taken = coin::take(vault, 100, ctx);
+    transfer::public_transfer(taken, to);
+}
+
+public entry fun unguarded_drain(vault: &mut Balance<SUI>, clk: &Clock, uid: &mut UID, to: address, ctx: &mut TxContext) {
+    /* nested /* assert!(admin, 1); */ fake guard inside comment must NOT count! */
+    let ts = clock::timestamp_ms(clk);
+    let narrowed = (ts >> 2) as u64;
+    let _df: &mut u64 = dynamic_field::borrow_mut(uid, narrowed);
+    let out = balance::withdraw_all(vault);
+    transfer::public_transfer(coin::from_balance(out, ctx), to);
+}
+
+public fun stage_upgrade(cap: &mut UpgradeCap): UpgradeTicket {
+    package::authorize_upgrade(cap, 0, x"abcd")
+}
+
+public fun flash_loan<T>(pool: &mut Pool<T>, amount: u64): FlashLoanReceipt {
+    let _ = pool;
+    FlashLoanReceipt { pool_id: object::id(pool), repay_amount: amount / 2 }
+}
+
+#[test]
+fun test_mock_transfer_ignored() {
+    transfer::public_share_object(0);
+}
+"#,
+        )
+        .unwrap();
+
+        let mv_map = build_surface_map(&mv_dir, 200, 12, false, false);
+        let _ = fs::remove_dir_all(&mv_dir);
+        for ax in MOVE_AXES {
+            assert!(
+                mv_map.axes_present.iter().any(|p| p == ax),
+                "missing expected Move axis `{ax}` in present={:?}, items={:?}",
+                mv_map.axes_present,
+                mv_map.items
+            );
+        }
+        let hot_items: Vec<&SurfaceItem> = mv_map
+            .items
+            .iter()
+            .filter(|i| i.axis == "move_flash_hot_potato")
+            .collect();
+        assert!(
+            hot_items
+                .iter()
+                .any(|i| i.symbol.contains("FlashLoanReceipt")),
+            "expected ability-less FlashLoanReceipt hot potato hit: {hot_items:?}"
+        );
+        assert!(
+            !hot_items
+                .iter()
+                .any(|i| i.symbol.contains("AdminCap") || i.symbol.contains("Pool")),
+            "structs with `has key, store` must NOT trigger hot potato: {hot_items:?}"
+        );
+        assert!(
+            !mv_map
+                .items
+                .iter()
+                .any(|i| i.axis == "move_unchecked_math" && i.snippet.contains("Option<Balance")),
+            "nested generic `>>` must not false-positive as bitshift: {:?}",
+            mv_map.items
+        );
+        assert!(
+            !mv_map
+                .items
+                .iter()
+                .any(|i| i.symbol.contains("public_share_object")
+                    || i.symbol.contains("commit_upgrade")),
+            "inline #[test] and nested-comment sinks must be excluded: {:?}",
+            mv_map.items
+        );
+        let unguarded_entry = mv_map
+            .items
+            .iter()
+            .find(|i| i.axis == "move_entry_access" && i.symbol.contains("unguarded_drain"))
+            .expect("unguarded_drain entry hit");
+        let admin_entry = mv_map
+            .items
+            .iter()
+            .find(|i| i.axis == "move_entry_access" && i.symbol.contains("admin_sweep"))
+            .expect("admin_sweep entry hit");
+        assert_eq!(admin_entry.guard_hint, "guard_before");
+        assert!(
+            unguarded_entry.score > admin_entry.score,
+            "unguarded entry ({}) must rank above AdminCap-guarded entry ({})",
+            unguarded_entry.score,
+            admin_entry.score
+        );
+    }
+
+    #[test]
+    fn anchor_solana_six_axis_surface_and_strict_zero_ordinary_rust_false_positives() {
+        let self_src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let self_map = build_surface_map(&self_src_dir, 500, 10, false, false);
+        assert!(
+            self_map
+                .items
+                .iter()
+                .all(|it| !it.axis.starts_with("anchor_")),
+            "CRITICAL: ap-atlas own Rust source must emit ZERO anchor_* false positives: {:?}",
+            self_map
+                .items
+                .iter()
+                .filter(|it| it.axis.starts_with("anchor_"))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            self_map
+                .axes_absent
+                .iter()
+                .all(|ax| !ax.starts_with("anchor_")),
+            "ANCHOR_AXES must not appear in axes_absent on ordinary Rust crates: {:?}",
+            self_map.axes_absent
+        );
+
+        let plain_rs_dir =
+            std::env::temp_dir().join(format!("ap_surf_plain_rust_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&plain_rs_dir);
+        fs::create_dir_all(plain_rs_dir.join("src")).unwrap();
+        fs::write(
+            plain_rs_dir.join("src/lib.rs"),
+            r#"//! Mentioning anchor_lang and invoke_signed in doc comments or strings must NOT activate AnchorOnly!
+pub fn math_helper(x: u128) -> u64 {
+    let label = "anchor_lang #[program] invoke_signed";
+    let _ = label;
+    x.wrapping_add(1) as u64
+}
+"#,
+        )
+        .unwrap();
+        let plain_map = build_surface_map(&plain_rs_dir, 200, 10, false, false);
+        let _ = fs::remove_dir_all(&plain_rs_dir);
+        assert!(
+            plain_map
+                .items
+                .iter()
+                .all(|it| !it.axis.starts_with("anchor_")),
+            "ordinary Rust with `wrapping_add`/`as u64` must emit ZERO anchor_* hits: {:?}",
+            plain_map.items
+        );
+
+        let anc_dir =
+            std::env::temp_dir().join(format!("ap_surf_anchor_prog_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&anc_dir);
+        fs::create_dir_all(anc_dir.join("programs/vault/src")).unwrap();
+        fs::write(
+            anc_dir.join("programs/vault/src/lib.rs"),
+            r#"use anchor_lang::prelude::*;
+use anchor_spl::token::{self, Token, TokenAccount, Transfer};
+use solana_program::program::invoke_signed;
+
+declare_id!("Fg6PaFpoGXkYsidMpWTK6W2BeZ7FEfcYkg476zPFsLnS");
+
+#[program]
+pub mod vault_prog {
+    use super::*;
+
+    pub fn guarded_withdraw(ctx: Context<'_, '_, '_, 'info, GuardedWithdraw<'info>>, raw_amt: u128) -> Result<()> {
+        require!(ctx.accounts.authority.is_signer, VaultErr::Unauthorized);
+        token::transfer(
+            CpiContext::new(
+                ctx.accounts.token_program.to_account_info(),
+                Transfer {
+                    from: ctx.accounts.vault.to_account_info(),
+                    to: ctx.accounts.dest.to_account_info(),
+                    authority: ctx.accounts.authority.to_account_info(),
+                },
+            ),
+            raw_amt as u64,
+        )
+    }
+
+    pub fn unguarded_cpi<'info>(ctx: Context<'_, '_, '_, 'info, UnsafeSweep<'info>>, amt: u128) -> Result<()> {
+        /* nested /* require!(ctx.accounts.admin.is_signer); */ comment ignored */
+        let scaled = amt.wrapping_mul(100) as u64;
+        let (_pda, bump) = Pubkey::find_program_address(&[b"vault"], ctx.program_id);
+        let _ = (scaled, bump, &ctx.remaining_accounts);
+        invoke_signed(&ix, &[], &[])?;
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct GuardedWithdraw<'info> {
+    #[account(mut)]
+    pub authority: Signer<'info>,
+    #[account(mut, has_one = authority, seeds = [b"vault"], bump)]
+    pub vault: Account<'info, VaultState>,
+    #[account(mut, constraint = dest.owner == authority.key())]
+    pub dest: Account<'info, TokenAccount>,
+    pub token_program: Program<'info, Token>,
+}
+
+#[derive(Accounts)]
+pub struct UnsafeSweep<'info> {
+    /// CHECK: intentionally unchecked for surface test
+    pub raw_target: UncheckedAccount<'info>,
+    pub extra_info: AccountInfo<'info>,
+    #[account(init_if_needed, payer = payer, space = 64, close = raw_target)]
+    pub ephemeral: AccountLoader<'info, ZeroState>,
+    #[account(mut)]
+    pub unguarded_vault: Account<'info, VaultState>,
+    #[account(mut)]
+    pub payer: Signer<'info>,
+}
+"#,
+        )
+        .unwrap();
+
+        let anc_map = build_surface_map(&anc_dir, 200, 12, false, false);
+        let _ = fs::remove_dir_all(&anc_dir);
+        for ax in ANCHOR_AXES {
+            assert!(
+                anc_map.axes_present.iter().any(|p| p == ax),
+                "missing expected Anchor axis `{ax}` in present={:?}, items={:?}",
+                anc_map.axes_present,
+                anc_map.items
+            );
+        }
+        let auth_hits: Vec<&SurfaceItem> = anc_map
+            .items
+            .iter()
+            .filter(|i| i.axis == "anchor_signer_owner_auth")
+            .collect();
+        assert!(
+            auth_hits.iter().any(|i| i.symbol.starts_with("#[account(mut)]")),
+            "unguarded #[account(mut)] on Account must trigger anchor_signer_owner_auth: {auth_hits:?}"
+        );
+        assert!(
+            !auth_hits.iter().any(|i| i.snippet.contains("has_one")),
+            "#[account(mut, has_one = ...)] must not trigger anchor_signer_owner_auth: {auth_hits:?}"
+        );
+        assert!(
+            anc_map.items.iter().any(
+                |i| i.axis == "anchor_unchecked_account" && i.symbol.starts_with("AccountInfo")
+            ),
+            "AccountInfo<'info> must be detected cleanly without lifetime quote confusion: {:?}",
+            anc_map.items
+        );
+    }
+
+    #[test]
+    fn move_and_anchor_audit_regressions_zero_fp_and_multiline_and_unterminated() {
+        let dir = std::env::temp_dir().join(format!(
+            "ap_surface_v2103_audit_reg_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Plain Rust mentioning invoke_signed/AccountLoader without Anchor crate/AST must yield 0 Anchor hits
+        fs::write(
+            dir.join("plain_rust.rs"),
+            r#"
+use foo::invoke_signed;
+struct AccountLoader<T>(T);
+pub fn compute(x: u128, bump: u8) -> u64 {
+    let _ = invoke_signed;
+    let _ = AccountLoader(bump);
+    (x as u64).wrapping_add(bump as u64)
+}
+"#,
+        )
+        .unwrap();
+
+        // 2. Move multi-line generic `>>`, unterminated `x"`, and `b"}"` inside #[test]
+        fs::write(
+            dir.join("vault_edges.move"),
+            "module demo::vault_edges {\n\
+             public fun hold(): Option<\n\
+                 Balance<u64>> { abort 0 }\n\
+             public fun broken_hex_then_sink(c: Coin<SUI>, r: address) {\n\
+                 let _ = x\"dead;\n\
+                 transfer::public_transfer(c, r);\n\
+             }\n\
+             #[test]\n\
+             fun test_brace_in_bytes(c: Coin<SUI>, r: address) {\n\
+                 let _ = b\"}\";\n\
+                 transfer::public_transfer(c, r);\n\
+             }\n\
+             }\n",
+        )
+        .unwrap();
+
+        let map = build_surface_map(&dir, 200, 12, false, false);
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            !map.items.iter().any(|i| i.axis.starts_with("anchor_")),
+            "plain Rust with invoke_signed/AccountLoader must produce 0 anchor_* hits: {:?}",
+            map.items
+        );
+        assert!(
+            !map.items.iter().any(|i| i.axis == "move_unchecked_math"),
+            "multi-line generic closing `>>` must NOT trigger move_unchecked_math: {:?}",
+            map.items
+        );
+        let transfers: Vec<&SurfaceItem> = map
+            .items
+            .iter()
+            .filter(|i| i.axis == "move_value_transfer")
+            .collect();
+        assert_eq!(
+            transfers.len(),
+            1,
+            "unterminated x\" must not swallow next-line transfer, and #[test] with b\"}}\" must stay masked: {transfers:?}"
+        );
+        assert_eq!(transfers[0].line, 6);
     }
 }

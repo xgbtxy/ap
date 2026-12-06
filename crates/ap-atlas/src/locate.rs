@@ -138,7 +138,7 @@ fn parser_for_ext(ext: &str) -> Option<Parser> {
         "tsx" => tree_sitter_typescript::LANGUAGE_TSX.into(),
         "js" | "jsx" | "mjs" | "cjs" => tree_sitter_javascript::LANGUAGE.into(),
         "go" => tree_sitter_go::LANGUAGE.into(),
-        "rs" => tree_sitter_rust::LANGUAGE.into(),
+        "rs" | "move" => tree_sitter_rust::LANGUAGE.into(),
         "c" | "h" => tree_sitter_c::LANGUAGE.into(),
         "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" | "tpp" => {
             tree_sitter_cpp::LANGUAGE.into()
@@ -362,7 +362,9 @@ pub fn locate_faults(root: &Path, query: &str, top_k: usize) -> LocateReport {
                 || rel_low.contains(".spec.")
                 || rel_low.contains("_test.")
                 || rel_low.ends_with(".t.sol")
-                || rel_low.ends_with(".t.vy"))
+                || rel_low.ends_with(".t.vy")
+                || rel_low.ends_with("_tests.move")
+                || rel_low.ends_with("_test.move"))
         {
             continue;
         }

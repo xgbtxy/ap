@@ -64,6 +64,7 @@ fn extract_sig_map(src: &str, ext: &str) -> HashMap<String, String> {
             .split('{')
             .next()
             .unwrap_or(&raw_hdr)
+            .trim_end_matches(';')
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");

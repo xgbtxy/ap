@@ -85,7 +85,7 @@ fn lang_for_ext(ext: &str) -> Option<Language> {
         "tsx" => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
         "js" | "jsx" | "mjs" | "cjs" => Some(tree_sitter_javascript::LANGUAGE.into()),
         "go" => Some(tree_sitter_go::LANGUAGE.into()),
-        "rs" => Some(tree_sitter_rust::LANGUAGE.into()),
+        "rs" | "move" => Some(tree_sitter_rust::LANGUAGE.into()),
         "c" | "h" => Some(tree_sitter_c::LANGUAGE.into()),
         "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" | "tpp" => {
             Some(tree_sitter_cpp::LANGUAGE.into())
@@ -134,7 +134,7 @@ fn collect_slice_sigs_from_children(
         if sigs.len() >= 20 {
             break;
         }
-        if child.kind() == "namespace_definition" {
+        if matches!(child.kind(), "namespace_definition" | "mod_item") {
             if let Some(body) = child.child_by_field_name("body") {
                 collect_slice_sigs_from_children(body, src, depth + 1, sigs);
             }
@@ -258,13 +258,188 @@ fn collect_slice_sigs_from_children(
     }
 }
 
+pub(crate) fn normalize_move_shadow_for_probe(source: &str) -> std::borrow::Cow<'_, [u8]> {
+    let b = source.as_bytes();
+    let mut out = b.to_vec();
+    let n = b.len();
+    let mut i = 0usize;
+    let is_id_start = |c: u8| c.is_ascii_alphabetic() || c == b'_';
+    let is_id_cont = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let blank = |buf: &mut [u8], lo: usize, hi: usize| {
+        for slot in &mut buf[lo..hi] {
+            if *slot != b'\n' && *slot != b'\r' {
+                *slot = b' ';
+            }
+        }
+    };
+    while i < n {
+        let ch = b[i];
+        if ch == b'/' && i + 1 < n && b[i + 1] == b'/' {
+            i += 2;
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == b'/' && i + 1 < n && b[i + 1] == b'*' {
+            let mut d = 1usize;
+            i += 2;
+            while i < n && d > 0 {
+                if b[i] == b'/' && i + 1 < n && b[i + 1] == b'*' {
+                    d += 1;
+                    i += 2;
+                } else if b[i] == b'*' && i + 1 < n && b[i + 1] == b'/' {
+                    d -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        let str_q = if ch == b'"' {
+            Some((i, false))
+        } else if (ch == b'b' || ch == b'x')
+            && i + 1 < n
+            && b[i + 1] == b'"'
+            && (i == 0 || (!is_id_cont(b[i - 1]) && b[i - 1] != b'.'))
+        {
+            if ch == b'x' {
+                out[i] = b'b';
+            }
+            Some((i + 1, ch == b'x'))
+        } else {
+            None
+        };
+        if let Some((qp, is_hex)) = str_q {
+            i = qp + 1;
+            while i < n {
+                if !is_hex && b[i] == b'\\' {
+                    if i + 1 < n && b[i + 1] == b'\r' && i + 2 < n && b[i + 2] == b'\n' {
+                        i += 3;
+                    } else {
+                        i = (i + 2).min(n);
+                    }
+                    continue;
+                }
+                if b[i] == b'\n' {
+                    break;
+                }
+                if b[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if ch == b'@' && i + 1 < n && (b[i + 1].is_ascii_alphanumeric() || b[i + 1] == b'_') {
+            out[i] = b' ';
+            i += 1;
+            continue;
+        }
+        if ch == b'$' && i + 1 < n && is_id_start(b[i + 1]) {
+            out[i] = b'_';
+            i += 1;
+            continue;
+        }
+        if is_id_start(ch) && (i == 0 || (!is_id_cont(b[i - 1]) && b[i - 1] != b'.')) {
+            let start = i;
+            i += 1;
+            while i < n && is_id_cont(b[i]) {
+                i += 1;
+            }
+            let word = &b[start..i];
+            let mut nw = i;
+            while nw < n && matches!(b[nw], b' ' | b'\t' | b'\r' | b'\n') {
+                nw += 1;
+            }
+            match word {
+                b"module" if nw < n => {
+                    out[start..i].copy_from_slice(b"mod   ");
+                    let mut p = nw;
+                    while p < n && (is_id_cont(b[p]) || b[p].is_ascii_hexdigit() || b[p] == b'@') {
+                        p += 1;
+                    }
+                    if p + 1 < n && b[p] == b':' && b[p + 1] == b':' {
+                        blank(&mut out, nw, p + 2);
+                        i = p + 2;
+                    }
+                }
+                b"friend" if nw < n => out[start..i].copy_from_slice(b"use   "),
+                b"public" => {
+                    if nw < n && b[nw] == b'(' {
+                        let mut cp = nw + 1;
+                        while cp < n && b[cp] != b')' {
+                            cp += 1;
+                        }
+                        if cp < n {
+                            out[start..start + 3].copy_from_slice(b"pub");
+                            blank(&mut out, start + 3, cp + 1);
+                            i = cp + 1;
+                        }
+                    } else {
+                        out[start..i].copy_from_slice(b"pub   ");
+                    }
+                }
+                b"entry" | b"native" | b"inline" | b"macro" | b"phantom" => {
+                    blank(&mut out, start, i);
+                }
+                b"fun" if nw < n && is_id_start(b[nw]) => out[start..i].copy_from_slice(b"fn "),
+                b"has" => {
+                    let mut scan = nw;
+                    let mut ok_ab = nw < n;
+                    while scan < n && b[scan] != b'{' && b[scan] != b';' {
+                        if matches!(b[scan], b' ' | b'\t' | b'\r' | b'\n' | b',' | b'+') {
+                            scan += 1;
+                            continue;
+                        }
+                        if is_id_start(b[scan]) {
+                            let ws = scan;
+                            scan += 1;
+                            while scan < n && is_id_cont(b[scan]) {
+                                scan += 1;
+                            }
+                            if !matches!(&b[ws..scan], b"key" | b"store" | b"copy" | b"drop") {
+                                ok_ab = false;
+                                break;
+                            }
+                            continue;
+                        }
+                        ok_ab = false;
+                        break;
+                    }
+                    if ok_ab && scan < n {
+                        blank(&mut out, start, scan);
+                        i = scan;
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        i += 1;
+    }
+    if out.as_slice() == b {
+        std::borrow::Cow::Borrowed(b)
+    } else {
+        debug_assert_eq!(out.len(), b.len());
+        std::borrow::Cow::Owned(out)
+    }
+}
+
 pub fn extract_signatures(ext: &str, text: &str) -> Vec<String> {
     let Some(lang) = lang_for_ext(ext) else {
         return Vec::new();
     };
     let mut parser = Parser::new();
     let _ = parser.set_language(&lang);
-    let Some(tree) = parser.parse(text, None) else {
+    let parse_src = if ext == "move" {
+        normalize_move_shadow_for_probe(text)
+    } else {
+        std::borrow::Cow::Borrowed(text.as_bytes())
+    };
+    let Some(tree) = parser.parse(parse_src.as_ref(), None) else {
         return Vec::new();
     };
     let src = text.as_bytes();
@@ -305,6 +480,8 @@ fn is_test_rel(rel_s: &str) -> bool {
         || low.ends_with("_test.cc")
         || low.ends_with("_test.cxx")
         || low.ends_with("_test.c")
+        || low.ends_with("_tests.move")
+        || low.ends_with("_test.move")
         || low.rsplit('/').next().unwrap_or("").starts_with("test_")
 }
 
@@ -506,6 +683,7 @@ fn run_slice_inner(
                 | "hxx"
                 | "ipp"
                 | "tpp"
+                | "move"
         ) {
             files.push(p);
         }
@@ -737,6 +915,45 @@ fn run_slice_inner(
                                             }
                                         }
                                     }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "move" => {
+                static MOVE_DEP_RE: OnceLock<Regex> = OnceLock::new();
+                let mv_re = MOVE_DEP_RE.get_or_init(|| {
+                    Regex::new(
+                        r"\b(?:use|friend)\s+@?[A-Za-z0-9_]+\s*::\s*(?:\{\s*([^};]+)\}|([A-Za-z_][A-Za-z0-9_]*))",
+                    )
+                    .unwrap()
+                });
+                let parent = f.parent().unwrap_or(&root_canon);
+                for cap in mv_re.captures_iter(&txt) {
+                    let mut mod_names: Vec<&str> = Vec::new();
+                    if let Some(grp) = cap.get(1) {
+                        for part in grp.as_str().split(',') {
+                            let head = part
+                                .trim()
+                                .split(|c: char| c.is_whitespace() || c == ':' || c == '{')
+                                .next()
+                                .unwrap_or("");
+                            if !head.is_empty() && head != "Self" {
+                                mod_names.push(head);
+                            }
+                        }
+                    } else if let Some(single) = cap.get(2) {
+                        mod_names.push(single.as_str());
+                    }
+                    for mn in mod_names {
+                        for cand in [
+                            parent.join(format!("{mn}.move")),
+                            root_canon.join("sources").join(format!("{mn}.move")),
+                        ] {
+                            if let Ok(rc) = fs::canonicalize(&cand) {
+                                if rc.starts_with(&root_canon) && all_set.contains(&rc) {
+                                    push_edge(rc);
                                 }
                             }
                         }

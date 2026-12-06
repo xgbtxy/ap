@@ -6,7 +6,7 @@ fn mcp_tools_schema() -> Value {
     let mut tools = json!([
         {
             "name": "ap_read",
-            "description": "AST/universal reader: Py/TS/JS/Go/Rust/C/C++/Solidity/Vyper --symbol/--outline & batch `targets`, .docx/.xlsx/.pptx/.pdf/.sqlite/.gz, .asar/.zip/.vsix/.jar/.whl archives, PE/ELF/Mach-O headers/RVA/VA/XREF/find_bytes, minified JS (--offset/--chars/--pretty), SourceMaps, GBK, routes, JWT, secrets, structural --diff, and JS-rendered URLs.",
+            "description": "AST/universal reader: Py/TS/JS/Go/Rust/C/C++/Solidity/Vyper/Move --symbol/--outline & batch `targets`, .docx/.xlsx/.pptx/.pdf/.sqlite/.gz, .asar/.zip/.vsix/.jar/.whl archives, PE/ELF/Mach-O headers/RVA/VA/XREF/find_bytes, minified JS (--offset/--chars/--pretty), SourceMaps, GBK, routes, JWT, secrets, structural --diff, and JS-rendered URLs.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -286,7 +286,7 @@ fn mcp_tools_schema() -> Value {
     },
     {
         "name": "ap_trace",
-        "description": "Multi-hop Tree-sitter call-chain, reachability, guard-placement & sibling guard-asymmetry (`variants_sink`) tracer across Py/TS/JS/Go/Rust/C/C++/Solidity/Vyper.",
+        "description": "Multi-hop Tree-sitter call-chain, reachability, guard-placement & sibling guard-asymmetry (`variants_sink`) tracer across Py/TS/JS/Go/Rust/C/C++/Solidity/Vyper/Move.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -575,7 +575,7 @@ fn mcp_tools_schema() -> Value {
     let mut extra = vec![
         json!({
             "name": "ap_rename",
-            "description": "Tree-sitter AST-exact workspace symbol rename (`old_name`+`new_name`) OR structural AST pattern codemod/rewrite (`pattern`+`replacement`, supporting `$VAR` and `$$$ARGS`, across Py/TS/TSX/JS/Go/Rust/C/C++/Solidity/Vyper). Never touches comments or strings, validates 100% syntax before writing, records an `ap_undo` checkpoint, and supports `dry_run` + `run_tests` rollback.",
+            "description": "Tree-sitter AST-exact workspace symbol rename (`old_name`+`new_name`) OR structural AST pattern codemod/rewrite (`pattern`+`replacement`, supporting `$VAR` and `$$$ARGS`, across Py/TS/TSX/JS/Go/Rust/C/C++/Solidity/Vyper/Move). Never touches comments or strings, validates 100% syntax before writing, records an `ap_undo` checkpoint, and supports `dry_run` + `run_tests` rollback.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

@@ -2450,7 +2450,7 @@ pub fn cmd_doctor(as_json: bool) -> i32 {
     }
     let mut ast_ok = true;
     for ext in [
-        "py", "ts", "js", "go", "rs", "c", "cpp", "hpp", "sol", "vy", "vyi",
+        "py", "ts", "js", "go", "rs", "c", "cpp", "hpp", "sol", "vy", "vyi", "move",
     ] {
         if ap_splice::ast::language_for_ext(ext).is_none() {
             ast_ok = false;
@@ -2600,9 +2600,13 @@ pub fn cmd_doctor(as_json: bool) -> i32 {
     } else {
         println!("  [FAIL] Engine Core     : Bundled SQLite FTS5 failed");
     }
-    println!(
-        "  [OK] AST Syntax Gate   : Python, TypeScript/TSX, JS, Go, Rust, C grammars compiled"
-    );
+    if ast_ok {
+        println!(
+            "  [OK] AST Syntax Gate   : 10 native AST languages ready (Python, TypeScript/TSX, JavaScript, Go, Rust, C, C++20, Solidity, Vyper, Move)"
+        );
+    } else {
+        println!("  [FAIL] AST Syntax Gate : One or more AST grammars failed initialization");
+    }
 
     #[cfg(windows)]
     {

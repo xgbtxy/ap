@@ -37,7 +37,7 @@ pub(crate) fn lang_for_ext(ext: &str) -> Option<Language> {
         "tsx" => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
         "js" | "jsx" | "mjs" | "cjs" => Some(tree_sitter_javascript::LANGUAGE.into()),
         "go" => Some(tree_sitter_go::LANGUAGE.into()),
-        "rs" => Some(tree_sitter_rust::LANGUAGE.into()),
+        "rs" | "move" => Some(tree_sitter_rust::LANGUAGE.into()),
         "c" | "h" => Some(tree_sitter_c::LANGUAGE.into()),
         "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" | "tpp" => {
             Some(tree_sitter_cpp::LANGUAGE.into())
@@ -52,6 +52,405 @@ pub(crate) fn is_vyper_ext(ext: &str) -> bool {
         ext.trim_start_matches('.').to_ascii_lowercase().as_str(),
         "vy" | "vyi"
     )
+}
+
+pub(crate) fn is_move_ext(ext: &str) -> bool {
+    ext.trim_start_matches('.').eq_ignore_ascii_case("move")
+}
+
+pub(crate) fn normalize_move_for_ts(source: &str) -> std::borrow::Cow<'_, str> {
+    let b = source.as_bytes();
+    let mut out = b.to_vec();
+    let n = b.len();
+    let mut i = 0usize;
+
+    let is_id_start = |c: u8| c.is_ascii_alphabetic() || c == b'_';
+    let is_id_cont = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let blank_keep_nl = |buf: &mut [u8], lo: usize, hi: usize| {
+        for slot in &mut buf[lo..hi] {
+            if *slot != b'\n' && *slot != b'\r' {
+                *slot = b' ';
+            }
+        }
+    };
+    let skip_ws_and_comments = |mut p: usize| -> usize {
+        while p < n {
+            if matches!(b[p], b' ' | b'\t' | b'\r' | b'\n') {
+                p += 1;
+            } else if b[p] == b'/' && p + 1 < n && b[p + 1] == b'/' {
+                p += 2;
+                while p < n && b[p] != b'\n' {
+                    p += 1;
+                }
+            } else if b[p] == b'/' && p + 1 < n && b[p + 1] == b'*' {
+                let mut d = 1usize;
+                p += 2;
+                while p < n && d > 0 {
+                    if b[p] == b'/' && p + 1 < n && b[p + 1] == b'*' {
+                        d += 1;
+                        p += 2;
+                    } else if b[p] == b'*' && p + 1 < n && b[p + 1] == b'/' {
+                        d -= 1;
+                        p += 2;
+                    } else {
+                        p += 1;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        p
+    };
+
+    while i < n {
+        let ch = b[i];
+        if ch == b'/' && i + 1 < n && b[i + 1] == b'/' {
+            i += 2;
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == b'/' && i + 1 < n && b[i + 1] == b'*' {
+            let mut depth = 1usize;
+            i += 2;
+            while i < n && depth > 0 {
+                if b[i] == b'/' && i + 1 < n && b[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && i + 1 < n && b[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        let str_info = if ch == b'"' {
+            Some((i, false))
+        } else if (ch == b'b' || ch == b'x')
+            && i + 1 < n
+            && b[i + 1] == b'"'
+            && (i == 0 || (!is_id_cont(b[i - 1]) && b[i - 1] != b'.'))
+        {
+            if ch == b'x' {
+                out[i] = b'b';
+            }
+            Some((i + 1, ch == b'x'))
+        } else {
+            None
+        };
+        if let Some((qp, is_hex)) = str_info {
+            i = qp + 1;
+            while i < n {
+                if !is_hex && b[i] == b'\\' {
+                    i = (i + 2).min(n);
+                    continue;
+                }
+                if b[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if ch == b'`' && i + 1 < n && is_id_start(b[i + 1]) {
+            let mut j = i + 2;
+            while j < n && is_id_cont(b[j]) {
+                j += 1;
+            }
+            if j < n && b[j] == b'`' {
+                out[i] = b'_';
+                out[j] = b'_';
+                i = j + 1;
+                continue;
+            }
+        }
+        if ch == b'$' && i + 1 < n && is_id_start(b[i + 1]) {
+            out[i] = b'_';
+            i += 1;
+            continue;
+        }
+        if ch == b'@' && i + 1 < n && (b[i + 1].is_ascii_alphanumeric() || b[i + 1] == b'_') {
+            out[i] = b' ';
+            i += 1;
+            continue;
+        }
+        if ch == b'0'
+            && i + 1 < n
+            && matches!(b[i + 1], b'x' | b'X')
+            && (i == 0 || !is_id_cont(b[i - 1]))
+        {
+            let start = i;
+            i += 2;
+            while i < n && (b[i].is_ascii_hexdigit() || b[i] == b'_') {
+                i += 1;
+            }
+            let after = skip_ws_and_comments(i);
+            if after + 1 < n && b[after] == b':' && b[after + 1] == b':' {
+                out[start] = b'_';
+            }
+            continue;
+        }
+
+        if is_id_start(ch) && (i == 0 || !is_id_cont(b[i - 1])) && (i == 0 || b[i - 1] != b'.') {
+            let start = i;
+            i += 1;
+            while i < n && is_id_cont(b[i]) {
+                i += 1;
+            }
+            let word = &b[start..i];
+            let nw = skip_ws_and_comments(i);
+            let next_word = if nw < n && is_id_start(b[nw]) {
+                let mut e = nw + 1;
+                while e < n && is_id_cont(b[e]) {
+                    e += 1;
+                }
+                &b[nw..e]
+            } else {
+                &b""[..]
+            };
+
+            match word {
+                b"module" if nw < n && (is_id_start(b[nw]) || b[nw] == b'0' || b[nw] == b'@') => {
+                    out[start..i].copy_from_slice(b"mod   ");
+                    let mut p = nw;
+                    if p < n && b[p] == b'@' {
+                        p += 1;
+                    }
+                    let seg1_start = p;
+                    while p < n && (is_id_cont(b[p]) || b[p].is_ascii_hexdigit()) {
+                        p += 1;
+                    }
+                    let c_pos = skip_ws_and_comments(p);
+                    if c_pos + 1 < n && b[c_pos] == b':' && b[c_pos + 1] == b':' {
+                        let after_cc = skip_ws_and_comments(c_pos + 2);
+                        blank_keep_nl(&mut out, seg1_start, after_cc);
+                        i = after_cc;
+                    }
+                }
+                b"address" if nw < n && (is_id_start(b[nw]) || b[nw] == b'0' || b[nw] == b'@') => {
+                    let mut p = nw;
+                    if p < n && b[p] == b'@' {
+                        out[p] = b' ';
+                        p += 1;
+                    }
+                    let addr_s = p;
+                    while p < n && (is_id_cont(b[p]) || b[p].is_ascii_hexdigit()) {
+                        p += 1;
+                    }
+                    let br = skip_ws_and_comments(p);
+                    if br < n && b[br] == b'{' {
+                        out[start..i].copy_from_slice(b"mod    ");
+                        if addr_s < p && b[addr_s].is_ascii_digit() {
+                            out[addr_s] = b'_';
+                        }
+                        i = p;
+                    }
+                }
+                b"script" if nw < n && b[nw] == b'{' => {
+                    out[start..i].copy_from_slice(b"mod _ ");
+                }
+                b"friend" if nw < n && (is_id_start(b[nw]) || b[nw] == b'0' || b[nw] == b'@') => {
+                    out[start..i].copy_from_slice(b"use   ");
+                }
+                b"use" if next_word == b"fun" => {
+                    let fun_end = nw + 3;
+                    blank_keep_nl(&mut out, nw, fun_end);
+                    let mut scan = fun_end;
+                    while scan < n && b[scan] != b';' && b[scan] != b'{' {
+                        if scan + 2 <= n
+                            && &b[scan..scan + 2] == b"as"
+                            && !is_id_cont(b[scan - 1])
+                            && (scan + 2 < n && !is_id_cont(b[scan + 2]))
+                        {
+                            let mut semi = scan + 2;
+                            while semi < n && b[semi] != b';' {
+                                semi += 1;
+                            }
+                            blank_keep_nl(&mut out, scan, semi);
+                            break;
+                        }
+                        scan += 1;
+                    }
+                    i = fun_end;
+                }
+                b"public" => {
+                    if nw < n && b[nw] == b'(' {
+                        let inner = skip_ws_and_comments(nw + 1);
+                        let mut ie = inner;
+                        while ie < n && is_id_cont(b[ie]) {
+                            ie += 1;
+                        }
+                        let close_p = skip_ws_and_comments(ie);
+                        if close_p < n && b[close_p] == b')' {
+                            match &b[inner..ie] {
+                                b"package" => {
+                                    out[start..i].copy_from_slice(b"pub   ");
+                                    out[inner..ie].copy_from_slice(b"crate  ");
+                                    i = close_p + 1;
+                                }
+                                b"friend" => {
+                                    out[start..i].copy_from_slice(b"pub   ");
+                                    out[inner..ie].copy_from_slice(b"super ");
+                                    i = close_p + 1;
+                                }
+                                b"script" => {
+                                    out[start..start + 3].copy_from_slice(b"pub");
+                                    blank_keep_nl(&mut out, start + 3, close_p + 1);
+                                    i = close_p + 1;
+                                }
+                                _ => {}
+                            }
+                        }
+                    } else if matches!(
+                        next_word,
+                        b"fun"
+                            | b"struct"
+                            | b"enum"
+                            | b"const"
+                            | b"use"
+                            | b"entry"
+                            | b"native"
+                            | b"inline"
+                            | b"macro"
+                    ) {
+                        out[start..i].copy_from_slice(b"pub   ");
+                    }
+                }
+                b"entry" if matches!(next_word, b"fun" | b"public" | b"native") => {
+                    blank_keep_nl(&mut out, start, i);
+                }
+                b"native" if matches!(next_word, b"fun" | b"struct" | b"public" | b"entry") => {
+                    blank_keep_nl(&mut out, start, i);
+                }
+                b"inline" if matches!(next_word, b"fun" | b"public") => {
+                    blank_keep_nl(&mut out, start, i);
+                }
+                b"macro" if matches!(next_word, b"fun" | b"public") => {
+                    blank_keep_nl(&mut out, start, i);
+                }
+                b"fun" if nw < n && (is_id_start(b[nw]) || b[nw] == b'`' || b[nw] == b'$') => {
+                    out[start..i].copy_from_slice(b"fn ");
+                    let mut fn_end = nw + 1;
+                    if b[nw] == b'`' {
+                        while fn_end < n && b[fn_end] != b'`' {
+                            fn_end += 1;
+                        }
+                        if fn_end < n {
+                            fn_end += 1;
+                        }
+                    } else {
+                        while fn_end < n && is_id_cont(b[fn_end]) {
+                            fn_end += 1;
+                        }
+                    }
+                    let bang = skip_ws_and_comments(fn_end);
+                    if bang < n && b[bang] == b'!' {
+                        out[bang] = b' ';
+                    }
+                }
+                b"phantom" if nw < n && (is_id_start(b[nw]) || b[nw] == b'$') => {
+                    blank_keep_nl(&mut out, start, i);
+                }
+                b"has" if matches!(next_word, b"key" | b"store" | b"copy" | b"drop") => {
+                    let mut prev_pos = start;
+                    while prev_pos > 0 && matches!(b[prev_pos - 1], b' ' | b'\t' | b'\r' | b'\n') {
+                        prev_pos -= 1;
+                    }
+                    let after_brace = prev_pos > 0 && b[prev_pos - 1] == b'}';
+                    let mut scan = nw;
+                    let mut valid_abilities = true;
+                    while scan < n && b[scan] != b'{' && b[scan] != b';' {
+                        if matches!(b[scan], b' ' | b'\t' | b'\r' | b'\n' | b',' | b'+') {
+                            scan += 1;
+                            continue;
+                        }
+                        if is_id_start(b[scan]) {
+                            let ws = scan;
+                            scan += 1;
+                            while scan < n && is_id_cont(b[scan]) {
+                                scan += 1;
+                            }
+                            if !matches!(&b[ws..scan], b"key" | b"store" | b"copy" | b"drop") {
+                                valid_abilities = false;
+                                break;
+                            }
+                            continue;
+                        }
+                        valid_abilities = false;
+                        break;
+                    }
+                    if valid_abilities && scan < n {
+                        let end_blank = if after_brace && b[scan] == b';' {
+                            scan + 1
+                        } else {
+                            scan
+                        };
+                        blank_keep_nl(&mut out, start, end_blank);
+                        i = end_blank;
+                    }
+                }
+                b"acquires" if nw < n && (is_id_start(b[nw]) || b[nw] == b'0' || b[nw] == b'@') => {
+                    let mut scan = nw;
+                    let mut angle = 0i32;
+                    while scan < n {
+                        if b[scan] == b'<' {
+                            angle += 1;
+                        } else if b[scan] == b'>' && angle > 0 {
+                            angle -= 1;
+                        } else if angle == 0 && (b[scan] == b'{' || b[scan] == b';') {
+                            break;
+                        }
+                        scan += 1;
+                    }
+                    if scan < n && (b[scan] == b'{' || b[scan] == b';') {
+                        blank_keep_nl(&mut out, start, scan);
+                        i = scan;
+                    }
+                }
+                b"vector" if nw < n && b[nw] == b'[' => {
+                    out[start..i].copy_from_slice(b"vec!  ");
+                }
+                b"spec" if nw < n => {
+                    let mut scan = nw;
+                    let mut angle = 0i32;
+                    let mut paren = 0i32;
+                    while scan < n {
+                        match b[scan] {
+                            b'<' => angle += 1,
+                            b'>' if angle > 0 => angle -= 1,
+                            b'(' => paren += 1,
+                            b')' => paren = paren.saturating_sub(1),
+                            b'{' if angle == 0 && paren == 0 => break,
+                            b';' if angle == 0 && paren == 0 => break,
+                            _ => {}
+                        }
+                        scan += 1;
+                    }
+                    if scan < n && b[scan] == b'{' && scan > i {
+                        out[i] = b'!';
+                        blank_keep_nl(&mut out, i + 1, scan);
+                        i = scan;
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        i += 1;
+    }
+
+    debug_assert_eq!(out.len(), source.len());
+    if out.as_slice() == b {
+        std::borrow::Cow::Borrowed(source)
+    } else {
+        std::borrow::Cow::Owned(String::from_utf8(out).unwrap_or_else(|_| source.to_string()))
+    }
 }
 
 pub(crate) fn normalize_vyper_for_ts(source: &str) -> std::borrow::Cow<'_, str> {
@@ -352,6 +751,9 @@ pub(crate) fn parse_with_parser(
 ) -> Option<tree_sitter::Tree> {
     if is_vyper_ext(ext) {
         let shadow = normalize_vyper_for_ts(source);
+        parser.parse(shadow.as_ref(), None)
+    } else if is_move_ext(ext) {
+        let shadow = normalize_move_for_ts(source);
         parser.parse(shadow.as_ref(), None)
     } else {
         parser.parse(source, None)
@@ -666,6 +1068,16 @@ pub fn build_suggested_test_cmds(
         }))
     {
         push_unique(&mut cmds, "mox test".to_string());
+    }
+    if root.join("Move.toml").is_file()
+        && (all_paths
+            .iter()
+            .any(|p| p.to_ascii_lowercase().ends_with(".move"))
+            || files
+                .iter()
+                .any(|f| f.path.to_ascii_lowercase().ends_with(".move")))
+    {
+        push_unique(&mut cmds, "sui move test".to_string());
     }
     if root.join("CMakeLists.txt").is_file()
         && (all_paths.iter().any(|p| {

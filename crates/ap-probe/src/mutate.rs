@@ -55,7 +55,7 @@ fn parser_for_ext(ext: &str) -> Option<Parser> {
         "tsx" => tree_sitter_typescript::LANGUAGE_TSX.into(),
         "js" | "jsx" | "mjs" | "cjs" => tree_sitter_javascript::LANGUAGE.into(),
         "go" => tree_sitter_go::LANGUAGE.into(),
-        "rs" => tree_sitter_rust::LANGUAGE.into(),
+        "rs" | "move" => tree_sitter_rust::LANGUAGE.into(),
         "c" | "h" => tree_sitter_c::LANGUAGE.into(),
         "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" | "tpp" => {
             tree_sitter_cpp::LANGUAGE.into()
@@ -152,6 +152,9 @@ fn detect_mutate_test_cmd(cwd: &Path) -> Option<String> {
     }
     if cwd.join("CMakeLists.txt").is_file() && cwd.join("build").is_dir() {
         return Some("ctest --test-dir build --output-on-failure".to_string());
+    }
+    if cwd.join("Move.toml").is_file() {
+        return Some("sui move test".to_string());
     }
     None
 }
@@ -281,7 +284,12 @@ pub fn run_mutate(
         return 2;
     };
 
-    let Some(tree) = parser.parse(&src_txt, None) else {
+    let parse_src = if ext == "move" {
+        crate::slice::normalize_move_shadow_for_probe(&src_txt)
+    } else {
+        std::borrow::Cow::Borrowed(src_txt.as_bytes())
+    };
+    let Some(tree) = parser.parse(parse_src.as_ref(), None) else {
         emit_mutate_err(as_json, "[probe mutate] failed to parse AST");
         return 1;
     };

@@ -2,13 +2,13 @@
 
 [English](./README.md) | [简体中文](./README.zh-CN.md)
 
-**Standalone Rust Crate (`crates/ap-splice`) & Skill (`skills/splice/`)** · 9-language Tree-sitter AST · `61 tokens` idle skill cost.
+**Standalone Rust Crate (`crates/ap-splice`) & Skill (`skills/splice/`)** · 10-language Tree-sitter/native AST · `61 tokens` idle skill cost.
 
 ## Why You Need It
 
 Eliminates `904` redundant same-file re-reads, `14,782` manual shell line-slices, `735` patch mismatches, and `392` UTF-8 crashes:
-1. **`ap splice view` (`0.81 ms`, `-95.4%` tokens)**: Reads exact classes, structs, `impl` methods, functions, or Markdown `#` sections across **Python, TypeScript/TSX, JS, Go, Rust, C, C++, Solidity, and Vyper** via real Tree-sitter AST (immune to unbalanced braces inside raw strings `r#"{"#`!).
-2. **`ap splice apply --cwd . --stdin --test` (`3.1 ms`)**: Applies Zero-Escaping `@@ FILE:`, `@@ SYMBOL:`, and `@@ WRITE:` blocks (plus JSON backward compatibility), **verifies real Tree-sitter AST syntax across all 9 languages BEFORE touching disk**, preserves CRLF/LF, and runs auto-detected tests (`cargo test`, `go test`, `node --test`, `pytest`/`unittest`) with optional `--rollback-on-test-fail` in 1 single turn!
+1. **`ap splice view` (`0.81 ms`, `-95.4%` tokens)**: Reads exact classes, structs, `impl` methods, functions, or Markdown `#` sections across **Python, TypeScript/TSX, JS, Go, Rust, C, C++20, Solidity, Vyper, and Move** via real AST (immune to unbalanced braces inside raw strings `r#"{"#`!).
+2. **`ap splice apply --cwd . --stdin --test` (`3.1 ms`)**: Applies Zero-Escaping `@@ FILE:`, `@@ SYMBOL:`, and `@@ WRITE:` blocks (plus JSON backward compatibility), **verifies real AST syntax across all 10 languages BEFORE touching disk**, preserves CRLF/LF, and runs auto-detected tests (`cargo test`, `go test`, `node --test`, `pytest`/`unittest`) with optional `--rollback-on-test-fail` in 1 single turn!
 
 ## Real Commands
 

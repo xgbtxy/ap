@@ -37,7 +37,7 @@ fn lang_for_ext(ext: &str) -> Option<Language> {
         "tsx" => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
         "js" | "jsx" | "mjs" | "cjs" => Some(tree_sitter_javascript::LANGUAGE.into()),
         "go" => Some(tree_sitter_go::LANGUAGE.into()),
-        "rs" => Some(tree_sitter_rust::LANGUAGE.into()),
+        "rs" | "move" => Some(tree_sitter_rust::LANGUAGE.into()),
         "c" | "h" => Some(tree_sitter_c::LANGUAGE.into()),
         "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" | "tpp" => {
             Some(tree_sitter_cpp::LANGUAGE.into())
@@ -60,6 +60,8 @@ fn is_test_path(rel: &str) -> bool {
         || low.ends_with("_test.py")
         || low.ends_with(".t.sol")
         || low.ends_with(".t.vy")
+        || low.ends_with("_tests.move")
+        || low.ends_with("_test.move")
 }
 
 fn find_decl_name_node(decl: Node) -> Option<Node> {

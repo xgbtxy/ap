@@ -178,7 +178,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum SubCmd {
-    /// Read exact symbol/method (Py/TS/JS/Go/Rust/C/C++/Solidity/Vyper), line range, or Markdown heading across 1+ files
+    /// Read exact symbol/method (Py/TS/JS/Go/Rust/C/C++/Solidity/Vyper/Move), line range, or Markdown heading across 1+ files
     View {
         #[arg(required = true)]
         paths: Vec<PathBuf>,
@@ -232,7 +232,7 @@ enum SubCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Tree-sitter AST-exact workspace symbol rename across Py/TS/JS/Go/Rust/C/C++/Solidity/Vyper (ignores comments & strings)
+    /// Tree-sitter AST-exact workspace symbol rename across Py/TS/JS/Go/Rust/C/C++/Solidity/Vyper/Move (ignores comments & strings)
     Rename {
         old_name: String,
         new_name: String,
@@ -249,7 +249,7 @@ enum SubCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Tree-sitter structural AST pattern codemod/rewrite across Py/TS/JS/Go/Rust/C/C++/Solidity/Vyper (supports $VAR & $$$ARGS)
+    /// Tree-sitter structural AST pattern codemod/rewrite across Py/TS/JS/Go/Rust/C/C++/Solidity/Vyper/Move (supports $VAR & $$$ARGS)
     Rewrite {
         pattern: String,
         replacement: String,
@@ -565,6 +565,9 @@ fn emit_check_human(payload: &CheckPayload) {
     }
     if payload.checked_vy_files > 0 {
         count_parts.push(format!("{} vy", payload.checked_vy_files));
+    }
+    if payload.checked_move_files > 0 {
+        count_parts.push(format!("{} move", payload.checked_move_files));
     }
     let counts = count_parts.join(", ");
     if payload.ok {
@@ -1330,6 +1333,7 @@ fn is_post_edit_supported_ext(ext: &str) -> bool {
             | "sol"
             | "vy"
             | "vyi"
+            | "move"
             | "json"
             | "jsonc"
             | "toml"
@@ -2137,6 +2141,78 @@ def deposit(assets: uint256, receiver: address) -> uint256:
             "generated .pb.h and __has_include-guarded header must not false-positive: {:?}",
             chk_bad.issues
         );
+    }
+
+    #[test]
+    fn sui_move_view_symbol_atomic_replace_rename_and_check() {
+        let dir = std::env::temp_dir().join(format!("ap_splice_sui_move_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sources_dir = dir.join("sources");
+        fs::create_dir_all(&sources_dir).unwrap();
+        fs::write(
+            dir.join("Move.toml"),
+            "[package]\nname = \"fluid_pool\"\nedition = \"2024.beta\"\n\n[addresses]\nfluid_pool = \"0x0\"\n",
+        )
+        .unwrap();
+        let pool_p = sources_dir.join("pool.move");
+        fs::write(
+            &pool_p,
+            r#"module fluid_pool::pool;
+
+public struct Pool has key, store {
+    id: UID,
+    store: u64,
+}
+
+#[allow(lint(self_transfer))]
+public entry fun deposit_liquidity(pool: &mut Pool, amount: u64) {
+    /* nested /* deposit_liquidity(pool, 0) */ comment */
+    let _tag = b"deposit_liquidity";
+    pool.store = pool.store + amount;
+}
+"#,
+        )
+        .unwrap();
+
+        // 0. Symbol view on Move entry function includes leading #[allow(...)] attribute
+        let view = view_single_file(&pool_p, &["deposit_liquidity".to_string()], "", "").unwrap();
+        assert_eq!(view.blocks.len(), 1);
+        assert_eq!(view.blocks[0].start_line, 8);
+
+        // 1. Malformed Move edit (unclosed nested block comment) is rejected before touching disk
+        let bad_spec = "@@ SYMBOL: sources/pool.move :: deposit_liquidity\n<<<\npublic entry fun deposit_liquidity(pool: &mut Pool, amount: u64) {\n    /* outer /* inner */ unclosed\n    pool.store = amount;\n}\n>>>\n";
+        let bad_rc = apply_spec_str(&dir, bad_spec, false, "", false, false);
+        assert_ne!(bad_rc, 0, "malformed Move edit must fail syntax gate");
+
+        // 2. Valid atomic symbol replacement succeeds and preserves leading attribute
+        let good_spec = "@@ SYMBOL: sources/pool.move :: deposit_liquidity\n<<<\n#[allow(lint(self_transfer))]\npublic entry fun deposit_liquidity(pool: &mut Pool, amount: u64) {\n    /* nested /* deposit_liquidity(pool, 0) */ comment */\n    let _tag = b\"deposit_liquidity\";\n    assert!(amount > 0, 1);\n    pool.store = pool.store + amount;\n}\n>>>\n";
+        let good_rc = apply_spec_str(&dir, good_spec, false, "", false, false);
+        assert_eq!(good_rc, 0);
+
+        // 3. Rename `store` -> `reserve_balance` renames the struct field & uses, while keeping `has key, store` ability intact!
+        let rep = crate::rename::rename_symbol_workspace(
+            &dir,
+            "store",
+            "reserve_balance",
+            false,
+            false,
+            "",
+            false,
+        );
+        assert!(rep.ok, "Move rename failed: {:?}", rep.error);
+        assert_eq!(rep.total_replacements, 3);
+        let updated = fs::read_to_string(&pool_p).unwrap();
+        assert!(
+            updated.contains("has key, store"),
+            "Move `has key, store` ability must NOT be renamed when renaming field `store`: {updated}"
+        );
+        assert!(updated.contains("reserve_balance: u64"));
+
+        // 4. `splice check` counts `checked_move_files` accurately
+        let chk = collect_check_payload(&dir, false, "");
+        let _ = fs::remove_dir_all(&dir);
+        assert!(chk.ok, "Move check failed: {:?}", chk.issues);
+        assert_eq!(chk.checked_move_files, 1);
     }
 
     #[cfg(unix)]

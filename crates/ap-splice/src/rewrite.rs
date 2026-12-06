@@ -86,6 +86,8 @@ fn is_test_file_rel(rel: &str) -> bool {
         || fname.contains(".spec.")
         || fname.ends_with(".t.sol")
         || fname.ends_with(".t.vy")
+        || fname.ends_with("_tests.move")
+        || fname.ends_with("_test.move")
 }
 
 /// Expand a rewrite template containing `$NAME` and `$$$NAME` captures in a single pass

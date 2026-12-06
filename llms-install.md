@@ -1,6 +1,6 @@
 # Installing `ap` (Agent Primitives) MCP Server
 
-`ap` is a zero-dependency, single-binary Rust CLI and 37-tool Model Context Protocol (MCP) stdio server (`io.github.xgbtxy/ap`) providing native 9-language AST reading/editing (Python, TypeScript/JavaScript, Rust, Go, C, C++, Solidity, Vyper), SQLite FTS5 log compression, headless CDP QA, and Win32 Job Object sandboxing. It runs 100% locally with **zero API keys required**.
+`ap` is a zero-dependency, single-binary Rust CLI and 37-tool Model Context Protocol (MCP) stdio server (`io.github.xgbtxy/ap`) providing native 10-language AST reading/editing (Python, TypeScript, JavaScript, Rust, Go, C, C++20, Solidity, Vyper, Move), SQLite FTS5 log compression, headless CDP QA, and Win32 Job Object sandboxing. It runs 100% locally with **zero API keys required**.
 
 ## Step 1 — Install Binary (Choose One)
 
@@ -24,7 +24,7 @@ curl -fsSL https://raw.githubusercontent.com/xgbtxy/ap/main/install.sh | sh
 
 ### Docker / Multi-Arch OCI (`linux/amd64` + `linux/arm64`)
 ```bash
-docker pull ghcr.io/xgbtxy/ap:2.102.0
+docker pull ghcr.io/xgbtxy/ap:2.103.0
 ```
 
 ## Step 2 — Verify Installation

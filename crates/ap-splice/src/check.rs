@@ -61,6 +61,8 @@ pub struct CheckPayload {
     pub checked_sol_files: usize,
     #[serde(default)]
     pub checked_vy_files: usize,
+    #[serde(default)]
+    pub checked_move_files: usize,
     pub issues: Vec<String>,
     pub elapsed_ms: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -308,6 +310,14 @@ fn detect_test_command(
     }
     if root.join("moccasin.toml").is_file() && which_exists("mox") {
         return Some(vec!["mox".into(), "test".into()]);
+    }
+    if root.join("Move.toml").is_file() {
+        if which_exists("sui") {
+            return Some(vec!["sui".into(), "move".into(), "test".into()]);
+        }
+        if which_exists("aptos") {
+            return Some(vec!["aptos".into(), "move".into(), "test".into()]);
+        }
     }
 
     let py_tests: Vec<&PathBuf> = py_files
@@ -823,6 +833,7 @@ pub fn collect_check_payload(
     let mut checked_cpp_count = 0usize;
     let mut sol_files = 0usize;
     let mut vy_files = 0usize;
+    let mut move_files = 0usize;
     let mut all_code_files: HashSet<PathBuf> = HashSet::new();
     let mut known_headers: Vec<String> = Vec::new();
     let mut py_mod_names: HashSet<String> = HashSet::new();
@@ -876,6 +887,7 @@ pub fn collect_check_payload(
                 | "sol"
                 | "vy"
                 | "vyi"
+                | "move"
                 | "ts"
                 | "tsx"
                 | "mts"
@@ -925,6 +937,7 @@ pub fn collect_check_payload(
             }
             "sol" => sol_files += 1,
             "vy" | "vyi" => vy_files += 1,
+            "move" => move_files += 1,
             _ => {}
         }
 
@@ -946,6 +959,7 @@ pub fn collect_check_payload(
                 | "sol"
                 | "vy"
                 | "vyi"
+                | "move"
                 | "ts"
                 | "tsx"
                 | "mts"
@@ -1316,6 +1330,7 @@ pub fn collect_check_payload(
         checked_cpp_files: checked_cpp_count,
         checked_sol_files: sol_files,
         checked_vy_files: vy_files,
+        checked_move_files: move_files,
         issues,
         elapsed_ms,
         test_result,

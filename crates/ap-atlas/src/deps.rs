@@ -107,6 +107,7 @@ fn is_source_ext(ext: &str) -> bool {
             | "sol"
             | "vy"
             | "vyi"
+            | "move"
     )
 }
 
@@ -640,6 +641,907 @@ fn resolve_solidity_import(
     None
 }
 
+pub(crate) fn strip_move_comments_and_strings(source: &str) -> String {
+    let b = source.as_bytes();
+    let n = b.len();
+    let mut out = b.to_vec();
+    let mut i = 0usize;
+    let is_id_cont = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+
+    while i < n {
+        if b[i] == b'/' && i + 1 < n && b[i + 1] == b'/' {
+            let s = i;
+            i += 2;
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            for slot in &mut out[s..i] {
+                if *slot != b'\r' {
+                    *slot = b' ';
+                }
+            }
+            continue;
+        }
+        // Nested Move block comment `/* /* ... */ */`
+        if b[i] == b'/' && i + 1 < n && b[i + 1] == b'*' {
+            let s = i;
+            let mut depth = 1usize;
+            i += 2;
+            while i < n && depth > 0 {
+                if b[i] == b'/' && i + 1 < n && b[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && i + 1 < n && b[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            for slot in &mut out[s..i] {
+                if *slot != b'\n' && *slot != b'\r' {
+                    *slot = b' ';
+                }
+            }
+            continue;
+        }
+        let str_spec = if b[i] == b'"' {
+            Some((i, i, false))
+        } else if (b[i] == b'b' || b[i] == b'x')
+            && i + 1 < n
+            && b[i + 1] == b'"'
+            && (i == 0 || (!is_id_cont(b[i - 1]) && b[i - 1] != b'.'))
+        {
+            Some((i, i + 1, b[i] == b'x'))
+        } else {
+            None
+        };
+        if let Some((s, qp, is_hex)) = str_spec {
+            i = qp + 1;
+            while i < n {
+                if !is_hex && b[i] == b'\\' {
+                    if i + 1 < n && b[i + 1] == b'\r' && i + 2 < n && b[i + 2] == b'\n' {
+                        i += 3;
+                    } else {
+                        i = (i + 2).min(n);
+                    }
+                    continue;
+                }
+                if b[i] == b'\n' {
+                    break;
+                }
+                if b[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            for slot in &mut out[s..i] {
+                if *slot != b'\n' && *slot != b'\r' {
+                    *slot = b' ';
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+fn norm_move_hex_addr(raw: &str) -> Option<String> {
+    let t = raw.trim().trim_start_matches('@');
+    let hex = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X"))?;
+    let clean: String = hex.chars().filter(|&c| c != '_').collect();
+    if clean.is_empty() || !clean.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let stripped = clean.trim_start_matches('0');
+    if stripped.is_empty() {
+        Some("0x0".to_string())
+    } else {
+        Some(format!("0x{}", stripped.to_ascii_lowercase()))
+    }
+}
+
+fn strip_toml_line_comment(raw_ln: &str) -> &str {
+    let b = raw_ln.as_bytes();
+    let mut i = 0usize;
+    let mut in_dq = false;
+    let mut in_sq = false;
+    while i < b.len() {
+        if in_dq {
+            if b[i] == b'\\' && i + 1 < b.len() {
+                i += 2;
+                continue;
+            }
+            if b[i] == b'"' {
+                in_dq = false;
+            }
+        } else if in_sq {
+            if b[i] == b'\'' {
+                in_sq = false;
+            }
+        } else {
+            match b[i] {
+                b'"' => in_dq = true,
+                b'\'' => in_sq = true,
+                b'#' => return raw_ln[..i].trim(),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    raw_ln.trim()
+}
+
+fn extract_toml_inline_table_local(table_val: &str) -> Option<String> {
+    let trimmed = table_val.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let b = trimmed.as_bytes();
+    let n = b.len();
+    let mut i = 1usize;
+    let mut depth = 1usize;
+    while i < n && depth > 0 {
+        while i < n && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n' | b',') {
+            i += 1;
+        }
+        if i >= n || b[i] == b'}' {
+            break;
+        }
+        // Parse key at brace depth 1
+        let key_start = i;
+        if b[i] == b'"' || b[i] == b'\'' {
+            let q = b[i];
+            i += 1;
+            while i < n {
+                if q == b'"' && b[i] == b'\\' && i + 1 < n {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+        } else {
+            while i < n && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'_' | b'-' | b'.')) {
+                i += 1;
+            }
+        }
+        let raw_key = trimmed[key_start..i]
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'');
+        while i < n && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        if i >= n || b[i] != b'=' {
+            // Skip to next comma or closing brace at depth 1
+            while i < n && depth > 0 {
+                match b[i] {
+                    b'{' => depth += 1,
+                    b'}' => depth -= 1,
+                    b',' if depth == 1 => {
+                        i += 1;
+                        break;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            continue;
+        }
+        i += 1; // skip '='
+        while i < n && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        if b[i] == b'"' || b[i] == b'\'' {
+            let q = b[i];
+            let val_start = i + 1;
+            i += 1;
+            while i < n {
+                if q == b'"' && b[i] == b'\\' && i + 1 < n {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == q {
+                    let val = &trimmed[val_start..i];
+                    i += 1;
+                    if raw_key == "local" && depth == 1 {
+                        return Some(val.to_string());
+                    }
+                    break;
+                }
+                i += 1;
+            }
+        } else {
+            let mut inner_in_dq = false;
+            let mut inner_in_sq = false;
+            while i < n && depth > 0 {
+                if inner_in_dq {
+                    if b[i] == b'\\' && i + 1 < n {
+                        i += 2;
+                        continue;
+                    }
+                    if b[i] == b'"' {
+                        inner_in_dq = false;
+                    }
+                } else if inner_in_sq {
+                    if b[i] == b'\'' {
+                        inner_in_sq = false;
+                    }
+                } else {
+                    match b[i] {
+                        b'"' => inner_in_dq = true,
+                        b'\'' => inner_in_sq = true,
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        b',' if depth == 1 => {
+                            i += 1;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+#[derive(Default)]
+struct MoveWorkspaceMeta {
+    /// Named address or normalized hex address -> candidate package-root relative dirs inside `root`
+    addr_to_pkg_dirs: HashMap<String, Vec<String>>,
+    /// Named address <-> normalized non-zero hex address aliases from `[addresses]` / `[dev-addresses]`
+    addr_aliases: HashMap<String, Vec<String>>,
+}
+
+fn parse_single_move_toml_into(
+    root_canon: &Path,
+    pkg_rel_dir: &str,
+    toml_text: &str,
+    visited_dirs: &mut HashSet<String>,
+    meta: &mut MoveWorkspaceMeta,
+) {
+    if !visited_dirs.insert(pkg_rel_dir.to_string()) {
+        return;
+    }
+    let add_dir = |map: &mut HashMap<String, Vec<String>>, key: String, dir: &str| {
+        if key.is_empty() {
+            return;
+        }
+        let entry = map.entry(key).or_default();
+        if !entry.iter().any(|d| d == dir) {
+            entry.push(dir.to_string());
+        }
+    };
+
+    let mut section = "";
+    let mut local_dep_dirs: Vec<String> = Vec::new();
+    let lines: Vec<&str> = toml_text.lines().collect();
+    let mut line_idx = 0usize;
+    while line_idx < lines.len() {
+        let ln = strip_toml_line_comment(lines[line_idx]);
+        line_idx += 1;
+        if ln.is_empty() {
+            continue;
+        }
+        if ln.starts_with('[') && ln.ends_with(']') {
+            section = ln[1..ln.len() - 1].trim();
+            continue;
+        }
+        let Some((lhs, rhs)) = ln.split_once('=') else {
+            continue;
+        };
+        let key = lhs.trim().trim_matches('"').trim_matches('\'');
+        let mut owned_val: Option<String> = None;
+        let val_trim = rhs.trim();
+        if matches!(section, "dependencies" | "dev-dependencies") && val_trim.starts_with('{') {
+            let brace_delta = |s: &str| -> i32 {
+                let mut d = 0i32;
+                let sb = s.as_bytes();
+                let mut k = 0usize;
+                let mut dq = false;
+                let mut sq = false;
+                while k < sb.len() {
+                    if dq {
+                        if sb[k] == b'\\' && k + 1 < sb.len() {
+                            k += 2;
+                            continue;
+                        }
+                        if sb[k] == b'"' {
+                            dq = false;
+                        }
+                    } else if sq {
+                        if sb[k] == b'\'' {
+                            sq = false;
+                        }
+                    } else {
+                        match sb[k] {
+                            b'"' => dq = true,
+                            b'\'' => sq = true,
+                            b'{' => d += 1,
+                            b'}' => d -= 1,
+                            _ => {}
+                        }
+                    }
+                    k += 1;
+                }
+                d
+            };
+            let mut bal = brace_delta(val_trim);
+            if bal > 0 {
+                let mut acc = val_trim.to_string();
+                while bal > 0 && line_idx < lines.len() {
+                    let cont = strip_toml_line_comment(lines[line_idx]);
+                    line_idx += 1;
+                    if cont.is_empty() {
+                        continue;
+                    }
+                    acc.push(' ');
+                    acc.push_str(cont);
+                    bal += brace_delta(cont);
+                }
+                owned_val = Some(acc);
+            }
+        }
+        let val = owned_val.as_deref().unwrap_or(val_trim);
+        match section {
+            "package" if key == "name" => {
+                let pkg_nm = val.trim_matches('"').trim_matches('\'').trim();
+                if !pkg_nm.is_empty() {
+                    add_dir(&mut meta.addr_to_pkg_dirs, pkg_nm.to_string(), pkg_rel_dir);
+                    add_dir(
+                        &mut meta.addr_to_pkg_dirs,
+                        pkg_nm.to_ascii_lowercase().replace('-', "_"),
+                        pkg_rel_dir,
+                    );
+                }
+            }
+            "addresses" | "dev-addresses" => {
+                let raw_addr = val.trim_matches('"').trim_matches('\'').trim();
+                add_dir(&mut meta.addr_to_pkg_dirs, key.to_string(), pkg_rel_dir);
+                if let Some(hex_norm) = norm_move_hex_addr(raw_addr) {
+                    if hex_norm != "0x0" {
+                        add_dir(&mut meta.addr_to_pkg_dirs, hex_norm.clone(), pkg_rel_dir);
+                        meta.addr_aliases
+                            .entry(key.to_string())
+                            .or_default()
+                            .push(hex_norm.clone());
+                        meta.addr_aliases
+                            .entry(hex_norm)
+                            .or_default()
+                            .push(key.to_string());
+                    }
+                }
+            }
+            "dependencies" | "dev-dependencies" => {
+                if let Some(local_raw) = extract_toml_inline_table_local(val) {
+                    let clean_spec = local_raw.trim().replace('\\', "/");
+                    if !clean_spec.is_empty()
+                        && !clean_spec.starts_with('/')
+                        && !clean_spec.contains(':')
+                        && !clean_spec.contains('\0')
+                    {
+                        if let Some(dep_rel_dir) = norm_rel_join(pkg_rel_dir, &clean_spec) {
+                            let dep_abs = if dep_rel_dir.is_empty() {
+                                root_canon.to_path_buf()
+                            } else {
+                                root_canon.join(&dep_rel_dir)
+                            };
+                            if let Ok(dep_canon) = fs::canonicalize(&dep_abs) {
+                                if dep_canon.starts_with(root_canon) {
+                                    add_dir(
+                                        &mut meta.addr_to_pkg_dirs,
+                                        key.to_string(),
+                                        &dep_rel_dir,
+                                    );
+                                    add_dir(
+                                        &mut meta.addr_to_pkg_dirs,
+                                        key.to_ascii_lowercase().replace('-', "_"),
+                                        &dep_rel_dir,
+                                    );
+                                    local_dep_dirs.push(dep_rel_dir);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for dep_dir in local_dep_dirs {
+        let dep_toml = if dep_dir.is_empty() {
+            root_canon.join("Move.toml")
+        } else {
+            root_canon.join(&dep_dir).join("Move.toml")
+        };
+        if let Ok(dep_canon) = fs::canonicalize(&dep_toml) {
+            if dep_canon.starts_with(root_canon) {
+                if let Ok(sub_txt) = fs::read_to_string(&dep_canon) {
+                    parse_single_move_toml_into(root_canon, &dep_dir, &sub_txt, visited_dirs, meta);
+                }
+            }
+        }
+    }
+}
+
+fn load_move_workspace_meta(root: &Path, rel: &str, known: &HashSet<String>) -> MoveWorkspaceMeta {
+    let root_canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut meta = MoveWorkspaceMeta::default();
+    let mut visited = HashSet::new();
+    let mut candidate_pkg_dirs: BTreeSet<String> = BTreeSet::new();
+    candidate_pkg_dirs.insert(String::new());
+
+    let push_ancestors = |p_rel: &str, set: &mut BTreeSet<String>| {
+        let mut cur = parent_rel(p_rel);
+        while !cur.is_empty() {
+            set.insert(cur.to_string());
+            let next = parent_rel(cur);
+            if next == cur {
+                break;
+            }
+            cur = next;
+        }
+    };
+    push_ancestors(rel, &mut candidate_pkg_dirs);
+    for k in known {
+        if k.ends_with(".move") {
+            push_ancestors(k, &mut candidate_pkg_dirs);
+        }
+    }
+
+    for pkg_dir in candidate_pkg_dirs {
+        let mt_path = if pkg_dir.is_empty() {
+            root_canon.join("Move.toml")
+        } else {
+            root_canon.join(&pkg_dir).join("Move.toml")
+        };
+        if !mt_path.is_file() {
+            continue;
+        }
+        if let Ok(mt_canon) = fs::canonicalize(&mt_path) {
+            if mt_canon.starts_with(&root_canon) {
+                if let Ok(txt) = fs::read_to_string(&mt_canon) {
+                    parse_single_move_toml_into(
+                        &root_canon,
+                        &pkg_dir,
+                        &txt,
+                        &mut visited,
+                        &mut meta,
+                    );
+                }
+            }
+        }
+    }
+    meta
+}
+
+pub(crate) fn extract_declared_move_module(clean_text: &str) -> Option<(String, String)> {
+    static MOD_RE: OnceLock<Regex> = OnceLock::new();
+    let re = MOD_RE.get_or_init(|| {
+        Regex::new(
+            r"\bmodule\s+@?([A-Za-z_][A-Za-z0-9_]*|0[xX][0-9a-fA-F_]+)\s*::\s*([A-Za-z_][A-Za-z0-9_]*)",
+        )
+        .unwrap()
+    });
+    if let Some(cap) = re.captures(clean_text) {
+        let raw_a = cap[1].trim();
+        let addr = norm_move_hex_addr(raw_a).unwrap_or_else(|| raw_a.to_string());
+        return Some((addr, cap[2].trim().to_string()));
+    }
+    static ADDR_BLOCK_RE: OnceLock<Regex> = OnceLock::new();
+    let are = ADDR_BLOCK_RE.get_or_init(|| {
+        Regex::new(
+            r"\baddress\s+@?([A-Za-z_][A-Za-z0-9_]*|0[xX][0-9a-fA-F_]+)\s*\{[\s\S]*?\bmodule\s+([A-Za-z_][A-Za-z0-9_]*)",
+        )
+        .unwrap()
+    });
+    if let Some(cap) = are.captures(clean_text) {
+        let raw_a = cap[1].trim();
+        let addr = norm_move_hex_addr(raw_a).unwrap_or_else(|| raw_a.to_string());
+        return Some((addr, cap[2].trim().to_string()));
+    }
+    None
+}
+
+pub(crate) fn parse_move_use_and_friend_specs(
+    clean_text: &str,
+) -> Vec<(String, String, &'static str)> {
+    let mut specs: Vec<(String, String, &'static str)> = Vec::new();
+    let mut seen: HashSet<(String, String, &'static str)> = HashSet::new();
+    let push_spec = |pkg: &str,
+                     m: &str,
+                     kind: &'static str,
+                     seen: &mut HashSet<(String, String, &'static str)>,
+                     specs: &mut Vec<(String, String, &'static str)>| {
+        let p_raw = pkg.trim().trim_start_matches('@');
+        let m_clean = m
+            .trim()
+            .split(|c: char| c.is_whitespace() || c == ':')
+            .next()
+            .unwrap_or("")
+            .trim_matches('`');
+        if p_raw.is_empty()
+            || m_clean.is_empty()
+            || m_clean == "Self"
+            || m_clean
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_uppercase())
+        {
+            return;
+        }
+        let p_norm = norm_move_hex_addr(p_raw).unwrap_or_else(|| p_raw.to_string());
+        if seen.insert((p_norm.clone(), m_clean.to_string(), kind)) {
+            specs.push((p_norm, m_clean.to_string(), kind));
+        }
+    };
+
+    for raw_stmt in clean_text.split(';') {
+        let trimmed = raw_stmt.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Locate last top-level `use ` or `friend ` in this `;`-terminated chunk
+        // (since `{ ... }` module headers may precede the first `use` without `;`)
+        let tail = trimmed.rsplit('{').next().unwrap_or(trimmed).trim();
+        // Wait: `use pkg::{a, b}` contains `{`! So strip leading `module ... {` only before `use`/`friend`:
+        let stmt = if let Some(pos) = find_move_import_kw_offset(trimmed) {
+            &trimmed[pos..]
+        } else {
+            let _ = tail;
+            continue;
+        };
+
+        if let Some(rest) = stmt
+            .strip_prefix("friend")
+            .filter(|r| r.chars().next().is_some_and(char::is_whitespace))
+        {
+            let body = rest.trim();
+            if let Some((pkg, rem)) = body.split_once("::") {
+                let mod_nm = rem.split("::").next().unwrap_or(rem);
+                push_spec(pkg, mod_nm, "friend", &mut seen, &mut specs);
+            }
+            continue;
+        }
+
+        let Some(mut use_body) = stmt
+            .strip_prefix("public")
+            .filter(|r| r.chars().next().is_some_and(char::is_whitespace))
+            .map(str::trim_start)
+            .and_then(|r| {
+                r.strip_prefix("use").filter(|u| {
+                    u.chars()
+                        .next()
+                        .is_some_and(|c| c.is_whitespace() || c == '{')
+                })
+            })
+            .or_else(|| {
+                stmt.strip_prefix("use").filter(|u| {
+                    u.chars()
+                        .next()
+                        .is_some_and(|c| c.is_whitespace() || c == '{')
+                })
+            })
+        else {
+            continue;
+        };
+        use_body = use_body.trim();
+        if let Some(after_fun) = use_body
+            .strip_prefix("fun")
+            .filter(|r| r.chars().next().is_some_and(char::is_whitespace))
+        {
+            use_body = after_fun.split(" as ").next().unwrap_or(after_fun).trim();
+        }
+
+        // Case 1: Move 2024 root-grouped `use {pkg_a::mod_a, pkg_b::mod_b::Item}`
+        if let Some(inner) = use_body.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+            for entry in split_top_level_commas(inner) {
+                if let Some((pkg, rem)) = entry.trim().split_once("::") {
+                    if let Some(grp) = rem
+                        .trim()
+                        .strip_prefix('{')
+                        .and_then(|s| s.strip_suffix('}'))
+                    {
+                        for sub in split_top_level_commas(grp) {
+                            let mod_nm = sub.trim().split("::").next().unwrap_or("");
+                            push_spec(pkg, mod_nm, "use", &mut seen, &mut specs);
+                        }
+                    } else {
+                        let mod_nm = rem.split("::").next().unwrap_or(rem);
+                        push_spec(pkg, mod_nm, "use", &mut seen, &mut specs);
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Case 2: `use pkg::{mod_a, mod_b::{Self, Item}}` or `use pkg::mod::{Self, Item}` or `use pkg::mod`
+        if let Some((pkg, rem)) = use_body.split_once("::") {
+            let rem = rem.trim();
+            if let Some(grp) = rem.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+                for sub in split_top_level_commas(grp) {
+                    let head = sub
+                        .trim()
+                        .split(" as ")
+                        .next()
+                        .unwrap_or("")
+                        .split("::")
+                        .next()
+                        .unwrap_or("");
+                    push_spec(pkg, head, "use", &mut seen, &mut specs);
+                }
+            } else {
+                let mod_nm = rem
+                    .split(" as ")
+                    .next()
+                    .unwrap_or(rem)
+                    .split("::")
+                    .next()
+                    .unwrap_or(rem);
+                push_spec(pkg, mod_nm, "use", &mut seen, &mut specs);
+            }
+        }
+    }
+
+    specs
+}
+
+fn find_move_import_kw_offset(chunk: &str) -> Option<usize> {
+    let b = chunk.as_bytes();
+    let n = b.len();
+    let is_id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let starts_import_kw = |s: &str| -> bool {
+        let sb = s.as_bytes();
+        let kw_ok = |kw: &[u8]| {
+            sb.starts_with(kw)
+                && sb
+                    .get(kw.len())
+                    .is_some_and(|&c| c.is_ascii_whitespace() || c == b'{')
+        };
+        if kw_ok(b"use") || kw_ok(b"friend") {
+            return true;
+        }
+        if kw_ok(b"public") {
+            let after_pub = s["public".len()..].trim_start();
+            let ab = after_pub.as_bytes();
+            return ab.starts_with(b"use")
+                && ab
+                    .get(3)
+                    .is_some_and(|&c| c.is_ascii_whitespace() || c == b'{');
+        }
+        false
+    };
+    let mut last_stmt_boundary = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        if b[i] == b'{' {
+            let prefix = chunk[last_stmt_boundary..i].trim();
+            if starts_import_kw(prefix) {
+                let rel_off = chunk[last_stmt_boundary..].find(|c: char| !c.is_whitespace())?;
+                return Some(last_stmt_boundary + rel_off);
+            }
+            last_stmt_boundary = i + 1;
+            i += 1;
+            continue;
+        }
+        if b[i] == b'}' {
+            last_stmt_boundary = i + 1;
+            i += 1;
+            continue;
+        }
+        if b[i] == b'#' && i + 1 < n && b[i + 1] == b'[' {
+            let mut d = 1usize;
+            i += 2;
+            while i < n && d > 0 {
+                if b[i] == b'[' {
+                    d += 1;
+                } else if b[i] == b']' {
+                    d -= 1;
+                }
+                i += 1;
+            }
+            last_stmt_boundary = i;
+            continue;
+        }
+        i += 1;
+    }
+    let tail = &chunk[last_stmt_boundary..];
+    let ws_off = tail.find(|c: char| !c.is_whitespace())?;
+    if ws_off > 0 && is_id(tail.as_bytes()[ws_off - 1]) {
+        return None;
+    }
+    let cand = &tail[ws_off..];
+    if starts_import_kw(cand) {
+        Some(last_stmt_boundary + ws_off)
+    } else {
+        None
+    }
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '{' | '(' | '<' => depth += 1,
+            '}' | ')' | '>' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(&s[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if start <= s.len() {
+        parts.push(&s[start..]);
+    }
+    parts
+}
+
+fn resolve_move_module_target(
+    root: &Path,
+    dir: &str,
+    pkg_addr: &str,
+    mod_name: &str,
+    known: &HashSet<String>,
+    meta: &MoveWorkspaceMeta,
+    declared_mods: &HashMap<(String, String), String>,
+) -> Option<String> {
+    if mod_name.is_empty()
+        || mod_name.contains('/')
+        || mod_name.contains('\\')
+        || mod_name.contains("..")
+        || mod_name.contains('\0')
+    {
+        return None;
+    }
+
+    let mut addr_cands = vec![pkg_addr.to_string()];
+    if let Some(aliases) = meta.addr_aliases.get(pkg_addr) {
+        for a in aliases {
+            if !addr_cands.contains(a) {
+                addr_cands.push(a.clone());
+            }
+        }
+    }
+    let pkg_norm_key = pkg_addr.to_ascii_lowercase().replace('-', "_");
+    if pkg_norm_key != pkg_addr && !addr_cands.contains(&pkg_norm_key) {
+        addr_cands.push(pkg_norm_key.clone());
+    }
+
+    // 1. Exact declared `module <addr>::<mod_name>` inside workspace `known`
+    for ac in &addr_cands {
+        if let Some(found) = declared_mods.get(&(ac.clone(), mod_name.to_string())) {
+            if known.contains(found) {
+                return Some(found.clone());
+            }
+        }
+    }
+
+    // 2. Candidate `sources/<mod_name>.move` under mapped `Move.toml` package directories
+    let root_canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut cands: Vec<String> = Vec::new();
+    let mut mapped_dirs: Vec<String> = Vec::new();
+    for ac in &addr_cands {
+        if let Some(dirs) = meta.addr_to_pkg_dirs.get(ac) {
+            for d in dirs {
+                if !mapped_dirs.contains(d) {
+                    mapped_dirs.push(d.clone());
+                }
+            }
+        }
+    }
+    for pd in &mapped_dirs {
+        for sub in [
+            format!("sources/{mod_name}.move"),
+            format!("{mod_name}.move"),
+        ] {
+            if let Some(joined) = norm_rel_join(pd, &sub) {
+                cands.push(joined);
+            }
+        }
+    }
+
+    // 3. Fallback to sibling `dir/<mod_name>.move` / `sources/<mod_name>.move` ONLY if the target file's
+    // declared module address is compatible (prevents `use sui::coin` from falsely linking `fluid::coin`!).
+    let is_well_known_stdlib = matches!(
+        pkg_addr,
+        "std" | "sui" | "sui_system" | "bridge" | "aptos_std" | "aptos_framework" | "aptos_token"
+    ) && mapped_dirs.is_empty();
+    if !is_well_known_stdlib {
+        if let Some(sib) = norm_rel_join(dir, &format!("{mod_name}.move")) {
+            cands.push(sib);
+        }
+        cands.push(format!("sources/{mod_name}.move"));
+    }
+
+    for cand in cands {
+        if !known.contains(&cand) {
+            continue;
+        }
+        let abs = root_canon.join(&cand);
+        let Ok(canon) = fs::canonicalize(&abs) else {
+            continue;
+        };
+        if !canon.starts_with(&root_canon) {
+            continue;
+        }
+        // Verify declared module address compatibility if target declares a specific named address
+        let compatible = declared_mods
+            .iter()
+            .find(|(_, v)| *v == &cand)
+            .map(|((decl_addr, _), _)| {
+                decl_addr == "0x0"
+                    || addr_cands.iter().any(|ac| ac == decl_addr)
+                    || !mapped_dirs.is_empty()
+            })
+            .unwrap_or(true);
+        if compatible {
+            return Some(cand);
+        }
+    }
+
+    None
+}
+
+fn collect_move_edges(
+    root: &Path,
+    dir: &str,
+    rel: &str,
+    text: &str,
+    known: &HashSet<String>,
+) -> Vec<(String, String)> {
+    let clean = strip_move_comments_and_strings(text);
+    let specs = parse_move_use_and_friend_specs(&clean);
+    if specs.is_empty() {
+        return Vec::new();
+    }
+    let meta = load_move_workspace_meta(root, rel, known);
+    let root_canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut declared_mods: HashMap<(String, String), String> = HashMap::new();
+    for kf in known {
+        if !kf.ends_with(".move") {
+            continue;
+        }
+        let fp = root_canon.join(kf);
+        if let Ok(raw) = fs::read_to_string(&fp) {
+            let k_clean = strip_move_comments_and_strings(&raw);
+            if let Some((addr, mname)) = extract_declared_move_module(&k_clean) {
+                declared_mods.insert((addr, mname), kf.clone());
+            }
+        }
+    }
+
+    let mut edges = Vec::new();
+    for (pkg, mod_nm, kind) in specs {
+        if let Some(target) =
+            resolve_move_module_target(root, dir, &pkg, &mod_nm, known, &meta, &declared_mods)
+        {
+            edges.push((target, format!("{kind} {pkg}::{mod_nm}")));
+        }
+    }
+    edges
+}
+
 fn collect_file_edges(
     root: &Path,
     rel: &str,
@@ -955,6 +1857,11 @@ fn collect_file_edges(
                 push_edge(t, via);
             }
         }
+        "move" => {
+            for (t, via) in collect_move_edges(root, dir, rel, text, known) {
+                push_edge(t, via);
+            }
+        }
         _ => {}
     }
 
@@ -1138,6 +2045,8 @@ fn is_test_or_entry_rel(rel: &str) -> bool {
         || fname.ends_with(".t.sol")
         || fname.ends_with(".s.sol")
         || fname.ends_with(".t.vy")
+        || fname.ends_with("_tests.move")
+        || fname.ends_with("_test.move")
         || matches!(
             stem,
             "main"
@@ -1164,6 +2073,7 @@ fn load_manifest_blob(root: &Path) -> String {
         "pyproject.toml",
         "foundry.toml",
         "moccasin.toml",
+        "Move.toml",
         "ape-config.yaml",
         "index.html",
     ] {
@@ -1190,11 +2100,27 @@ fn collect_code_ident_counts(text: &str, ext: &str) -> HashMap<String, usize> {
             continue;
         }
         if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
-                i += 1;
+            if ext == "move" || ext == "rs" {
+                let mut depth = 1usize;
+                i += 2;
+                while i < b.len() && depth > 0 {
+                    if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+                        depth += 1;
+                        i += 2;
+                    } else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            } else {
+                i += 2;
+                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(b.len());
             }
-            i = (i + 2).min(b.len());
             continue;
         }
         if is_py && b[i] == b'#' {
@@ -1997,6 +2923,198 @@ mod tests {
                 .iter()
                 .any(|h| h.depth == 1 && h.file == "src/Vault.vy"),
             "expected inbound blast radius from ownable.vy to Vault.vy: {inbound:?}"
+        );
+    }
+
+    #[test]
+    fn move_deps_resolves_use_friend_move_toml_addresses_and_enforces_root_containment() {
+        let td = mk_tmp("move_deps_containment");
+        let outside = mk_tmp("move_outside_escape");
+        fs::create_dir_all(outside.0.join("sources")).unwrap();
+        fs::write(
+            outside.0.join("Move.toml"),
+            "[package]\nname = \"evil_ext\"\n[addresses]\nevil_ext = \"0x99\"\n",
+        )
+        .unwrap();
+        fs::write(
+            outside.0.join("sources/escape.move"),
+            "module evil_ext::escape;\npublic fun leak() {}\n",
+        )
+        .unwrap();
+
+        let outside_name = outside.0.file_name().unwrap().to_string_lossy();
+        fs::create_dir_all(td.0.join("sources")).unwrap();
+        fs::create_dir_all(td.0.join("packages/math/sources")).unwrap();
+        fs::write(
+            td.0.join("Move.toml"),
+            format!(
+                "[package]\nname = \"fluid_sui\"\nedition = \"2024.beta\"\n\n[addresses]\nfluid = \"0xCAFE\"\n\n[dependencies]\nfluid_math = {{ local = \"packages/math\" }}\nevil_ext = {{ local = \"../{outside_name}\" }}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            td.0.join("packages/math/Move.toml"),
+            "[package]\nname = \"fluid_math\"\n[addresses]\nfluid_math = \"0x0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            td.0.join("packages/math/sources/wad.move"),
+            "module fluid_math::wad;\npublic fun mul_wad(a: u64, b: u64): u64 { (a * b) / 10000 }\n",
+        )
+        .unwrap();
+        // Local `sources/coin.move` (`module fluid::coin`) must NOT collide with `use sui::coin`!
+        fs::write(
+            td.0.join("sources/coin.move"),
+            "module fluid::coin;\npublic struct FluidCoin has drop {}\n",
+        )
+        .unwrap();
+        fs::write(
+            td.0.join("sources/oracle.move"),
+            "module fluid::oracle;\npublic fun latest_price(): u64 { 100 }\n",
+        )
+        .unwrap();
+        fs::write(
+            td.0.join("sources/router.move"),
+            "module fluid::router;\npublic fun route() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            td.0.join("sources/vault.move"),
+            "/* outer /* use fluid::coin; */ still commented */\n\
+             module 0xCAFE::vault {\n\
+                 use sui::coin::{Self, Coin};\n\
+                 use fluid::oracle::{Self, latest_price};\n\
+                 use fluid_math::wad;\n\
+                 use evil_ext::escape;\n\
+                 friend fluid::router;\n\
+                 const FAKE: vector<u8> = b\"use fluid::coin;\";\n\
+                 public fun quote(): u64 { wad::mul_wad(latest_price(), 1) }\n\
+             }\n",
+        )
+        .unwrap();
+
+        let rep = analyze_module_deps(&td.0, "sources/vault.move", 2, crate::SKIP_DIRS);
+        let by_file: HashMap<&str, &str> = rep
+            .outbound_imports
+            .iter()
+            .map(|h| (h.file.as_str(), h.via.as_str()))
+            .collect();
+        assert!(
+            by_file
+                .get("sources/oracle.move")
+                .is_some_and(|v| v.contains("use fluid::oracle")),
+            "expected Move `use fluid::oracle` edge: {:?}",
+            rep.outbound_imports
+        );
+        assert!(
+            by_file
+                .get("packages/math/sources/wad.move")
+                .is_some_and(|v| v.contains("use fluid_math::wad")),
+            "expected local cross-package `Move.toml` edge: {:?}",
+            rep.outbound_imports
+        );
+        assert!(
+            by_file
+                .get("sources/router.move")
+                .is_some_and(|v| v.contains("friend fluid::router")),
+            "expected Move `friend fluid::router` edge: {:?}",
+            rep.outbound_imports
+        );
+        assert!(
+            !by_file.contains_key("sources/coin.move"),
+            "`use sui::coin` and nested-comment/byte-string `use fluid::coin` must NOT link local `fluid::coin`: {:?}",
+            rep.outbound_imports
+        );
+        assert!(
+            !rep.outbound_imports
+                .iter()
+                .any(|h| h.file.contains("escape")),
+            "`local = \"../outside\"` escaping root must be strictly blocked: {:?}",
+            rep.outbound_imports
+        );
+    }
+
+    #[test]
+    fn move_toml_multiline_local_exact_key_hex_underscore_and_import_kw() {
+        let dir = std::env::temp_dir().join(format!(
+            "ap_move_toml_audit_reg_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let td = TempDirClean(dir);
+        fs::create_dir_all(td.0.join("sources")).unwrap();
+        fs::create_dir_all(td.0.join("packages/math/sources")).unwrap();
+        fs::create_dir_all(td.0.join("packages/decoy/sources")).unwrap();
+
+        fs::write(
+            td.0.join("Move.toml"),
+            r#"
+[package]
+name = "demo"
+
+[addresses]
+demo = "0x0001__2"
+
+[dependencies]
+git_dep = { git = "https://example.com/local/repo", local_path = "packages/decoy" }
+math_pkg = {
+    rev = "main",
+    local = "packages/math"
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            td.0.join("packages/math/Move.toml"),
+            "[package]\nname = \"math_pkg\"\n[addresses]\nmath_pkg = \"0x0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            td.0.join("packages/math/sources/calc.move"),
+            "module math_pkg::calc { public fun add(a: u64, b: u64): u64 { a + b } }\n",
+        )
+        .unwrap();
+        fs::write(
+            td.0.join("packages/decoy/sources/fake.move"),
+            "module git_dep::fake {}\n",
+        )
+        .unwrap();
+        fs::write(
+            td.0.join("sources/app.move"),
+            "module 0x12::app {\n\
+             public fun noop() {} use math_pkg::calc;\n\
+             const BAD: vector<u8> = x\"dead;\n\
+             use git_dep::fake;\n\
+             }\n",
+        )
+        .unwrap();
+
+        assert_eq!(norm_move_hex_addr("0x0001__2").as_deref(), Some("0x12"));
+        assert_eq!(
+            find_move_import_kw_offset("public fun f() {} use a::b;"),
+            Some("public fun f() {} ".len())
+        );
+        assert_eq!(find_move_import_kw_offset("public fun f()"), None);
+
+        let rep = analyze_module_deps(&td.0, "sources/app.move", 2, crate::SKIP_DIRS);
+        assert!(
+            rep.outbound_imports
+                .iter()
+                .any(|h| h.file == "packages/math/sources/calc.move"),
+            "multi-line inline table local dep and `public fun {{}} use` must resolve: {:?}",
+            rep.outbound_imports
+        );
+        assert!(
+            !rep.outbound_imports
+                .iter()
+                .any(|h| h.file.contains("decoy")),
+            "`local_path` and URL containing `local` must NOT be parsed as `local` dep: {:?}",
+            rep.outbound_imports
         );
     }
 }

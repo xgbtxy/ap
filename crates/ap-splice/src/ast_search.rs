@@ -1,4 +1,4 @@
-use crate::ast::{is_vyper_ext, parse_source_tree, scan_symbols, SymbolSpan};
+use crate::ast::{is_move_ext, is_vyper_ext, parse_source_tree, scan_symbols, SymbolSpan};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use tree_sitter::Node;
@@ -77,6 +77,10 @@ fn expand_kind_alias(raw: &str) -> Vec<&'static str> {
             "user_defined_type_definition",
         ],
         "namespace" | "namespaces" => vec!["namespace_definition", "namespace_alias_definition"],
+        "module" | "modules" | "mod" => vec!["mod_item", "module_definition"],
+        "spec" | "specs" => vec!["spec_block"],
+        "const" | "consts" | "constant" => vec!["const_item", "constant_variable_declaration"],
+        "macro" | "macros" => vec!["macro_definition", "macro_invocation", "macro_fun"],
         "template" | "templates" => vec!["template_declaration"],
         "concept" | "concepts" => vec!["concept_definition"],
         "include" | "includes" => vec!["preproc_include"],
@@ -306,8 +310,24 @@ fn has_vy_kw_prefix(slice: &str, kw: &str) -> bool {
         .is_some_and(|rest| rest.starts_with(' ') || rest.starts_with('\t'))
 }
 
-fn effective_node_kind<'a>(node: Node<'a>, orig_src: &str, is_vy: bool) -> &'a str {
+fn effective_node_kind<'a>(node: Node<'a>, orig_src: &str, is_vy: bool, is_move: bool) -> &'a str {
     let k = node.kind();
+    if is_move {
+        let sb = node.start_byte().min(orig_src.len());
+        let eb = node.end_byte().min(orig_src.len());
+        if let Some(slice) = orig_src.get(sb..eb) {
+            let trimmed = slice.trim_start();
+            if k == "macro_invocation" && has_vy_kw_prefix(trimmed, "spec") {
+                return "spec_block";
+            }
+            if k == "function_item"
+                && (has_vy_kw_prefix(trimmed, "macro") || trimmed.contains(" macro fun "))
+            {
+                return "macro_fun";
+            }
+        }
+        return k;
+    }
     if !is_vy {
         return k;
     }
@@ -342,7 +362,7 @@ fn effective_node_kind<'a>(node: Node<'a>, orig_src: &str, is_vy: bool) -> &'a s
     }
 }
 
-fn collect_leaves(root: Node, src: &[u8], is_vy: bool) -> Vec<AstLeaf> {
+fn collect_leaves(root: Node, src: &[u8], is_vy: bool, is_move: bool) -> Vec<AstLeaf> {
     let mut leaves = Vec::new();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
@@ -353,11 +373,24 @@ fn collect_leaves(root: Node, src: &[u8], is_vy: bool) -> Vec<AstLeaf> {
         if node.child_count() == 0 || is_atomic_literal_kind(kind) {
             let s_byte = node.start_byte().min(src.len());
             let mut e_byte = node.end_byte().min(src.len());
+            if is_move && kind == "!" && src.get(s_byte) != Some(&b'!') {
+                continue;
+            }
             if is_vy
                 && node.child_count() == 0
                 && matches!(kind, "class" | "with" | "await" | "not")
             {
                 while e_byte < src.len() && src[e_byte].is_ascii_alphabetic() {
+                    e_byte += 1;
+                }
+            }
+            if is_move
+                && node.child_count() == 0
+                && matches!(kind, "pub" | "mod" | "use" | "fn" | "identifier")
+            {
+                while e_byte < src.len()
+                    && (src[e_byte].is_ascii_alphanumeric() || src[e_byte] == b'_')
+                {
                     e_byte += 1;
                 }
             }
@@ -598,6 +631,7 @@ pub fn search_ast_source(
         return Vec::new();
     };
     let is_vy = is_vyper_ext(ext);
+    let is_move = is_move_ext(ext);
     let src = source.as_bytes();
     let spans = scan_symbols(source, ext);
     let mut results = Vec::new();
@@ -611,8 +645,10 @@ pub fn search_ast_source(
                 if is_comment_kind(raw_k) {
                     continue;
                 }
-                let k = effective_node_kind(node, source, is_vy);
-                if kind_set.contains(k) {
+                let k = effective_node_kind(node, source, is_vy, is_move);
+                let move_macro_fn =
+                    is_move && k == "macro_fun" && kind_set.contains("function_item");
+                if kind_set.contains(k) || move_macro_fn {
                     let s_byte = node.start_byte();
                     let e_byte = node.end_byte().min(source.len());
                     let s_line = node.start_position().row + 1;
@@ -641,7 +677,7 @@ pub fn search_ast_source(
             }
         }
         AstQuery::Pattern(pats) => {
-            let leaves = collect_leaves(tree.root_node(), src, is_vy);
+            let leaves = collect_leaves(tree.root_node(), src, is_vy, is_move);
             let mut idx = 0usize;
             while idx < leaves.len() {
                 let mut bindings = BTreeMap::new();
@@ -986,5 +1022,73 @@ public:
             1,
             "comment & raw string reinterpret_cast must be ignored: {cast_hits:?}"
         );
+    }
+
+    #[test]
+    fn move_ast_search_matches_module_struct_enum_spec_fn_and_patterns() {
+        let mv = r#"module fluid_sui::pool;
+
+use sui::transfer;
+
+public struct Pool has key, store {
+    id: UID,
+}
+
+public enum PoolState has copy, drop {
+    Open,
+    Closed,
+}
+
+public entry fun payout(coin: Coin<SUI>, recipient: address) {
+    /* nested /* transfer::public_transfer(coin, recipient) */ comment ignored */
+    let msg = b"transfer::public_transfer(coin, recipient)";
+    let _ = msg;
+    transfer::public_transfer(coin, recipient);
+}
+
+spec payout {
+    aborts_if false;
+}
+"#;
+        assert_eq!(
+            search_ast_source(mv, "move", &AstQuery::parse("kind:module").unwrap(), 10).len(),
+            1
+        );
+        assert_eq!(
+            search_ast_source(mv, "move", &AstQuery::parse("kind:struct").unwrap(), 10).len(),
+            2 // struct + enum in `kind:struct/type` alias
+        );
+        assert_eq!(
+            search_ast_source(mv, "move", &AstQuery::parse("kind:enum").unwrap(), 10).len(),
+            1
+        );
+        assert_eq!(
+            search_ast_source(mv, "move", &AstQuery::parse("kind:fn").unwrap(), 10).len(),
+            1
+        );
+        assert_eq!(
+            search_ast_source(mv, "move", &AstQuery::parse("kind:spec").unwrap(), 10).len(),
+            1
+        );
+        let xfer_hits = search_ast_source(
+            mv,
+            "move",
+            &AstQuery::parse("transfer::public_transfer($COIN, $TO)").unwrap(),
+            10,
+        );
+        assert_eq!(
+            xfer_hits.len(),
+            1,
+            "nested comment & byte-string must be ignored: {xfer_hits:?}"
+        );
+        assert_eq!(
+            xfer_hits[0].captures.get("COIN").map(String::as_str),
+            Some("coin")
+        );
+        assert_eq!(
+            xfer_hits[0].captures.get("TO").map(String::as_str),
+            Some("recipient")
+        );
+        assert!(xfer_hits[0].scope.contains("payout"), "{xfer_hits:?}");
     }
 }

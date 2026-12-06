@@ -250,7 +250,7 @@ struct ListenArgs {
 
 #[derive(Subcommand, Debug)]
 enum SubCmd {
-    /// Static Tree-sitter/import reachability slice (Python, TS/JS, Go, Rust, C/C++) & active bundle
+    /// Static Tree-sitter/import reachability slice (Python, TS/JS, Go, Rust, C/C++, Move) & active bundle
     Slice {
         #[arg(default_value = ".")]
         root: PathBuf,

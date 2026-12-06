@@ -1681,7 +1681,7 @@ pub fn audit_home_ex(
         recs.push(json!({
             "primitive": "splice",
             "evidence": format!("{} redundant file re-reads, {} shell line-slice reads, {} patch mismatches, {} UTF-8/encoding crashes", totals.redundant_same_file_rereads, totals.shell_line_slice_read, totals.patch_target_mismatch, totals.encoding_utf8_crash),
-            "why": "Extracts exact 9-language Tree-sitter symbols/Markdown sections (`ap splice view`) and applies zero-escaping atomic edits + auto-tests (`ap splice apply --stdin --test`)."
+            "why": "Extracts exact 10-language Tree-sitter/native AST symbols & Markdown sections (`ap splice view`) and applies zero-escaping atomic edits + auto-tests (`ap splice apply --stdin --test`)."
         }));
     }
     if totals.outputs_over_8kb + totals.output_truncation_spill > 0 {

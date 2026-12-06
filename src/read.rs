@@ -2381,7 +2381,7 @@ fn read_single_target(
         if ap_splice::ast::language_for_ext(&ext).is_none() {
             return Err((
                 2,
-                format!("[ap read] --symbol requires a Tree-sitter code file (Py/TS/JS/Go/Rust/C/C++/Solidity/Vyper), got `.{ext}`"),
+                format!("[ap read] --symbol requires a supported AST code file (Py/TS/JS/Go/Rust/C/C++/Solidity/Vyper/Move), got `.{ext}`"),
             ));
         }
         let wanted: Vec<&str> = sym_spec

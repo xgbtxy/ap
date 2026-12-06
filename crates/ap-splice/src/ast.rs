@@ -18,7 +18,7 @@ pub fn language_for_ext(ext: &str) -> Option<Language> {
         "tsx" => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
         "js" | "jsx" | "mjs" | "cjs" => Some(tree_sitter_javascript::LANGUAGE.into()),
         "go" => Some(tree_sitter_go::LANGUAGE.into()),
-        "rs" => Some(tree_sitter_rust::LANGUAGE.into()),
+        "rs" | "move" => Some(tree_sitter_rust::LANGUAGE.into()),
         "c" | "h" => Some(tree_sitter_c::LANGUAGE.into()),
         "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" | "tpp" => {
             Some(tree_sitter_cpp::LANGUAGE.into())
@@ -40,6 +40,415 @@ pub fn is_vyper_ext(ext: &str) -> bool {
         ext.trim_start_matches('.').to_ascii_lowercase().as_str(),
         "vy" | "vyi"
     )
+}
+
+pub fn is_move_ext(ext: &str) -> bool {
+    ext.trim_start_matches('.').eq_ignore_ascii_case("move")
+}
+
+/// Produces a byte-length-invariant Rust-compatible shadow buffer for Move (`.move`, Sui Move 2024
+/// & Aptos Move) so `tree-sitter-rust` builds a structural AST whose byte and line/column spans
+/// match `source` 1-to-1.
+pub fn normalize_move_for_ts(source: &str) -> std::borrow::Cow<'_, str> {
+    let b = source.as_bytes();
+    let mut out = b.to_vec();
+    let n = b.len();
+    let mut i = 0usize;
+
+    let is_id_start = |c: u8| c.is_ascii_alphabetic() || c == b'_';
+    let is_id_cont = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let blank_keep_nl = |buf: &mut [u8], lo: usize, hi: usize| {
+        for slot in &mut buf[lo..hi] {
+            if *slot != b'\n' && *slot != b'\r' {
+                *slot = b' ';
+            }
+        }
+    };
+    let skip_ws_and_comments = |mut p: usize| -> usize {
+        while p < n {
+            if matches!(b[p], b' ' | b'\t' | b'\r' | b'\n') {
+                p += 1;
+            } else if b[p] == b'/' && p + 1 < n && b[p + 1] == b'/' {
+                p += 2;
+                while p < n && b[p] != b'\n' {
+                    p += 1;
+                }
+            } else if b[p] == b'/' && p + 1 < n && b[p + 1] == b'*' {
+                let mut d = 1usize;
+                p += 2;
+                while p < n && d > 0 {
+                    if b[p] == b'/' && p + 1 < n && b[p + 1] == b'*' {
+                        d += 1;
+                        p += 2;
+                    } else if b[p] == b'*' && p + 1 < n && b[p + 1] == b'/' {
+                        d -= 1;
+                        p += 2;
+                    } else {
+                        p += 1;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        p
+    };
+
+    while i < n {
+        let ch = b[i];
+        // Line comment
+        if ch == b'/' && i + 1 < n && b[i + 1] == b'/' {
+            i += 2;
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Nested Move block comment `/* /* ... */ */` (natively supported by `tree-sitter-rust`)
+        if ch == b'/' && i + 1 < n && b[i + 1] == b'*' {
+            let mut depth = 1usize;
+            i += 2;
+            while i < n && depth > 0 {
+                if b[i] == b'/' && i + 1 < n && b[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && i + 1 < n && b[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // String `"..."`, byte string `b"..."`, hex string `x"..."`
+        let str_info = if ch == b'"' {
+            Some((i, false))
+        } else if (ch == b'b' || ch == b'x')
+            && i + 1 < n
+            && b[i + 1] == b'"'
+            && (i == 0 || (!is_id_cont(b[i - 1]) && b[i - 1] != b'.'))
+        {
+            if ch == b'x' {
+                out[i] = b'b';
+            }
+            Some((i + 1, ch == b'x'))
+        } else {
+            None
+        };
+        if let Some((qp, is_hex)) = str_info {
+            i = qp + 1;
+            while i < n {
+                if !is_hex && b[i] == b'\\' {
+                    i = (i + 2).min(n);
+                    continue;
+                }
+                if b[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Move 2024 restricted backtick identifier `` `type` `` -> `_type_`
+        if ch == b'`' && i + 1 < n && is_id_start(b[i + 1]) {
+            let mut j = i + 2;
+            while j < n && is_id_cont(b[j]) {
+                j += 1;
+            }
+            if j < n && b[j] == b'`' {
+                out[i] = b'_';
+                out[j] = b'_';
+                i = j + 1;
+                continue;
+            }
+        }
+        // Move 2024 macro parameter `$ident` -> `_ident`
+        if ch == b'$' && i + 1 < n && is_id_start(b[i + 1]) {
+            out[i] = b'_';
+            i += 1;
+            continue;
+        }
+        // Move address literal `@0x1` / `@sui` -> ` 0x1` / ` sui`
+        if ch == b'@' && i + 1 < n && (b[i + 1].is_ascii_alphanumeric() || b[i + 1] == b'_') {
+            out[i] = b' ';
+            i += 1;
+            continue;
+        }
+        // Hex address path segment `0x1::coin` -> `_x1::coin` so Rust parses `scoped_identifier`
+        if ch == b'0'
+            && i + 1 < n
+            && matches!(b[i + 1], b'x' | b'X')
+            && (i == 0 || !is_id_cont(b[i - 1]))
+        {
+            let start = i;
+            i += 2;
+            while i < n && (b[i].is_ascii_hexdigit() || b[i] == b'_') {
+                i += 1;
+            }
+            let after = skip_ws_and_comments(i);
+            if after + 1 < n && b[after] == b':' && b[after + 1] == b':' {
+                out[start] = b'_';
+            }
+            continue;
+        }
+
+        if is_id_start(ch) && (i == 0 || !is_id_cont(b[i - 1])) && (i == 0 || b[i - 1] != b'.') {
+            let start = i;
+            i += 1;
+            while i < n && is_id_cont(b[i]) {
+                i += 1;
+            }
+            let word = &b[start..i];
+            let nw = skip_ws_and_comments(i);
+            let next_word = if nw < n && is_id_start(b[nw]) {
+                let mut e = nw + 1;
+                while e < n && is_id_cont(b[e]) {
+                    e += 1;
+                }
+                &b[nw..e]
+            } else {
+                &b""[..]
+            };
+
+            match word {
+                b"module" if nw < n && (is_id_start(b[nw]) || b[nw] == b'0' || b[nw] == b'@') => {
+                    out[start..i].copy_from_slice(b"mod   ");
+                    let mut p = nw;
+                    if p < n && b[p] == b'@' {
+                        p += 1;
+                    }
+                    let seg1_start = p;
+                    while p < n && (is_id_cont(b[p]) || b[p].is_ascii_hexdigit()) {
+                        p += 1;
+                    }
+                    let c_pos = skip_ws_and_comments(p);
+                    if c_pos + 1 < n && b[c_pos] == b':' && b[c_pos + 1] == b':' {
+                        let after_cc = skip_ws_and_comments(c_pos + 2);
+                        blank_keep_nl(&mut out, seg1_start, after_cc);
+                        i = after_cc;
+                    }
+                }
+                b"address" if nw < n && (is_id_start(b[nw]) || b[nw] == b'0' || b[nw] == b'@') => {
+                    let mut p = nw;
+                    if p < n && b[p] == b'@' {
+                        out[p] = b' ';
+                        p += 1;
+                    }
+                    let addr_s = p;
+                    while p < n && (is_id_cont(b[p]) || b[p].is_ascii_hexdigit()) {
+                        p += 1;
+                    }
+                    let br = skip_ws_and_comments(p);
+                    if br < n && b[br] == b'{' {
+                        out[start..i].copy_from_slice(b"mod    ");
+                        if addr_s < p && b[addr_s].is_ascii_digit() {
+                            out[addr_s] = b'_';
+                        }
+                        i = p;
+                    }
+                }
+                b"script" if nw < n && b[nw] == b'{' => {
+                    out[start..i].copy_from_slice(b"mod _ ");
+                }
+                b"friend" if nw < n && (is_id_start(b[nw]) || b[nw] == b'0' || b[nw] == b'@') => {
+                    out[start..i].copy_from_slice(b"use   ");
+                }
+                b"use" if next_word == b"fun" => {
+                    let fun_end = nw + 3;
+                    blank_keep_nl(&mut out, nw, fun_end);
+                    let mut scan = fun_end;
+                    while scan < n && b[scan] != b';' && b[scan] != b'{' {
+                        if scan + 2 <= n
+                            && &b[scan..scan + 2] == b"as"
+                            && !is_id_cont(b[scan - 1])
+                            && (scan + 2 < n && !is_id_cont(b[scan + 2]))
+                        {
+                            let mut semi = scan + 2;
+                            while semi < n && b[semi] != b';' {
+                                semi += 1;
+                            }
+                            blank_keep_nl(&mut out, scan, semi);
+                            break;
+                        }
+                        scan += 1;
+                    }
+                    i = fun_end;
+                }
+                b"public" => {
+                    if nw < n && b[nw] == b'(' {
+                        let inner = skip_ws_and_comments(nw + 1);
+                        let mut ie = inner;
+                        while ie < n && is_id_cont(b[ie]) {
+                            ie += 1;
+                        }
+                        let close_p = skip_ws_and_comments(ie);
+                        if close_p < n && b[close_p] == b')' {
+                            match &b[inner..ie] {
+                                b"package" => {
+                                    out[start..i].copy_from_slice(b"pub   ");
+                                    out[inner..ie].copy_from_slice(b"crate  ");
+                                    i = close_p + 1;
+                                }
+                                b"friend" => {
+                                    out[start..i].copy_from_slice(b"pub   ");
+                                    out[inner..ie].copy_from_slice(b"super ");
+                                    i = close_p + 1;
+                                }
+                                b"script" => {
+                                    out[start..start + 3].copy_from_slice(b"pub");
+                                    blank_keep_nl(&mut out, start + 3, close_p + 1);
+                                    i = close_p + 1;
+                                }
+                                _ => {}
+                            }
+                        }
+                    } else if matches!(
+                        next_word,
+                        b"fun"
+                            | b"struct"
+                            | b"enum"
+                            | b"const"
+                            | b"use"
+                            | b"entry"
+                            | b"native"
+                            | b"inline"
+                            | b"macro"
+                    ) {
+                        out[start..i].copy_from_slice(b"pub   ");
+                    }
+                }
+                b"entry" if matches!(next_word, b"fun" | b"public" | b"native") => {
+                    blank_keep_nl(&mut out, start, i);
+                }
+                b"native" if matches!(next_word, b"fun" | b"struct" | b"public" | b"entry") => {
+                    blank_keep_nl(&mut out, start, i);
+                }
+                b"inline" if matches!(next_word, b"fun" | b"public") => {
+                    blank_keep_nl(&mut out, start, i);
+                }
+                b"macro" if matches!(next_word, b"fun" | b"public") => {
+                    blank_keep_nl(&mut out, start, i);
+                }
+                b"fun" if nw < n && (is_id_start(b[nw]) || b[nw] == b'`' || b[nw] == b'$') => {
+                    out[start..i].copy_from_slice(b"fn ");
+                    let mut fn_end = nw + 1;
+                    if b[nw] == b'`' {
+                        while fn_end < n && b[fn_end] != b'`' {
+                            fn_end += 1;
+                        }
+                        if fn_end < n {
+                            fn_end += 1;
+                        }
+                    } else {
+                        while fn_end < n && is_id_cont(b[fn_end]) {
+                            fn_end += 1;
+                        }
+                    }
+                    let bang = skip_ws_and_comments(fn_end);
+                    if bang < n && b[bang] == b'!' {
+                        out[bang] = b' ';
+                    }
+                }
+                b"phantom" if nw < n && (is_id_start(b[nw]) || b[nw] == b'$') => {
+                    blank_keep_nl(&mut out, start, i);
+                }
+                b"has" if matches!(next_word, b"key" | b"store" | b"copy" | b"drop") => {
+                    let mut prev_pos = start;
+                    while prev_pos > 0 && matches!(b[prev_pos - 1], b' ' | b'\t' | b'\r' | b'\n') {
+                        prev_pos -= 1;
+                    }
+                    let after_brace = prev_pos > 0 && b[prev_pos - 1] == b'}';
+                    let mut scan = nw;
+                    let mut valid_abilities = true;
+                    while scan < n && b[scan] != b'{' && b[scan] != b';' {
+                        if matches!(b[scan], b' ' | b'\t' | b'\r' | b'\n' | b',' | b'+') {
+                            scan += 1;
+                            continue;
+                        }
+                        if is_id_start(b[scan]) {
+                            let ws = scan;
+                            scan += 1;
+                            while scan < n && is_id_cont(b[scan]) {
+                                scan += 1;
+                            }
+                            if !matches!(&b[ws..scan], b"key" | b"store" | b"copy" | b"drop") {
+                                valid_abilities = false;
+                                break;
+                            }
+                            continue;
+                        }
+                        valid_abilities = false;
+                        break;
+                    }
+                    if valid_abilities && scan < n {
+                        let end_blank = if after_brace && b[scan] == b';' {
+                            scan + 1
+                        } else {
+                            scan
+                        };
+                        blank_keep_nl(&mut out, start, end_blank);
+                        i = end_blank;
+                    }
+                }
+                b"acquires" if nw < n && (is_id_start(b[nw]) || b[nw] == b'0' || b[nw] == b'@') => {
+                    let mut scan = nw;
+                    let mut angle = 0i32;
+                    while scan < n {
+                        if b[scan] == b'<' {
+                            angle += 1;
+                        } else if b[scan] == b'>' && angle > 0 {
+                            angle -= 1;
+                        } else if angle == 0 && (b[scan] == b'{' || b[scan] == b';') {
+                            break;
+                        }
+                        scan += 1;
+                    }
+                    if scan < n && (b[scan] == b'{' || b[scan] == b';') {
+                        blank_keep_nl(&mut out, start, scan);
+                        i = scan;
+                    }
+                }
+                b"vector" if nw < n && b[nw] == b'[' => {
+                    out[start..i].copy_from_slice(b"vec!  ");
+                }
+                b"spec" if nw < n => {
+                    let mut scan = nw;
+                    let mut angle = 0i32;
+                    let mut paren = 0i32;
+                    while scan < n {
+                        match b[scan] {
+                            b'<' => angle += 1,
+                            b'>' if angle > 0 => angle -= 1,
+                            b'(' => paren += 1,
+                            b')' => paren = paren.saturating_sub(1),
+                            b'{' if angle == 0 && paren == 0 => break,
+                            b';' if angle == 0 && paren == 0 => break,
+                            _ => {}
+                        }
+                        scan += 1;
+                    }
+                    if scan < n && b[scan] == b'{' && scan > i {
+                        out[i] = b'!';
+                        blank_keep_nl(&mut out, i + 1, scan);
+                        i = scan;
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        i += 1;
+    }
+
+    debug_assert_eq!(out.len(), source.len());
+    if out.as_slice() == b {
+        std::borrow::Cow::Borrowed(source)
+    } else {
+        std::borrow::Cow::Owned(String::from_utf8(out).unwrap_or_else(|_| source.to_string()))
+    }
 }
 
 /// Produces a byte-length-invariant Python-compatible shadow buffer for Vyper (`.vy`/`.vyi`)
@@ -347,6 +756,9 @@ pub fn parse_source_tree(source: &str, ext: &str) -> Option<tree_sitter::Tree> {
     if is_vyper_ext(&ext_l) {
         let shadow = normalize_vyper_for_ts(source);
         parser.parse(shadow.as_ref(), None)
+    } else if is_move_ext(&ext_l) {
+        let shadow = normalize_move_for_ts(source);
+        parser.parse(shadow.as_ref(), None)
     } else {
         let parse_buf: std::borrow::Cow<'_, [u8]> = if (is_cpp_ext(&ext_l)
             || matches!(ext_l.as_str(), "c" | "h"))
@@ -572,6 +984,9 @@ pub fn verify_syntax(source: &str, ext: &str) -> Result<(), String> {
     if is_vyper_ext(&ext_l) {
         return verify_vyper_syntax(source);
     }
+    if is_move_ext(&ext_l) {
+        return verify_move_syntax(source);
+    }
     let Some(lang) = language_for_ext(&ext_l) else {
         return Ok(());
     };
@@ -732,6 +1147,7 @@ pub(crate) fn normalize_cpp_has_include_for_check(source: &[u8]) -> Vec<u8> {
                 if j < bytes.len() && bytes[j] == b'(' {
                     let mut depth = 0usize;
                     let mut in_quotes = false;
+                    let mut closed = false;
                     let mut k = j;
                     while k < bytes.len() {
                         let c = bytes[k];
@@ -759,6 +1175,7 @@ pub(crate) fn normalize_cpp_has_include_for_check(source: &[u8]) -> Vec<u8> {
                                 depth = depth.saturating_sub(1);
                                 k += 1;
                                 if depth == 0 {
+                                    closed = true;
                                     break;
                                 }
                                 continue;
@@ -767,7 +1184,7 @@ pub(crate) fn normalize_cpp_has_include_for_check(source: &[u8]) -> Vec<u8> {
                         }
                         k += 1;
                     }
-                    if depth == 0 {
+                    if closed {
                         let span_len = k - i;
                         out.push(b' ');
                         out.push(b'1');
@@ -1603,6 +2020,9 @@ pub fn scan_symbols(source: &str, ext: &str) -> Vec<SymbolSpan> {
     if is_vyper_ext(&ext_l) {
         return scan_vyper_symbols(source);
     }
+    if is_move_ext(&ext_l) {
+        return scan_move_symbols(source);
+    }
     let Some(lang) = language_for_ext(&ext_l) else {
         return Vec::new();
     };
@@ -2013,7 +2433,23 @@ pub fn find_symbol_span(source: &str, ext: &str, symbol: &str) -> Option<SymbolS
         return Some(hit);
     }
     let ext_clean = ext.trim_start_matches('.');
-    if (is_cpp_ext(ext_clean) || ext_clean.eq_ignore_ascii_case("h")) && symbol.contains('.') {
+    if is_move_ext(ext_clean) {
+        let trimmed = symbol.trim().trim_end_matches('!');
+        if let Some(rest) = trimmed.strip_prefix("spec ") {
+            let spec_sym = format!("spec_{}", rest.trim());
+            if let Some(hit) = pick_symbol_match(&items, &spec_sym) {
+                return Some(hit);
+            }
+        }
+        if trimmed != symbol {
+            if let Some(hit) = pick_symbol_match(&items, trimmed) {
+                return Some(hit);
+            }
+        }
+    }
+    if (is_cpp_ext(ext_clean) || is_move_ext(ext_clean) || ext_clean.eq_ignore_ascii_case("h"))
+        && symbol.contains('.')
+    {
         let alt = symbol.replace('.', "::");
         return pick_symbol_match(&items, &alt);
     }
@@ -2896,6 +3332,1114 @@ fn collect_vyper_test_block_ranges(source: &str) -> Vec<(usize, usize)> {
     merge_byte_ranges(ranges)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MoveTokKind {
+    Ident,
+    BacktickIdent,
+    MacroVar,
+    Number,
+    StringLit,
+    Label,
+    Punct,
+}
+
+#[derive(Debug, Clone)]
+struct MoveTok {
+    kind: MoveTokKind,
+    text: String,
+    start_byte: usize,
+    end_byte: usize,
+    line: usize,
+    end_line: usize,
+    col: usize,
+}
+
+fn is_move_ident_start(c: u8) -> bool {
+    c.is_ascii_alphabetic() || c == b'_'
+}
+
+fn is_move_ident_cont(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_'
+}
+
+fn lex_move_source(source: &str) -> (Vec<MoveTok>, Vec<(usize, usize)>, Option<String>) {
+    let b = source.as_bytes();
+    let n = b.len();
+    let mut toks = Vec::new();
+    let mut non_code = Vec::new();
+    let mut first_err: Option<String> = None;
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut line_start = 0usize;
+
+    const MULTI_OPS: &[&[u8]] = &[
+        b"<==>", b"==>", b"<<=", b">>=", b"::", b"==", b"!=", b"<=", b">=", b"&&", b"||", b"<<",
+        b">>", b"->", b"..",
+    ];
+
+    while i < n {
+        let ch = b[i];
+        if ch == b'\n' {
+            line += 1;
+            i += 1;
+            line_start = i;
+            continue;
+        }
+        if matches!(ch, b' ' | b'\t' | b'\r') {
+            i += 1;
+            continue;
+        }
+        let col = i.saturating_sub(line_start);
+
+        if ch == b'/' && i + 1 < n && b[i + 1] == b'/' {
+            let s = i;
+            i += 2;
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            non_code.push((s, i));
+            continue;
+        }
+
+        if ch == b'/' && i + 1 < n && b[i + 1] == b'*' {
+            let s = i;
+            let open_line = line;
+            let open_col = col;
+            let mut depth = 1usize;
+            i += 2;
+            while i < n && depth > 0 {
+                if b[i] == b'\n' {
+                    line += 1;
+                    i += 1;
+                    line_start = i;
+                } else if b[i] == b'/' && i + 1 < n && b[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && i + 1 < n && b[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            non_code.push((s, i));
+            if depth > 0 && first_err.is_none() {
+                first_err = Some(format!(
+                    "SyntaxError at L{open_line}:{}: unclosed Move block comment `/*`",
+                    open_col + 1
+                ));
+            }
+            continue;
+        }
+
+        if ch == b'*' && i + 1 < n && b[i + 1] == b'/' {
+            if first_err.is_none() {
+                first_err = Some(format!(
+                    "SyntaxError at L{line}:{}: unexpected closing `*/`",
+                    col + 1
+                ));
+            }
+            i += 2;
+            continue;
+        }
+
+        let str_spec = if ch == b'"' {
+            Some((i, i, false))
+        } else if (ch == b'b' || ch == b'x')
+            && i + 1 < n
+            && b[i + 1] == b'"'
+            && (i == 0 || (!is_move_ident_cont(b[i - 1]) && b[i - 1] != b'.'))
+        {
+            Some((i, i + 1, ch == b'x'))
+        } else {
+            None
+        };
+        if let Some((s, qp, is_hex)) = str_spec {
+            let s_line = line;
+            let s_col = col;
+            i = qp + 1;
+            let mut closed = false;
+            while i < n {
+                if !is_hex && b[i] == b'\\' {
+                    if i + 1 < n && b[i + 1] == b'\n' {
+                        line += 1;
+                        i += 2;
+                        line_start = i;
+                    } else if i + 2 < n && b[i + 1] == b'\r' && b[i + 2] == b'\n' {
+                        line += 1;
+                        i += 3;
+                        line_start = i;
+                    } else {
+                        i = (i + 2).min(n);
+                    }
+                    continue;
+                }
+                if b[i] == b'"' {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                if b[i] == b'\n' {
+                    line += 1;
+                    i += 1;
+                    line_start = i;
+                    continue;
+                }
+                i += 1;
+            }
+            non_code.push((s, i));
+            toks.push(MoveTok {
+                kind: MoveTokKind::StringLit,
+                text: source.get(s..i).unwrap_or("").to_string(),
+                start_byte: s,
+                end_byte: i,
+                line: s_line,
+                end_line: line,
+                col: s_col,
+            });
+            if !closed && first_err.is_none() {
+                first_err = Some(format!(
+                    "SyntaxError at L{s_line}:{}: unterminated Move string literal",
+                    s_col + 1
+                ));
+            }
+            continue;
+        }
+
+        if ch == b'`' {
+            let s = i;
+            let s_line = line;
+            if i + 1 < n && is_move_ident_start(b[i + 1]) {
+                let mut j = i + 2;
+                while j < n && is_move_ident_cont(b[j]) {
+                    j += 1;
+                }
+                if j < n && b[j] == b'`' {
+                    let ident_txt = source[i + 1..j].to_string();
+                    i = j + 1;
+                    toks.push(MoveTok {
+                        kind: MoveTokKind::BacktickIdent,
+                        text: ident_txt,
+                        start_byte: s,
+                        end_byte: i,
+                        line: s_line,
+                        end_line: line,
+                        col,
+                    });
+                    continue;
+                }
+            }
+            if first_err.is_none() {
+                first_err = Some(format!(
+                    "SyntaxError at L{line}:{}: unclosed or invalid backtick identifier",
+                    col + 1
+                ));
+            }
+            i += 1;
+            continue;
+        }
+
+        if ch == b'\'' {
+            let s = i;
+            if i + 1 < n && is_move_ident_start(b[i + 1]) {
+                let mut j = i + 2;
+                while j < n && is_move_ident_cont(b[j]) {
+                    j += 1;
+                }
+                if j < n && b[j] == b'\'' {
+                    if first_err.is_none() {
+                        first_err = Some(format!(
+                            "SyntaxError at L{line}:{}: single-quoted character literal is invalid in Move (use `b\"...\"`)",
+                            col + 1
+                        ));
+                    }
+                    i = j + 1;
+                    continue;
+                }
+                let txt = source[s..j].to_string();
+                i = j;
+                toks.push(MoveTok {
+                    kind: MoveTokKind::Label,
+                    text: txt,
+                    start_byte: s,
+                    end_byte: i,
+                    line,
+                    end_line: line,
+                    col,
+                });
+                continue;
+            }
+            if first_err.is_none() {
+                first_err = Some(format!(
+                    "SyntaxError at L{line}:{}: unexpected `'` in Move source",
+                    col + 1
+                ));
+            }
+            i += 1;
+            continue;
+        }
+
+        if ch == b'$' && i + 1 < n && is_move_ident_start(b[i + 1]) {
+            let s = i;
+            i += 2;
+            while i < n && is_move_ident_cont(b[i]) {
+                i += 1;
+            }
+            toks.push(MoveTok {
+                kind: MoveTokKind::MacroVar,
+                text: source[s..i].to_string(),
+                start_byte: s,
+                end_byte: i,
+                line,
+                end_line: line,
+                col,
+            });
+            continue;
+        }
+
+        if ch.is_ascii_digit() {
+            let s = i;
+            if ch == b'0' && i + 1 < n && matches!(b[i + 1], b'x' | b'X') {
+                i += 2;
+                while i < n && (b[i].is_ascii_hexdigit() || b[i] == b'_') {
+                    i += 1;
+                }
+                if i < n && b[i] == b'u' {
+                    while i < n && is_move_ident_cont(b[i]) {
+                        i += 1;
+                    }
+                }
+            } else {
+                i += 1;
+                while i < n && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                    i += 1;
+                }
+            }
+            toks.push(MoveTok {
+                kind: MoveTokKind::Number,
+                text: source[s..i].to_string(),
+                start_byte: s,
+                end_byte: i,
+                line,
+                end_line: line,
+                col,
+            });
+            continue;
+        }
+
+        if is_move_ident_start(ch) {
+            let s = i;
+            i += 1;
+            while i < n && is_move_ident_cont(b[i]) {
+                i += 1;
+            }
+            toks.push(MoveTok {
+                kind: MoveTokKind::Ident,
+                text: source[s..i].to_string(),
+                start_byte: s,
+                end_byte: i,
+                line,
+                end_line: line,
+                col,
+            });
+            continue;
+        }
+
+        if let Some(op) = MULTI_OPS.iter().find(|&&op| b[i..].starts_with(op)) {
+            let s = i;
+            i += op.len();
+            toks.push(MoveTok {
+                kind: MoveTokKind::Punct,
+                text: source[s..i].to_string(),
+                start_byte: s,
+                end_byte: i,
+                line,
+                end_line: line,
+                col,
+            });
+            continue;
+        }
+
+        let ch_utf8 = source[i..].chars().next().unwrap_or(' ');
+        let adv = ch_utf8.len_utf8();
+        let s = i;
+        i += adv;
+        toks.push(MoveTok {
+            kind: MoveTokKind::Punct,
+            text: source[s..i].to_string(),
+            start_byte: s,
+            end_byte: i,
+            line,
+            end_line: line,
+            col,
+        });
+    }
+
+    (toks, merge_byte_ranges(non_code), first_err)
+}
+
+fn is_move_any_ident(tok: &MoveTok) -> bool {
+    matches!(
+        tok.kind,
+        MoveTokKind::Ident | MoveTokKind::BacktickIdent | MoveTokKind::MacroVar
+    )
+}
+
+fn find_move_matching_delim(
+    toks: &[MoveTok],
+    open_idx: usize,
+    end_bound: usize,
+    open_s: &str,
+    close_s: &str,
+) -> Option<usize> {
+    if open_idx >= end_bound || toks[open_idx].text != open_s {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut k = open_idx + 1;
+    while k < end_bound {
+        if toks[k].kind == MoveTokKind::Punct {
+            if toks[k].text == open_s {
+                depth += 1;
+            } else if toks[k].text == close_s {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(k);
+                }
+            }
+        }
+        k += 1;
+    }
+    None
+}
+
+pub fn verify_move_syntax(source: &str) -> Result<(), String> {
+    let (toks, _, lex_err) = lex_move_source(source);
+    if let Some(err) = lex_err {
+        return Err(err);
+    }
+
+    let mut stack: Vec<(&str, usize, usize)> = Vec::new();
+    for tok in &toks {
+        if tok.kind != MoveTokKind::Punct {
+            continue;
+        }
+        match tok.text.as_str() {
+            "(" | "[" | "{" => stack.push((tok.text.as_str(), tok.line, tok.col + 1)),
+            ")" | "]" | "}" => {
+                let expected = match tok.text.as_str() {
+                    ")" => "(",
+                    "]" => "[",
+                    "}" => "{",
+                    _ => unreachable!(),
+                };
+                match stack.pop() {
+                    Some((open, _, _)) if open == expected => {}
+                    Some((open, ol, oc)) => {
+                        return Err(format!(
+                            "SyntaxError at L{}:{}: mismatched `{}` (opened `{open}` at L{ol}:{oc})",
+                            tok.line,
+                            tok.col + 1,
+                            tok.text
+                        ));
+                    }
+                    None => {
+                        return Err(format!(
+                            "SyntaxError at L{}:{}: unexpected closing `{}`",
+                            tok.line,
+                            tok.col + 1,
+                            tok.text
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some((open, ol, oc)) = stack.last() {
+        return Err(format!(
+            "SyntaxError at L{ol}:{oc}: unclosed `{open}` in Move source"
+        ));
+    }
+
+    let mut idx = 0usize;
+    let mut delim_depth = 0usize;
+    let mut in_spec_block_depth: Option<usize> = None;
+    while idx < toks.len() {
+        let t = &toks[idx];
+        if t.kind == MoveTokKind::Punct {
+            match t.text.as_str() {
+                "(" | "[" | "{" => {
+                    delim_depth += 1;
+                }
+                ")" | "]" | "}" => {
+                    if in_spec_block_depth == Some(delim_depth) && t.text == "}" {
+                        in_spec_block_depth = None;
+                    }
+                    delim_depth = delim_depth.saturating_sub(1);
+                }
+                _ => {}
+            }
+            idx += 1;
+            continue;
+        }
+        if in_spec_block_depth.is_some() {
+            idx += 1;
+            continue;
+        }
+        if t.kind == MoveTokKind::Ident && t.text == "spec" {
+            let mut k = idx + 1;
+            while k < toks.len() {
+                if toks[k].kind == MoveTokKind::Punct && toks[k].text == "{" {
+                    delim_depth += 1;
+                    in_spec_block_depth = Some(delim_depth);
+                    idx = k + 1;
+                    break;
+                }
+                if toks[k].kind == MoveTokKind::Punct && toks[k].text == ";" {
+                    idx = k + 1;
+                    break;
+                }
+                k += 1;
+            }
+            if k >= toks.len() {
+                return Err(format!(
+                    "SyntaxError at L{}:{}: incomplete `spec` declaration",
+                    t.line,
+                    t.col + 1
+                ));
+            }
+            continue;
+        }
+        if t.kind == MoveTokKind::Ident && t.text == "module" && delim_depth <= 1 {
+            let mut k = idx + 1;
+            if k < toks.len() && toks[k].text == "@" {
+                k += 1;
+            }
+            if k >= toks.len()
+                || !(is_move_any_ident(&toks[k]) || toks[k].kind == MoveTokKind::Number)
+            {
+                return Err(format!(
+                    "SyntaxError at L{}:{}: expected module name after `module`",
+                    t.line,
+                    t.col + 1
+                ));
+            }
+            k += 1;
+            if k + 1 < toks.len() && toks[k].text == "::" {
+                k += 1;
+                if k >= toks.len() || !is_move_any_ident(&toks[k]) {
+                    return Err(format!(
+                        "SyntaxError at L{}:{}: expected module identifier after `::`",
+                        t.line,
+                        t.col + 1
+                    ));
+                }
+                k += 1;
+            }
+            if k >= toks.len() || !matches!(toks[k].text.as_str(), "{" | ";") {
+                return Err(format!(
+                    "SyntaxError at L{}:{}: expected `{{` or `;` after module path",
+                    t.line,
+                    t.col + 1
+                ));
+            }
+        }
+        if t.kind == MoveTokKind::Ident && t.text == "fun" && delim_depth <= 2 {
+            let prev_is_use = idx > 0 && toks[idx - 1].text == "use";
+            let prev_is_dot_or_colon = idx > 0 && matches!(toks[idx - 1].text.as_str(), "." | "::");
+            if !prev_is_use && !prev_is_dot_or_colon {
+                let Some(name_tok) = toks.get(idx + 1) else {
+                    return Err(format!(
+                        "SyntaxError at L{}:{}: expected function name after `fun`",
+                        t.line,
+                        t.col + 1
+                    ));
+                };
+                if !is_move_any_ident(name_tok) {
+                    return Err(format!(
+                        "SyntaxError at L{}:{}: invalid function name `{}` after `fun`",
+                        name_tok.line,
+                        name_tok.col + 1,
+                        name_tok.text
+                    ));
+                }
+                let mut after_name = idx + 2;
+                if toks.get(after_name).is_some_and(|tk| tk.text == "!") {
+                    after_name += 1;
+                }
+                if !toks
+                    .get(after_name)
+                    .is_some_and(|tk| matches!(tk.text.as_str(), "(" | "<"))
+                {
+                    return Err(format!(
+                        "SyntaxError at L{}:{}: expected `(` or `<` after `fun {}`",
+                        name_tok.line,
+                        name_tok.col + 1,
+                        name_tok.text
+                    ));
+                }
+            }
+        }
+        idx += 1;
+    }
+
+    Ok(())
+}
+
+fn parse_move_mod_path(
+    toks: &[MoveTok],
+    start: usize,
+    end_bound: usize,
+) -> Option<(String, String, usize)> {
+    let mut k = start;
+    if k < end_bound && toks[k].text == "@" {
+        k += 1;
+    }
+    if k >= end_bound || !(is_move_any_ident(&toks[k]) || toks[k].kind == MoveTokKind::Number) {
+        return None;
+    }
+    let first = toks[k].text.clone();
+    k += 1;
+    if k + 1 < end_bound && toks[k].text == "::" && is_move_any_ident(&toks[k + 1]) {
+        let second = toks[k + 1].text.clone();
+        Some((format!("{first}::{second}"), second, k + 2))
+    } else {
+        Some((first.clone(), first, k))
+    }
+}
+
+fn consume_move_decl_modifiers(
+    toks: &[MoveTok],
+    mut idx: usize,
+    end_bound: usize,
+) -> (usize, bool) {
+    let mut is_macro = false;
+    while idx < end_bound && toks[idx].kind == MoveTokKind::Ident {
+        match toks[idx].text.as_str() {
+            "public" => {
+                idx += 1;
+                if idx < end_bound && toks[idx].text == "(" {
+                    if let Some(close_p) = find_move_matching_delim(toks, idx, end_bound, "(", ")")
+                    {
+                        idx = close_p + 1;
+                    }
+                }
+            }
+            "entry" | "native" | "inline" => {
+                idx += 1;
+            }
+            "macro" => {
+                is_macro = true;
+                idx += 1;
+            }
+            _ => break,
+        }
+    }
+    (idx, is_macro)
+}
+
+fn scan_move_decl_range(
+    toks: &[MoveTok],
+    start_idx: usize,
+    end_bound: usize,
+    lines: &[&str],
+    initial_prefix: &str,
+    items: &mut Vec<SymbolSpan>,
+    test_ranges: &mut Vec<(usize, usize)>,
+) {
+    let mut active_prefix = initial_prefix.to_string();
+    let mut pending_attr: Option<(usize, usize, bool)> = None;
+    let mut idx = start_idx;
+
+    let make_qual = |prefix: &str, name: &str| -> String {
+        if prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{prefix}::{name}")
+        }
+    };
+
+    while idx < end_bound {
+        if toks[idx].text == "#" && idx + 1 < end_bound && toks[idx + 1].text == "[" {
+            if let Some(close_b) = find_move_matching_delim(toks, idx + 1, end_bound, "[", "]") {
+                let mut is_test = false;
+                for tk in &toks[idx + 2..close_b] {
+                    if matches!(tk.text.as_str(), "test" | "test_only" | "expected_failure") {
+                        is_test = true;
+                        break;
+                    }
+                }
+                match &mut pending_attr {
+                    Some((_, _, prev_test)) => {
+                        *prev_test |= is_test;
+                    }
+                    None => {
+                        pending_attr = Some((toks[idx].line, toks[idx].start_byte, is_test));
+                    }
+                }
+                idx = close_b + 1;
+                continue;
+            }
+        }
+
+        let attr_info = pending_attr.take();
+        let cur = &toks[idx];
+
+        if cur.kind == MoveTokKind::Ident && cur.text == "address" {
+            let mut k = idx + 1;
+            if k < end_bound && toks[k].text == "@" {
+                k += 1;
+            }
+            if k < end_bound && (is_move_any_ident(&toks[k]) || toks[k].kind == MoveTokKind::Number)
+            {
+                let addr_name = toks[k].text.clone();
+                let br_idx = k + 1;
+                if br_idx < end_bound && toks[br_idx].text == "{" {
+                    if let Some(close_br) =
+                        find_move_matching_delim(toks, br_idx, end_bound, "{", "}")
+                    {
+                        if let Some((_, attr_sb, true)) = attr_info {
+                            test_ranges.push((attr_sb, toks[close_br].end_byte));
+                        }
+                        scan_move_decl_range(
+                            toks,
+                            br_idx + 1,
+                            close_br,
+                            lines,
+                            &addr_name,
+                            items,
+                            test_ranges,
+                        );
+                        idx = close_br + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if cur.kind == MoveTokKind::Ident && cur.text == "module" {
+            if let Some((raw_qual, mod_short, after_path)) =
+                parse_move_mod_path(toks, idx + 1, end_bound)
+            {
+                let mod_qual = if !raw_qual.contains("::") && !initial_prefix.is_empty() {
+                    format!("{initial_prefix}::{raw_qual}")
+                } else {
+                    raw_qual
+                };
+                let (s_line, attr_sb, is_test_mod) =
+                    attr_info.unwrap_or((cur.line, cur.start_byte, false));
+                let indent = line_indent(lines, s_line.saturating_sub(1));
+                if after_path < end_bound && toks[after_path].text == "{" {
+                    let close_br = find_move_matching_delim(toks, after_path, end_bound, "{", "}")
+                        .unwrap_or(end_bound - 1);
+                    items.push(SymbolSpan {
+                        qual: mod_qual.clone(),
+                        short: mod_short,
+                        kind: "module".to_string(),
+                        start_line: s_line,
+                        end_line: toks[close_br].end_line,
+                        indent_col: indent,
+                    });
+                    if is_test_mod {
+                        test_ranges.push((attr_sb, toks[close_br].end_byte));
+                    }
+                    scan_move_decl_range(
+                        toks,
+                        after_path + 1,
+                        close_br,
+                        lines,
+                        &mod_qual,
+                        items,
+                        test_ranges,
+                    );
+                    idx = close_br + 1;
+                    continue;
+                } else if after_path < end_bound && toks[after_path].text == ";" {
+                    items.push(SymbolSpan {
+                        qual: mod_qual.clone(),
+                        short: mod_short,
+                        kind: "module".to_string(),
+                        start_line: s_line,
+                        end_line: toks[after_path].end_line,
+                        indent_col: indent,
+                    });
+                    if is_test_mod && end_bound > idx {
+                        test_ranges.push((attr_sb, toks[end_bound - 1].end_byte));
+                    }
+                    active_prefix = mod_qual;
+                    idx = after_path + 1;
+                    continue;
+                }
+            }
+        }
+
+        if cur.kind == MoveTokKind::Ident
+            && cur.text == "script"
+            && idx + 1 < end_bound
+            && toks[idx + 1].text == "{"
+        {
+            if let Some(close_br) = find_move_matching_delim(toks, idx + 1, end_bound, "{", "}") {
+                scan_move_decl_range(
+                    toks,
+                    idx + 2,
+                    close_br,
+                    lines,
+                    &active_prefix,
+                    items,
+                    test_ranges,
+                );
+                idx = close_br + 1;
+                continue;
+            }
+        }
+
+        if cur.kind == MoveTokKind::Ident && cur.text == "spec" {
+            let (s_line, attr_sb, is_test_spec) =
+                attr_info.unwrap_or((cur.line, cur.start_byte, false));
+            let indent = line_indent(lines, s_line.saturating_sub(1));
+            let spec_short = if idx + 1 < end_bound && toks[idx + 1].kind == MoveTokKind::Ident {
+                let kw1 = toks[idx + 1].text.as_str();
+                if matches!(kw1, "schema" | "fun" | "struct")
+                    && idx + 2 < end_bound
+                    && is_move_any_ident(&toks[idx + 2])
+                {
+                    format!("spec_{}", toks[idx + 2].text)
+                } else if kw1 == "module" {
+                    "spec_module".to_string()
+                } else {
+                    format!("spec_{kw1}")
+                }
+            } else {
+                format!("spec_L{s_line}")
+            };
+            let mut scan = idx + 1;
+            let mut end_tok_idx = idx;
+            while scan < end_bound {
+                if toks[scan].text == "{" {
+                    let close_br = find_move_matching_delim(toks, scan, end_bound, "{", "}")
+                        .unwrap_or(end_bound - 1);
+                    end_tok_idx = close_br;
+                    scan = close_br + 1;
+                    break;
+                }
+                if toks[scan].text == ";" {
+                    end_tok_idx = scan;
+                    scan += 1;
+                    break;
+                }
+                scan += 1;
+            }
+            items.push(SymbolSpan {
+                qual: make_qual(&active_prefix, &spec_short),
+                short: spec_short,
+                kind: "spec".to_string(),
+                start_line: s_line,
+                end_line: toks[end_tok_idx].end_line,
+                indent_col: indent,
+            });
+            if is_test_spec {
+                test_ranges.push((attr_sb, toks[end_tok_idx].end_byte));
+            }
+            idx = scan.max(idx + 1);
+            continue;
+        }
+
+        let (kw_idx, is_macro) = consume_move_decl_modifiers(toks, idx, end_bound);
+        if kw_idx < end_bound && toks[kw_idx].kind == MoveTokKind::Ident {
+            let kw = toks[kw_idx].text.as_str();
+
+            if matches!(kw, "use" | "friend") {
+                let mut scan = kw_idx + 1;
+                let mut end_tok = kw_idx;
+                while scan < end_bound {
+                    if toks[scan].text == "{" {
+                        if let Some(cb) = find_move_matching_delim(toks, scan, end_bound, "{", "}")
+                        {
+                            scan = cb + 1;
+                            continue;
+                        }
+                    }
+                    if toks[scan].text == ";" {
+                        end_tok = scan;
+                        scan += 1;
+                        break;
+                    }
+                    scan += 1;
+                }
+                if let Some((_, attr_sb, true)) = attr_info {
+                    test_ranges.push((attr_sb, toks[end_tok].end_byte));
+                }
+                idx = scan.max(idx + 1);
+                continue;
+            }
+
+            if kw == "fun" {
+                if let Some(name_tok) = toks.get(kw_idx + 1).filter(|t| is_move_any_ident(t)) {
+                    let fn_name = name_tok.text.clone();
+                    let (s_line, attr_sb, is_test_fn) =
+                        attr_info.unwrap_or((cur.line, cur.start_byte, false));
+                    let indent = line_indent(lines, s_line.saturating_sub(1));
+                    let mut scan = kw_idx + 2;
+                    let mut end_tok = kw_idx + 1;
+                    while scan < end_bound {
+                        if toks[scan].text == "(" {
+                            if let Some(cp) =
+                                find_move_matching_delim(toks, scan, end_bound, "(", ")")
+                            {
+                                end_tok = cp;
+                                scan = cp + 1;
+                                continue;
+                            }
+                        }
+                        if toks[scan].text == "{" {
+                            let cb = find_move_matching_delim(toks, scan, end_bound, "{", "}")
+                                .unwrap_or(end_bound - 1);
+                            end_tok = cb;
+                            scan = cb + 1;
+                            break;
+                        }
+                        if toks[scan].text == ";" {
+                            end_tok = scan;
+                            scan += 1;
+                            break;
+                        }
+                        scan += 1;
+                    }
+                    items.push(SymbolSpan {
+                        qual: make_qual(&active_prefix, &fn_name),
+                        short: fn_name,
+                        kind: if is_macro { "macro" } else { "fn" }.to_string(),
+                        start_line: s_line,
+                        end_line: toks[end_tok].end_line,
+                        indent_col: indent,
+                    });
+                    if is_test_fn {
+                        test_ranges.push((attr_sb, toks[end_tok].end_byte));
+                    }
+                    idx = scan.max(idx + 1);
+                    continue;
+                }
+            }
+
+            if matches!(kw, "struct" | "enum") {
+                if let Some(name_tok) = toks.get(kw_idx + 1).filter(|t| is_move_any_ident(t)) {
+                    let t_name = name_tok.text.clone();
+                    let (s_line, attr_sb, is_test_ty) =
+                        attr_info.unwrap_or((cur.line, cur.start_byte, false));
+                    let indent = line_indent(lines, s_line.saturating_sub(1));
+                    let mut scan = kw_idx + 2;
+                    let mut end_tok = kw_idx + 1;
+                    while scan < end_bound {
+                        if toks[scan].text == "(" {
+                            let cp = find_move_matching_delim(toks, scan, end_bound, "(", ")")
+                                .unwrap_or(end_bound - 1);
+                            end_tok = cp;
+                            scan = cp + 1;
+                            while scan < end_bound {
+                                if toks[scan].text == ";" {
+                                    end_tok = scan;
+                                    scan += 1;
+                                    break;
+                                }
+                                if toks[scan].text == "{" {
+                                    break;
+                                }
+                                scan += 1;
+                            }
+                            break;
+                        }
+                        if toks[scan].text == "{" {
+                            let cb = find_move_matching_delim(toks, scan, end_bound, "{", "}")
+                                .unwrap_or(end_bound - 1);
+                            end_tok = cb;
+                            scan = cb + 1;
+                            if scan < end_bound && toks[scan].text == "has" {
+                                while scan < end_bound {
+                                    if toks[scan].text == ";" {
+                                        end_tok = scan;
+                                        scan += 1;
+                                        break;
+                                    }
+                                    scan += 1;
+                                }
+                            }
+                            break;
+                        }
+                        if toks[scan].text == ";" {
+                            end_tok = scan;
+                            scan += 1;
+                            break;
+                        }
+                        scan += 1;
+                    }
+                    items.push(SymbolSpan {
+                        qual: make_qual(&active_prefix, &t_name),
+                        short: t_name,
+                        kind: kw.to_string(),
+                        start_line: s_line,
+                        end_line: toks[end_tok].end_line,
+                        indent_col: indent,
+                    });
+                    if is_test_ty {
+                        test_ranges.push((attr_sb, toks[end_tok].end_byte));
+                    }
+                    idx = scan.max(idx + 1);
+                    continue;
+                }
+            }
+
+            if kw == "const" {
+                if let Some(name_tok) = toks.get(kw_idx + 1).filter(|t| is_move_any_ident(t)) {
+                    let c_name = name_tok.text.clone();
+                    let (s_line, attr_sb, is_test_const) =
+                        attr_info.unwrap_or((cur.line, cur.start_byte, false));
+                    let indent = line_indent(lines, s_line.saturating_sub(1));
+                    let mut scan = kw_idx + 2;
+                    let mut end_tok = kw_idx + 1;
+                    while scan < end_bound {
+                        if matches!(toks[scan].text.as_str(), "(" | "[" | "{") {
+                            let close_s = match toks[scan].text.as_str() {
+                                "(" => ")",
+                                "[" => "]",
+                                _ => "}",
+                            };
+                            if let Some(cd) = find_move_matching_delim(
+                                toks,
+                                scan,
+                                end_bound,
+                                &toks[scan].text,
+                                close_s,
+                            ) {
+                                end_tok = cd;
+                                scan = cd + 1;
+                                continue;
+                            }
+                        }
+                        if toks[scan].text == ";" {
+                            end_tok = scan;
+                            scan += 1;
+                            break;
+                        }
+                        scan += 1;
+                    }
+                    items.push(SymbolSpan {
+                        qual: make_qual(&active_prefix, &c_name),
+                        short: c_name,
+                        kind: "const".to_string(),
+                        start_line: s_line,
+                        end_line: toks[end_tok].end_line,
+                        indent_col: indent,
+                    });
+                    if is_test_const {
+                        test_ranges.push((attr_sb, toks[end_tok].end_byte));
+                    }
+                    idx = scan.max(idx + 1);
+                    continue;
+                }
+            }
+        }
+
+        if cur.text == "{" {
+            if let Some(cb) = find_move_matching_delim(toks, idx, end_bound, "{", "}") {
+                idx = cb + 1;
+                continue;
+            }
+        }
+        idx += 1;
+    }
+}
+
+fn scan_move_symbols(source: &str) -> Vec<SymbolSpan> {
+    let (toks, _, _) = lex_move_source(source);
+    let lines: Vec<&str> = source.lines().collect();
+    let mut items = Vec::new();
+    let mut unused_tests = Vec::new();
+    scan_move_decl_range(
+        &toks,
+        0,
+        toks.len(),
+        &lines,
+        "",
+        &mut items,
+        &mut unused_tests,
+    );
+    items
+}
+
+fn collect_move_non_code_ranges(source: &str) -> Vec<(usize, usize)> {
+    let (_, ranges, _) = lex_move_source(source);
+    ranges
+}
+
+fn collect_move_test_block_ranges(source: &str) -> Vec<(usize, usize)> {
+    let (toks, _, _) = lex_move_source(source);
+    let lines: Vec<&str> = source.lines().collect();
+    let mut unused_items = Vec::new();
+    let mut test_ranges = Vec::new();
+    scan_move_decl_range(
+        &toks,
+        0,
+        toks.len(),
+        &lines,
+        "",
+        &mut unused_items,
+        &mut test_ranges,
+    );
+    merge_byte_ranges(test_ranges)
+}
+
+pub(crate) fn collect_move_renameable_ident_spans(
+    source: &str,
+    old_name: &str,
+) -> Vec<(usize, usize, usize)> {
+    const MOVE_KEYWORDS: &[&str] = &[
+        "abort", "acquires", "address", "as", "break", "const", "continue", "else", "entry",
+        "enum", "false", "for", "friend", "fun", "has", "if", "let", "loop", "macro", "match",
+        "module", "move", "mut", "native", "phantom", "public", "return", "script", "spec",
+        "struct", "true", "type", "use", "while", "Self",
+    ];
+    if MOVE_KEYWORDS.contains(&old_name) {
+        return Vec::new();
+    }
+    let (toks, _, _) = lex_move_source(source);
+    let mut out = Vec::new();
+    let mut in_has_abilities = false;
+    for (idx, tok) in toks.iter().enumerate() {
+        if tok.kind == MoveTokKind::Ident && tok.text == "has" {
+            let next_is_ability = toks.get(idx + 1).is_some_and(|n| {
+                n.kind == MoveTokKind::Ident
+                    && matches!(n.text.as_str(), "key" | "store" | "copy" | "drop")
+            });
+            if next_is_ability {
+                in_has_abilities = true;
+                continue;
+            }
+        }
+        if in_has_abilities {
+            if matches!(tok.text.as_str(), "," | "+") {
+                continue;
+            }
+            if tok.kind == MoveTokKind::Ident
+                && matches!(tok.text.as_str(), "key" | "store" | "copy" | "drop")
+            {
+                continue;
+            }
+            in_has_abilities = false;
+        }
+        match tok.kind {
+            MoveTokKind::Ident if tok.text == old_name => {
+                out.push((tok.start_byte, tok.end_byte, tok.line));
+            }
+            MoveTokKind::BacktickIdent if tok.text == old_name => {
+                out.push((tok.start_byte + 1, tok.end_byte - 1, tok.line));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 fn merge_byte_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     if ranges.is_empty() {
         return ranges;
@@ -2915,11 +4459,14 @@ fn merge_byte_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
 }
 
 /// Returns sorted, non-overlapping UTF-8 byte ranges for comments and string literals
-/// across Python, Vyper, TypeScript/TSX, JavaScript, Go, Rust, C, C++, and Solidity.
+/// across Python, Vyper, Move, TypeScript/TSX, JavaScript, Go, Rust, C, C++, and Solidity.
 pub fn collect_non_code_ranges(source: &str, ext: &str) -> Vec<(usize, usize)> {
     let ext_l = ext.trim_start_matches('.').to_ascii_lowercase();
     if is_vyper_ext(&ext_l) {
         return collect_vyper_non_code_ranges(source);
+    }
+    if is_move_ext(&ext_l) {
+        return collect_move_non_code_ranges(source);
     }
     let Some(tree) = parse_source_tree(source, &ext_l) else {
         return Vec::new();
@@ -2965,6 +4512,9 @@ pub fn collect_test_block_ranges(source: &str, ext: &str) -> Vec<(usize, usize)>
     let ext_low = ext.trim_start_matches('.').to_ascii_lowercase();
     if is_vyper_ext(&ext_low) {
         return collect_vyper_test_block_ranges(source);
+    }
+    if is_move_ext(&ext_low) {
+        return collect_move_test_block_ranges(source);
     }
     let Some(lang) = language_for_ext(&ext_low) else {
         return Vec::new();
@@ -3945,5 +5495,198 @@ TEST_F(TowerTest, VerifiesDepth) {
             verify_syntax(unclosed, "cpp").is_err(),
             "unclosed __has_include( must fail verify_syntax"
         );
+    }
+
+    #[test]
+    fn scans_sui_move_2024_and_aptos_move_symbols_nested_comments_syntax_and_non_code() {
+        let sui_move = r#"/* Outer header comment
+   /* Nested Move block comment containing fake syntax:
+      module fake::bad { fun ghost() { "unclosed quote
+   */
+   still inside outer comment */
+module fluid_sui::vault;
+
+use sui::coin::{Self, Coin};
+use sui::balance::Balance;
+public use fun vault_tvl as Vault.tvl;
+
+const EZeroAmount: u64 = 1001;
+const POOL_TAG: vector<u8> = b"fluid_v1_\"tag\"";
+const MAGIC_HEX: vector<u8> = x"deadbeef01";
+
+public struct AdminCap has key, store {
+    id: UID,
+}
+
+public struct Vault<phantom CoinType> has key, store {
+    id: UID,
+    reserve: Balance<CoinType>,
+}
+
+public struct FlashReceipt {
+    repay_amount: u64,
+}
+
+public enum VaultMode has copy, drop, store {
+    Live,
+    Paused { reason: u8 },
+}
+
+public macro fun ensure_positive($val: u64, $err: u64) {
+    assert!($val > 0, $err);
+}
+
+#[allow(lint(self_transfer))]
+public entry fun deposit<CoinType>(
+    vault: &mut Vault<CoinType>,
+    payment: Coin<CoinType>,
+    ctx: &mut TxContext,
+) {
+    let amt = coin::value(&payment);
+    ensure_positive!(amt, EZeroAmount);
+    'search: loop {
+        if (amt > 0) {
+            break 'search;
+        };
+    };
+    let _ = ctx;
+}
+
+public(package) fun vault_tvl<CoinType>(vault: &Vault<CoinType>): u64 {
+    balance::value(&vault.reserve)
+}
+
+native public fun verify_groth16(vk: &vector<u8>, proof: &vector<u8>): bool;
+
+spec deposit {
+    aborts_if false;
+}
+
+#[test]
+#[expected_failure(abort_code = EZeroAmount)]
+fun test_zero_deposit_aborts() {
+    abort EZeroAmount
+}
+"#;
+
+        assert!(
+            verify_syntax(sui_move, "move").is_ok(),
+            "valid Sui Move 2024 must pass verify_syntax: {:?}",
+            verify_syntax(sui_move, "move")
+        );
+
+        let syms = scan_symbols(sui_move, "move");
+        let quals: Vec<&str> = syms.iter().map(|s| s.qual.as_str()).collect();
+        for expected in [
+            "fluid_sui::vault",
+            "fluid_sui::vault::EZeroAmount",
+            "fluid_sui::vault::POOL_TAG",
+            "fluid_sui::vault::MAGIC_HEX",
+            "fluid_sui::vault::AdminCap",
+            "fluid_sui::vault::Vault",
+            "fluid_sui::vault::FlashReceipt",
+            "fluid_sui::vault::VaultMode",
+            "fluid_sui::vault::ensure_positive",
+            "fluid_sui::vault::deposit",
+            "fluid_sui::vault::vault_tvl",
+            "fluid_sui::vault::verify_groth16",
+            "fluid_sui::vault::spec_deposit",
+            "fluid_sui::vault::test_zero_deposit_aborts",
+        ] {
+            assert!(
+                quals.contains(&expected),
+                "missing expected Move symbol `{expected}` in {syms:?}"
+            );
+        }
+        assert_eq!(
+            syms.iter().filter(|s| s.short == "vault_tvl").count(),
+            1,
+            "`use fun` alias must not duplicate function symbol: {syms:?}"
+        );
+
+        let dep_span = find_symbol_span(sui_move, "move", "deposit").expect("resolve bare deposit");
+        assert_eq!(dep_span.kind, "fn");
+        let lines: Vec<&str> = sui_move.lines().collect();
+        assert!(
+            lines[dep_span.start_line - 1]
+                .trim_start()
+                .starts_with("#[allow"),
+            "deposit start_line must include #[allow(...)]: got `{}`",
+            lines[dep_span.start_line - 1]
+        );
+        assert_eq!(
+            find_symbol_span(sui_move, "move", "vault::deposit")
+                .unwrap()
+                .start_line,
+            dep_span.start_line
+        );
+        assert_eq!(
+            find_symbol_span(sui_move, "move", "vault.deposit")
+                .unwrap()
+                .start_line,
+            dep_span.start_line
+        );
+        assert_eq!(
+            find_symbol_span(sui_move, "move", "spec deposit")
+                .unwrap()
+                .kind,
+            "spec"
+        );
+        assert_eq!(
+            find_symbol_span(sui_move, "move", "ensure_positive!")
+                .unwrap()
+                .kind,
+            "macro"
+        );
+
+        let non_code = collect_non_code_ranges(sui_move, "move");
+        let fake_off = sui_move.find("module fake::bad").unwrap();
+        let bstr_off = sui_move.find("fluid_v1_").unwrap();
+        let xstr_off = sui_move.find("deadbeef01").unwrap();
+        let code_off = sui_move.find("coin::value").unwrap();
+        assert!(range_is_covered(&non_code, fake_off, fake_off + 16));
+        assert!(range_is_covered(&non_code, bstr_off, bstr_off + 8));
+        assert!(range_is_covered(&non_code, xstr_off, xstr_off + 10));
+        assert!(!range_is_covered(&non_code, code_off, code_off + 11));
+
+        let test_ranges = collect_test_block_ranges(sui_move, "move");
+        let test_fn_off = sui_move.find("fun test_zero_deposit_aborts").unwrap();
+        assert!(range_is_covered(
+            &test_ranges,
+            test_fn_off,
+            test_fn_off + 20
+        ));
+        assert!(!range_is_covered(&test_ranges, code_off, code_off + 11));
+
+        let aptos_move = r#"address 0x1 {
+    module pool {
+        friend 0x1::router;
+        struct LiquidityPool has key { value: u64 }
+        public(friend) fun withdraw(acc: &signer, amt: u64): u64 acquires LiquidityPool {
+            let p = borrow_global_mut<LiquidityPool>(@0x1);
+            p.value = p.value - amt;
+            amt
+        }
+    }
+}
+"#;
+        assert!(verify_syntax(aptos_move, "move").is_ok());
+        let aptos_syms = scan_symbols(aptos_move, "move");
+        assert!(aptos_syms
+            .iter()
+            .any(|s| s.qual == "0x1::pool" && s.kind == "module"));
+        assert!(aptos_syms
+            .iter()
+            .any(|s| s.qual == "0x1::pool::withdraw" && s.kind == "fn"));
+
+        assert!(verify_syntax("/* outer /* inner */ missing second close", "move").is_err());
+        assert!(
+            verify_syntax("module a::b;\nconst X: vector<u8> = b\"unclosed;\n", "move").is_err()
+        );
+        assert!(verify_syntax(
+            "module a::b {\n    public fun broken(x: u64 {\n    }\n}\n",
+            "move"
+        )
+        .is_err());
     }
 }

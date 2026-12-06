@@ -79,6 +79,7 @@ const ENTRYPOINT_NAMES: &[&str] = &[
     "go.mod",
     "foundry.toml",
     "moccasin.toml",
+    "Move.toml",
     "ape-config.yaml",
     "hardhat.config.ts",
     "hardhat.config.js",
@@ -1486,6 +1487,85 @@ fn extract_vy_ast(text: &str, stem: &str, is_vyi: bool) -> (Vec<String>, Vec<Str
     (symbols, imports)
 }
 
+fn extract_move_ast(text: &str, stem: &str) -> (Vec<String>, Vec<String>) {
+    let clean = deps::strip_move_comments_and_strings(text);
+    let mod_name = deps::extract_declared_move_module(&clean)
+        .map(|(a, m)| format!("{a}::{m}"))
+        .unwrap_or_else(|| stem.to_string());
+    let mut imports = Vec::new();
+    for (pkg, m, _) in deps::parse_move_use_and_friend_specs(&clean) {
+        let spec = format!("{pkg}::{m}");
+        if !imports.iter().any(|x| x == &spec) {
+            imports.push(spec);
+        }
+    }
+
+    let mut parser = TsParser::new();
+    let _ = parser.set_language(&tree_sitter_rust::LANGUAGE.into());
+    let shadow = changes::normalize_move_for_ts(text);
+    let mut fns = Vec::new();
+    let mut sub_syms = Vec::new();
+    if let Some(tree) = parser.parse(shadow.as_ref(), None) {
+        let src = text.as_bytes();
+        let mut stack = vec![tree.root_node()];
+        while let Some(node) = stack.pop() {
+            match node.kind() {
+                "function_item" => {
+                    if let Some(nn) = node.child_by_field_name("name") {
+                        let fnm = node_text(nn, src).trim().trim_matches('`');
+                        if !fnm.is_empty() && !fnm.starts_with("test_") && fns.len() < 6 {
+                            fns.push(fnm.to_string());
+                        }
+                    }
+                    continue;
+                }
+                "struct_item" if sub_syms.len() < 6 => {
+                    if let Some(nn) = node.child_by_field_name("name") {
+                        let snm = node_text(nn, src).trim();
+                        if !snm.is_empty() {
+                            sub_syms.push(format!("struct {snm}"));
+                        }
+                    }
+                    continue;
+                }
+                "enum_item" if sub_syms.len() < 6 => {
+                    if let Some(nn) = node.child_by_field_name("name") {
+                        let enm = node_text(nn, src).trim();
+                        if !enm.is_empty() {
+                            sub_syms.push(format!("enum {enm}"));
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            let mut cur = node.walk();
+            let children: Vec<_> = node.children(&mut cur).collect();
+            for ch in children.into_iter().rev() {
+                stack.push(ch);
+            }
+        }
+    }
+
+    let mut symbols = Vec::new();
+    if !mod_name.is_empty() && (!fns.is_empty() || !sub_syms.is_empty()) {
+        let fn_take = fns.len().min(4);
+        let fn_str = if fn_take == 0 {
+            String::new()
+        } else {
+            format!("({})", fns[..fn_take].join(","))
+        };
+        symbols.push(format!("move {mod_name}{fn_str}"));
+    }
+    for s in sub_syms {
+        if symbols.len() >= 8 {
+            break;
+        }
+        symbols.push(s);
+    }
+    (symbols, imports)
+}
+
 fn detect_git_dirty_paths(root: &Path) -> HashSet<String> {
     if !root.join(".git").exists() {
         return HashSet::new();
@@ -1658,6 +1738,7 @@ pub fn scan_workspace(root: &Path, focus: &str, max_files: usize, stale_days: u6
                 | "sol"
                 | "vy"
                 | "vyi"
+                | "move"
         ) && !fname.ends_with(".d.ts");
 
         if is_code {
@@ -1673,6 +1754,7 @@ pub fn scan_workspace(root: &Path, focus: &str, max_files: usize, stale_days: u6
                 "rs" => extract_rs_ast(&txt),
                 "sol" => extract_sol_ast(&txt),
                 "vy" | "vyi" => extract_vy_ast(&txt, stem_s, ext == "vyi"),
+                "move" => extract_move_ast(&txt, stem_s),
                 "c" | "h" => extract_c_ast(&txt, ext == "h"),
                 "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" | "tpp" => {
                     extract_cpp_ast(&txt)
@@ -1943,6 +2025,31 @@ pub fn scan_workspace(root: &Path, focus: &str, max_files: usize, stale_days: u6
                         if let Ok(canon_v) = fs::canonicalize(&cand) {
                             if let Ok(rel_v) = canon_v.strip_prefix(&root_canon) {
                                 let rs = rel_v.to_string_lossy().replace('\\', "/");
+                                if known_rel.contains(&rs) {
+                                    matched_rel = rs;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if ext == "move" {
+                let mod_nm = imp.rsplit("::").next().unwrap_or(&imp).trim();
+                if !mod_nm.is_empty()
+                    && !mod_nm.contains('/')
+                    && !mod_nm.contains('\\')
+                    && !mod_nm.contains("..")
+                {
+                    let fname_mv = format!("{mod_nm}.move");
+                    let cands = [
+                        src_dir.join(&fname_mv),
+                        root_canon.join("sources").join(&fname_mv),
+                        root_canon.join(&fname_mv),
+                    ];
+                    for cand in cands {
+                        if let Ok(canon_m) = fs::canonicalize(&cand) {
+                            if let Ok(rel_m) = canon_m.strip_prefix(&root_canon) {
+                                let rs = rel_m.to_string_lossy().replace('\\', "/");
                                 if known_rel.contains(&rs) {
                                     matched_rel = rs;
                                     break;
@@ -3201,6 +3308,100 @@ def ping() -> bool:
             tr.reachability_paths
         );
         assert_eq!(tr.reachability_paths[0].sink, "system");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atlas_sui_move_map_deps_impact_locate_and_trace() {
+        let dir = std::env::temp_dir().join(format!("ap_atlas_sui_move_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sources")).unwrap();
+        fs::write(
+            dir.join("Move.toml"),
+            "[package]\nname = \"fluid_sui\"\nedition = \"2024.beta\"\n[addresses]\nfluid = \"0x0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("sources/math.move"),
+            "module fluid::math;\npublic fun calc_payout(amount: u64): u64 { amount * 99 / 100 }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("sources/vault.move"),
+            r#"module fluid::vault;
+
+use fluid::math;
+use sui::transfer;
+
+public struct Vault has key, store { id: UID }
+
+public entry fun settle_withdraw(coin: Coin<SUI>, user: address) {
+    let _net = math::calc_payout(1000);
+    dispatch_payout(coin, user);
+}
+
+fun dispatch_payout(coin: Coin<SUI>, user: address) {
+    transfer::public_transfer(coin, user);
+}
+"#,
+        )
+        .unwrap();
+
+        // 1. Atlas Map indexes `Move.toml` entrypoint + `.move` symbols + inbound hub_refs
+        let atlas = scan_workspace(&dir, "", 20, 90);
+        assert!(atlas.entrypoints.iter().any(|e| e == "Move.toml"));
+        let math_rec = atlas
+            .top_code
+            .iter()
+            .find(|r| r.path == "sources/math.move")
+            .expect("math.move indexed");
+        assert!(
+            math_rec.hub_refs >= 1,
+            "expected hub_refs on math.move: {math_rec:?}"
+        );
+        let vault_rec = atlas
+            .top_code
+            .iter()
+            .find(|r| r.path == "sources/vault.move")
+            .expect("vault.move indexed");
+        assert!(
+            vault_rec
+                .symbols
+                .iter()
+                .any(|s| s.starts_with("move fluid::vault(")),
+            "expected Move module summary on vault.move: {:?}",
+            vault_rec.symbols
+        );
+
+        // 2. Impact finds `calc_payout` definition in `math.move` and caller in `vault.move`
+        let imp =
+            impact::analyze_symbol_impact(&dir, &["calc_payout".to_string()], crate::SKIP_DIRS);
+        assert!(imp
+            .definitions
+            .iter()
+            .any(|s| s.file == "sources/math.move"));
+        assert!(imp
+            .callers_and_refs
+            .iter()
+            .any(|s| s.file == "sources/vault.move"));
+
+        // 3. Locate ranks `settle_withdraw` / `dispatch_payout` in `sources/vault.move`
+        let loc = locate::locate_faults(&dir, "settle_withdraw public_transfer", 5);
+        assert!(loc.hits.iter().any(|u| u.file == "sources/vault.move"));
+
+        // 4. Trace follows `settle_withdraw -> dispatch_payout -> public_transfer`
+        let tr = trace::trace_symbol_chain_to(
+            &dir,
+            "settle_withdraw",
+            Some("public_transfer"),
+            false,
+            4,
+        );
+        assert!(
+            !tr.reachability_paths.is_empty(),
+            "expected Move reachability path to public_transfer: {tr:?}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

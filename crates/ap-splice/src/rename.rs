@@ -1,4 +1,7 @@
-use crate::ast::{language_for_ext, parse_source_tree, verify_syntax};
+use crate::ast::{
+    collect_move_renameable_ident_spans, is_move_ext, language_for_ext, parse_source_tree,
+    verify_syntax,
+};
 use crate::check::{collect_check_payload, TestRunResult};
 use crate::{
     decode_source_bytes_with_encoding, encode_source_bytes, purge_stale_pyc, write_file_atomic,
@@ -218,11 +221,21 @@ pub fn rename_symbol_workspace(
             continue;
         }
 
-        let Some(tree) = parse_source_tree(&clean_lf, &ext) else {
-            continue;
+        let mut spans: Vec<(usize, usize, usize)> = if is_move_ext(&ext) {
+            collect_move_renameable_ident_spans(&clean_lf, old_name)
+        } else {
+            let Some(tree) = parse_source_tree(&clean_lf, &ext) else {
+                continue;
+            };
+            let mut ts_spans = Vec::new();
+            collect_ident_spans(
+                tree.root_node(),
+                clean_lf.as_bytes(),
+                old_name,
+                &mut ts_spans,
+            );
+            ts_spans
         };
-        let mut spans: Vec<(usize, usize, usize)> = Vec::new();
-        collect_ident_spans(tree.root_node(), clean_lf.as_bytes(), old_name, &mut spans);
         if spans.is_empty() {
             continue;
         }

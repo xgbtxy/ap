@@ -62,6 +62,12 @@ pub(crate) const NOTABLE_SINKS: &[&str] = &[
     "create_copy_of",
     "create_from_blueprint",
     "raw_create",
+    "public_transfer",
+    "public_share_object",
+    "authorize_upgrade",
+    "commit_upgrade",
+    "invoke_signed",
+    "transfer_checked",
 ];
 
 fn is_false(b: &bool) -> bool {
@@ -195,7 +201,7 @@ fn parser_for_ext(ext: &str) -> Option<Parser> {
         "tsx" => tree_sitter_typescript::LANGUAGE_TSX.into(),
         "js" | "jsx" | "mjs" | "cjs" => tree_sitter_javascript::LANGUAGE.into(),
         "go" => tree_sitter_go::LANGUAGE.into(),
-        "rs" => tree_sitter_rust::LANGUAGE.into(),
+        "rs" | "move" => tree_sitter_rust::LANGUAGE.into(),
         "sol" => tree_sitter_solidity::LANGUAGE.into(),
         "c" | "h" => tree_sitter_c::LANGUAGE.into(),
         "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" | "tpp" => {
