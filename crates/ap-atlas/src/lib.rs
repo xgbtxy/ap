@@ -854,10 +854,11 @@ fn extract_sol_ast(text: &str) -> (Vec<String>, Vec<String>) {
                             }
                             "fallback_receive_definition" => {
                                 let mut fc = sub.walk();
-                                let is_recv = sub
-                                    .children(&mut fc)
-                                    .any(|c| c.kind() == "receive" || node_text(c, src) == "receive");
-                                members.push(if is_recv { "receive" } else { "fallback" }.to_string());
+                                let is_recv = sub.children(&mut fc).any(|c| {
+                                    c.kind() == "receive" || node_text(c, src) == "receive"
+                                });
+                                members
+                                    .push(if is_recv { "receive" } else { "fallback" }.to_string());
                             }
                             _ => {}
                         }
@@ -2038,12 +2039,17 @@ contract ERC4626VaultTest {
             .iter()
             .map(|h| h.file.as_str())
             .collect();
-        assert!(out_files.contains(&"src/interfaces/IERC4626.sol"), "{out_files:?}");
+        assert!(
+            out_files.contains(&"src/interfaces/IERC4626.sol"),
+            "{out_files:?}"
+        );
         assert!(
             out_files.contains(&"src/libraries/VaultMath.sol"),
             "{out_files:?}"
         );
-        assert!(deps_rep.exported_symbols.contains(&"ERC4626Vault".to_string()));
+        assert!(deps_rep
+            .exported_symbols
+            .contains(&"ERC4626Vault".to_string()));
 
         // 3. Impact: definitions, enclosing `ERC4626Vault.previewDeposit`, and `.t.sol` test_refs separation
         let imp = impact::analyze_symbol_impact(
@@ -2072,14 +2078,8 @@ contract ERC4626VaultTest {
         assert_eq!(loc.hits[0].symbol, "deposit");
 
         // 5. Trace & Variants: multi-hop call chain + PARAM_TAINTED delegatecall & guard asymmetry
-        let tr = trace::trace_symbol_chain_to_opts(
-            &dir,
-            "deposit",
-            Some("mulDivDown"),
-            false,
-            true,
-            4,
-        );
+        let tr =
+            trace::trace_symbol_chain_to_opts(&dir, "deposit", Some("mulDivDown"), false, true, 4);
         assert!(
             !tr.reachability_paths.is_empty(),
             "expected deposit -> previewDeposit -> mulDivDown path: {tr:?}"
@@ -2087,13 +2087,8 @@ contract ERC4626VaultTest {
         assert_eq!(tr.reachability_paths[0].hops.len(), 2);
         assert_eq!(tr.reachability_paths[0].hops[0].arg_taint, "PARAM_TAINTED");
 
-        let var_rep = variants::analyze_variants_with_opts(
-            &dir,
-            Some("delegatecall"),
-            None,
-            None,
-            true,
-        );
+        let var_rep =
+            variants::analyze_variants_with_opts(&dir, Some("delegatecall"), None, None, true);
         assert_eq!(var_rep.total_siblings, 2, "{var_rep:?}");
         assert_eq!(var_rep.guarded_before_count, 1);
         assert_eq!(var_rep.unguarded_count, 1);

@@ -250,8 +250,12 @@ pub fn build_suggested_test_cmds(
         push_unique(&mut cmds, format!("go test {pkg}"));
     }
     if root.join("foundry.toml").is_file()
-        && (all_paths.iter().any(|p| p.to_ascii_lowercase().ends_with(".sol"))
-            || files.iter().any(|f| f.path.to_ascii_lowercase().ends_with(".sol")))
+        && (all_paths
+            .iter()
+            .any(|p| p.to_ascii_lowercase().ends_with(".sol"))
+            || files
+                .iter()
+                .any(|f| f.path.to_ascii_lowercase().ends_with(".sol")))
     {
         push_unique(&mut cmds, "forge test".to_string());
     }

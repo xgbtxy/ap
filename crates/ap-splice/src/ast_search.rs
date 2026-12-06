@@ -766,7 +766,14 @@ contract Vault {
             10,
         );
         assert_eq!(mhits.len(), 1, "{mhits:?}");
-        assert_eq!(mhits[0].captures.get("X").map(String::as_str), Some("assets"));
-        assert!(mhits[0].scope.contains("Vault.deposit"), "{}", mhits[0].scope);
+        assert_eq!(
+            mhits[0].captures.get("X").map(String::as_str),
+            Some("assets")
+        );
+        assert!(
+            mhits[0].scope.contains("Vault.deposit"),
+            "{}",
+            mhits[0].scope
+        );
     }
 }

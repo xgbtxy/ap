@@ -238,7 +238,9 @@ fn resolve_rust_mod(base_dir: &str, name: &str, known: &HashSet<String>) -> Opti
 fn load_solidity_remappings(root: &Path) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     let mut parse_entry = |raw: &str| {
-        let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'' || c == ',');
+        let trimmed = raw
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'' || c == ',');
         if let Some((lhs, rhs)) = trimmed.split_once('=') {
             // Strip optional context prefix (`ctx:prefix=target`)
             let key = lhs.rsplit_once(':').map(|(_, k)| k).unwrap_or(lhs).trim();
@@ -292,7 +294,15 @@ fn resolve_solidity_import(
     }
     for (prefix, target) in remappings {
         if let Some(rest) = spec.strip_prefix(prefix.as_str()) {
-            let joined = format!("{}{}", target.trim_end_matches('/'), if rest.is_empty() || rest.starts_with('/') { rest.to_string() } else { format!("/{rest}") });
+            let joined = format!(
+                "{}{}",
+                target.trim_end_matches('/'),
+                if rest.is_empty() || rest.starts_with('/') {
+                    rest.to_string()
+                } else {
+                    format!("/{rest}")
+                }
+            );
             if let Some(norm) = norm_rel_join("", &joined) {
                 if known.contains(&norm) {
                     return Some(norm);
@@ -522,8 +532,7 @@ fn collect_file_edges(
                         if child.kind() == "import_directive" {
                             if let Some(sn) = child.child_by_field_name("source") {
                                 if let Ok(raw_s) = sn.utf8_text(src) {
-                                    let spec =
-                                        raw_s.trim().trim_matches(|c| c == '"' || c == '\'');
+                                    let spec = raw_s.trim().trim_matches(|c| c == '"' || c == '\'');
                                     if !spec.is_empty() {
                                         if let Some(t) =
                                             resolve_solidity_import(dir, spec, known, &remappings)

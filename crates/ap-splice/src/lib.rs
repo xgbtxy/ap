@@ -1796,7 +1796,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ap_splice_sol_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("src")).unwrap();
-        fs::write(dir.join("foundry.toml"), "[profile.default]\nsrc = \"src\"\n").unwrap();
+        fs::write(
+            dir.join("foundry.toml"),
+            "[profile.default]\nsrc = \"src\"\n",
+        )
+        .unwrap();
 
         let vault_path = dir.join("src").join("Vault.sol");
         let sol = r#"// SPDX-License-Identifier: MIT
@@ -1868,7 +1872,10 @@ contract Vault is IVault {
             "new": "function deposit(uint256 assets, address receiver) external returns (uint256 shares) {\n    shares = previewDeposit(assets);\n    if (shares == 0 || receiver == address(0)) revert ZeroShares();\n    totalManaged += assets;\n}"
         }]);
         let good_rc = apply_spec_str(&dir, &good_spec.to_string(), false, "", false, true);
-        assert_eq!(good_rc, 0, "valid Solidity symbol replace failed: rc={good_rc}");
+        assert_eq!(
+            good_rc, 0,
+            "valid Solidity symbol replace failed: rc={good_rc}"
+        );
         let updated = fs::read_to_string(&vault_path).unwrap();
         assert!(updated.contains("if (shares == 0 || receiver == address(0)) revert ZeroShares();"));
 

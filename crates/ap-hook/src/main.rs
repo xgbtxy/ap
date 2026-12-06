@@ -498,13 +498,7 @@ fn render_pre_invocation(o: &PreInvocationOpts) -> serde_json::Value {
     let active =
         load_policy_from_path_fail_open(resolve_policy_path(o.policy.as_deref()).as_deref());
     let emit_metadata = o.emit_metadata_map || active.emit_metadata_map;
-    pre_invocation_output_with_options(
-        o.turn,
-        o.calls,
-        o.denies,
-        o.alert.as_deref(),
-        emit_metadata,
-    )
+    pre_invocation_output_with_options(o.turn, o.calls, o.denies, o.alert.as_deref(), emit_metadata)
 }
 
 fn main() {

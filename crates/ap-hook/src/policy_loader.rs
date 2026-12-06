@@ -543,7 +543,11 @@ mod tests {
 
         // Flat top-level alias -> true
         let p_flat = dir.join("flat.json");
-        fs::write(&p_flat, r#"{"schema_version": 1, "emit_metadata_map": true}"#).unwrap();
+        fs::write(
+            &p_flat,
+            r#"{"schema_version": 1, "emit_metadata_map": true}"#,
+        )
+        .unwrap();
         assert!(load_policy_from_path_fail_open(Some(&p_flat)).emit_metadata_map);
 
         let _ = fs::remove_dir_all(&dir);
