@@ -8,10 +8,12 @@
     <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-0ea5e9" alt="Platform" />
     <img src="https://img.shields.io/badge/dependencies-0%20(single%20Rust%20binary)-f59e0b" alt="Zero Dependencies" />
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b" alt="MIT License" /></a>
+    <a href="https://glama.ai/mcp/servers/xgbtxy/ap"><img src="https://glama.ai/mcp/servers/xgbtxy/ap/badges/score.svg" alt="ap MCP server on Glama" /></a>
   </p>
   <p>
     <strong>English</strong> · <a href="./README.zh-CN.md"><strong>简体中文</strong></a> · <a href="./CONTRIBUTING.md"><strong>Co-Maintain / Contribute</strong></a> · <a href="./docs/HANDBOOK.md">Core R&amp;D Philosophy</a> · <a href="https://github.com/xgbtxy/ap/releases/latest">Prebuilt Downloads</a>
   </p>
+  <img src="./assets/ap-demo.svg" width="640" alt="ap terminal demo: orient, splice, sieve" />
   <img src="./assets/hero-comparison.svg" width="100%" alt="Without ap vs With ap comparison" />
 </div>
 
@@ -23,6 +25,9 @@ No `Python`, no `Node`, no `Playwright`, no `Docker`, and **zero new commands to
 
 **Pinned & verifiable (recommended):**
 - **Official MCP Registry:** `io.github.xgbtxy/ap` ([search](https://registry.modelcontextprotocol.io/v0/servers?search=io.github.xgbtxy/ap)) — five cross-platform `.mcpb` bundles with SHA-256 pinned in `server.json`.
+- **Try & Inspect Online (Glama):** browse all 37 tools, check the quality score and test the server in the browser at [glama.ai/mcp/servers/xgbtxy/ap](https://glama.ai/mcp/servers/xgbtxy/ap) or with the [MCP Inspector](https://glama.ai/mcp/inspector).
+- **Scoop (Windows):** `scoop install https://raw.githubusercontent.com/xgbtxy/ap/main/packaging/scoop/ap.json`
+- **Homebrew (macOS/Linux):** `brew install --formula https://raw.githubusercontent.com/xgbtxy/ap/main/packaging/homebrew/ap.rb`
 - **Docker MCP:** `glama.json` + root `Dockerfile` (CI-verified stdio handshake, 37 tools):
   ```bash
   docker build -t ap-mcp . && docker run -i --rm -v "$PWD:/workspace:ro" ap-mcp

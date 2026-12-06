@@ -8,10 +8,12 @@
     <img src="https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-Windows%20%7C%20macOS%20%7C%20Linux-0ea5e9" alt="Platform" />
     <img src="https://img.shields.io/badge/%E8%BF%90%E8%A1%8C%E6%97%B6%E4%BE%9D%E8%B5%96-0%20(Rust%20%E5%8D%95%E6%96%87%E4%BB%B6)-f59e0b" alt="Zero Dependencies" />
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b" alt="MIT License" /></a>
+    <a href="https://glama.ai/mcp/servers/xgbtxy/ap"><img src="https://glama.ai/mcp/servers/xgbtxy/ap/badges/score.svg" alt="ap MCP server on Glama" /></a>
   </p>
   <p>
     <a href="./README.md"><strong>English</strong></a> · <strong>简体中文</strong> · <a href="./CONTRIBUTING.zh-CN.md"><strong>一起维护 / 贡献指南</strong></a> · <a href="./docs/HANDBOOK.zh-CN.md">核心研发理念</a> · <a href="https://github.com/xgbtxy/ap/releases/latest">安装包下载</a>
   </p>
+  <img src="./assets/ap-demo.svg" width="640" alt="ap terminal demo: orient, splice, sieve" />
   <img src="./assets/hero-comparison.zh-CN.svg" width="100%" alt="ap 如何顺着 AI 思考过程解决卡点并提效" />
 </div>
 
@@ -23,6 +25,9 @@
 
 **固定版本、可校验（推荐）：**
 - **官方 MCP Registry：** `io.github.xgbtxy/ap`（[搜索](https://registry.modelcontextprotocol.io/v0/servers?search=io.github.xgbtxy/ap)）—— 五平台 `.mcpb` 包，SHA-256 已固化在 `server.json`。
+- **在线试用与检视（Glama）：** 在 [glama.ai/mcp/servers/xgbtxy/ap](https://glama.ai/mcp/servers/xgbtxy/ap) 浏览全部 37 个工具、查看质量评分，或用 [MCP Inspector](https://glama.ai/mcp/inspector) 在线测试。
+- **Scoop（Windows）：** `scoop install https://raw.githubusercontent.com/xgbtxy/ap/main/packaging/scoop/ap.json`
+- **Homebrew（macOS/Linux）：** `brew install --formula https://raw.githubusercontent.com/xgbtxy/ap/main/packaging/homebrew/ap.rb`
 - **Docker MCP：** 根目录 `glama.json` + `Dockerfile`（CI 验证 stdio 握手，37 个工具）：
   ```bash
   docker build -t ap-mcp . && docker run -i --rm -v "$PWD:/workspace:ro" ap-mcp
