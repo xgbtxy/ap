@@ -1,12 +1,12 @@
 {
-  "version": "2.107.0",
+  "version": "2.108.0",
   "description": "ap: pure-Rust 38-tool MCP server (scoped 6-tool profiles) & CLI for AI coding agents (10-lang AST, CEI audit, SQLite recall, local ap usage, FTS5 sieve, headless CDP)",
   "homepage": "https://github.com/xgbtxy/ap",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/xgbtxy/ap/releases/download/v2.107.0/ap-x86_64-pc-windows-msvc.zip",
-      "hash": "f887bc0fc7607a1e69913b2005a6beeec94f98834792c4bcc90e2229770d15fd"
+      "url": "https://github.com/xgbtxy/ap/releases/download/v2.108.0/ap-x86_64-pc-windows-msvc.zip",
+      "hash": "73b2ac88196fa354df1f5bc824b435943e680d035c4e010dc08116a29051aaa6"
     }
   },
   "bin": "ap.exe",
