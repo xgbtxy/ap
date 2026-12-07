@@ -4,7 +4,11 @@
 //! (`--classify-error`), and safe shell command healer (`--heal-command`).
 
 use ap_hook::camel_ipi::{detect_camel_ipi, quarantine_advisory};
+use ap_hook::canonical_path_shield::expand_canonical_candidates;
 use ap_hook::command_healer::heal_command;
+use ap_hook::diagnostics::{
+    build_edit_heal_advisory, build_path_heal_advisory, build_read_cap_outline_advisory_with_policy,
+};
 use ap_hook::error_classifier::{classify_post_tool_error, is_benign_search_no_match};
 use ap_hook::file_lease::{
     check_and_acquire_file_lease, lease_file_path, load_lease_map, prune_expired_leases,
@@ -77,6 +81,27 @@ struct HealCommandOpts {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+struct DiagnoseReadCapOpts {
+    file: PathBuf,
+    cap_line: usize,
+    bytes: Option<u64>,
+    policy: Option<PathBuf>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DiagnosePathOpts {
+    file: PathBuf,
+    policy: Option<PathBuf>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DiagnoseEditOpts {
+    file: PathBuf,
+    target: Option<String>,
+    policy: Option<PathBuf>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 struct WalOpts {
     wal_dir: Option<PathBuf>,
     policy: Option<PathBuf>,
@@ -116,6 +141,9 @@ enum HookAction {
     ScanIpi(ScanIpiOpts),
     ClassifyError(ClassifyErrorOpts),
     HealCommand(HealCommandOpts),
+    DiagnoseReadCap(DiagnoseReadCapOpts),
+    DiagnosePath(DiagnosePathOpts),
+    DiagnoseEdit(DiagnoseEditOpts),
 }
 
 fn now_epoch_secs() -> u64 {
@@ -153,6 +181,9 @@ where
     let mut scan_ipi = false;
     let mut classify_error = false;
     let mut heal_cmd_mode = false;
+    let mut diag_mode: Option<&'static str> = None;
+    let mut cap_line: usize = 120;
+    let mut bytes_override: Option<u64> = None;
     let mut tool_name = String::new();
     let mut text_arg: Option<String> = None;
     let mut file_arg: Option<PathBuf> = None;
@@ -323,6 +354,33 @@ where
                 heal_cmd_mode = true;
                 i += 1;
             }
+            "--diagnose-read-cap" => {
+                diag_mode = Some("read_cap");
+                i += 1;
+            }
+            "--diagnose-path" => {
+                diag_mode = Some("path");
+                i += 1;
+            }
+            "--diagnose-edit" => {
+                diag_mode = Some("edit");
+                i += 1;
+            }
+            "--cap-line" => {
+                let raw = take_val(&items, i, "--cap-line")?;
+                cap_line = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --cap-line '{raw}'"))?;
+                i += 2;
+            }
+            "--bytes" => {
+                let raw = take_val(&items, i, "--bytes")?;
+                bytes_override = Some(
+                    raw.parse::<u64>()
+                        .map_err(|_| format!("invalid --bytes '{raw}'"))?,
+                );
+                i += 2;
+            }
             "--tool" => {
                 tool_name = take_val(&items, i, "--tool")?;
                 i += 2;
@@ -413,6 +471,34 @@ where
         let cmd = cmd_arg.ok_or_else(|| "missing required --cmd <command>".to_string())?;
         return Ok(HookAction::HealCommand(HealCommandOpts { cmd }));
     }
+    if let Some(mode) = diag_mode {
+        let file = file_arg
+            .or_else(|| {
+                if target_path.trim().is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(target_path.trim()))
+                }
+            })
+            .ok_or_else(|| format!("missing required --file <path> for --diagnose-{mode}"))?;
+        return Ok(match mode {
+            "read_cap" => HookAction::DiagnoseReadCap(DiagnoseReadCapOpts {
+                file,
+                cap_line,
+                bytes: bytes_override,
+                policy: policy_override,
+            }),
+            "path" => HookAction::DiagnosePath(DiagnosePathOpts {
+                file,
+                policy: policy_override,
+            }),
+            _ => HookAction::DiagnoseEdit(DiagnoseEditOpts {
+                file,
+                target: text_arg,
+                policy: policy_override,
+            }),
+        });
+    }
 
     if let Some(mode) = lease_mode {
         let sdir = state_dir.ok_or_else(|| "missing required --state-dir <dir>".to_string())?;
@@ -479,6 +565,9 @@ fn print_help() {
          \x20 ap-hook --scan-ipi [--tool <name>] [--text <str> | --file <path>] [--strict]\n\
          \x20 ap-hook --classify-error [--tool <name>] [--text <str>] [--cmd <str>] [--exit-code <N>]\n\
          \x20 ap-hook --heal-command --cmd <str>\n\
+         \x20 ap-hook --diagnose-read-cap --file <path> [--cap-line <N>] [--bytes <N>] [--policy <path>]\n\
+         \x20 ap-hook --diagnose-path --file <path> [--policy <path>]\n\
+         \x20 ap-hook --diagnose-edit --file <path> [--text <target>] [--policy <path>]   (or Target/Edits JSON on stdin)\n\
          \x20 ap-hook --wal-snapshot [--wal-dir <dir>]   (PreToolUse JSON on stdin)\n\
          \x20 ap-hook wal-list [--wal-dir <dir>]\n\
          \x20 ap-hook wal-restore <id> [--wal-dir <dir>]\n\
@@ -499,6 +588,16 @@ fn render_pre_invocation(o: &PreInvocationOpts) -> serde_json::Value {
         load_policy_from_path_fail_open(resolve_policy_path(o.policy.as_deref()).as_deref());
     let emit_metadata = o.emit_metadata_map || active.emit_metadata_map;
     pre_invocation_output_with_options(o.turn, o.calls, o.denies, o.alert.as_deref(), emit_metadata)
+}
+
+fn is_path_blocked_by_policy(
+    policy: &ap_hook::policy_loader::ActivePolicy,
+    path: &std::path::Path,
+) -> bool {
+    let raw = path.to_string_lossy().into_owned();
+    expand_canonical_candidates(std::slice::from_ref(&raw))
+        .iter()
+        .any(|cand| policy.find_denied_path(cand).is_some())
 }
 
 fn main() {
@@ -776,6 +875,99 @@ fn main() {
                 );
             }
         },
+        HookAction::DiagnoseReadCap(opts) => {
+            let active = load_policy_from_path_fail_open(
+                resolve_policy_path(opts.policy.as_deref()).as_deref(),
+            );
+            let raw = opts.file.to_string_lossy().into_owned();
+            let file_bytes = opts
+                .bytes
+                .unwrap_or_else(|| fs::metadata(&opts.file).map(|m| m.len()).unwrap_or(0));
+            let advisory =
+                build_read_cap_outline_advisory_with_policy(&raw, file_bytes, opts.cap_line, |p| {
+                    is_path_blocked_by_policy(&active, p)
+                });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "kind": "read_cap_outline",
+                    "matched": advisory.is_some(),
+                    "advisory": advisory
+                }))
+                .unwrap_or_default()
+            );
+        }
+        HookAction::DiagnosePath(opts) => {
+            let active = load_policy_from_path_fail_open(
+                resolve_policy_path(opts.policy.as_deref()).as_deref(),
+            );
+            let raw = opts.file.to_string_lossy().into_owned();
+            let advisory =
+                build_path_heal_advisory(&raw, |p| is_path_blocked_by_policy(&active, p));
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "kind": "path_heal",
+                    "matched": advisory.is_some(),
+                    "advisory": advisory
+                }))
+                .unwrap_or_default()
+            );
+        }
+        HookAction::DiagnoseEdit(opts) => {
+            let active = load_policy_from_path_fail_open(
+                resolve_policy_path(opts.policy.as_deref()).as_deref(),
+            );
+            let raw = opts.file.to_string_lossy().into_owned();
+            let args = match opts.target {
+                Some(t) => json!({ "Target": t }),
+                None => {
+                    let raw_stdin = read_stdin_lossy();
+                    let trimmed = raw_stdin.trim();
+                    if trimmed.is_empty() {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "ok": false,
+                                "kind": "edit_heal",
+                                "error": "missing --text <target> or non-empty JSON stdin"
+                            }))
+                            .unwrap_or_default()
+                        );
+                        std::process::exit(2);
+                    }
+                    match serde_json::from_str(trimmed) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&json!({
+                                    "ok": false,
+                                    "kind": "edit_heal",
+                                    "error": format!("invalid stdin JSON: {e}")
+                                }))
+                                .unwrap_or_default()
+                            );
+                            std::process::exit(2);
+                        }
+                    }
+                }
+            };
+            let advisory =
+                build_edit_heal_advisory(&raw, &args, |p| is_path_blocked_by_policy(&active, p));
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "kind": "edit_heal",
+                    "matched": advisory.is_some(),
+                    "advisory": advisory
+                }))
+                .unwrap_or_default()
+            );
+        }
     }
 }
 
@@ -932,7 +1124,109 @@ mod tests {
         assert!(parse_args(vec!["--turn".into(), "x".into()]).is_err());
         assert!(parse_args(vec!["--lease-acquire".into()]).is_err());
         assert!(parse_args(vec!["--heal-command".into()]).is_err());
+        assert!(parse_args(vec!["--diagnose-path".into()]).is_err());
         assert!(parse_args(vec!["--bogus".into()]).is_err());
+
+        assert_eq!(
+            parse_args(vec![
+                "--diagnose-read-cap".into(),
+                "--file".into(),
+                "src/lib.rs".into(),
+                "--cap-line".into(),
+                "120".into(),
+            ])
+            .unwrap(),
+            HookAction::DiagnoseReadCap(DiagnoseReadCapOpts {
+                file: PathBuf::from("src/lib.rs"),
+                cap_line: 120,
+                bytes: None,
+                policy: None,
+            })
+        );
+        assert_eq!(
+            parse_args(vec![
+                "--diagnose-path".into(),
+                "--path".into(),
+                "src/miss.rs".into(),
+            ])
+            .unwrap(),
+            HookAction::DiagnosePath(DiagnosePathOpts {
+                file: PathBuf::from("src/miss.rs"),
+                policy: None,
+            })
+        );
+        assert_eq!(
+            parse_args(vec![
+                "--diagnose-edit".into(),
+                "--file".into(),
+                "src/lib.rs".into(),
+                "--text".into(),
+                "fn old() {}".into(),
+            ])
+            .unwrap(),
+            HookAction::DiagnoseEdit(DiagnoseEditOpts {
+                file: PathBuf::from("src/lib.rs"),
+                target: Some("fn old() {}".into()),
+                policy: None,
+            })
+        );
+    }
+
+    #[test]
+    fn diagnostics_respect_policy_isolation_predicates() {
+        let dir =
+            std::env::temp_dir().join(format!("ap_hook_diag_policy_test_{}", std::process::id()));
+        let denied_dir = dir.join("restricted-zone");
+        let _ = fs::create_dir_all(&denied_dir);
+        let secret_file = denied_dir.join("module.rs");
+        let mut src = String::new();
+        for i in 1..=130 {
+            src.push_str(&format!("// line {i}\n"));
+        }
+        src.push_str("pub fn hidden_fn() {}\n");
+        fs::write(&secret_file, &src).unwrap();
+
+        let pol_path = dir.join("policy.json");
+        fs::write(
+            &pol_path,
+            r#"{"schema_version": 1, "isolation": {"denied_path_patterns": ["restricted-zone"]}}"#,
+        )
+        .unwrap();
+        let active = load_policy_from_path_fail_open(Some(&pol_path));
+
+        // Allowed when policy doesn't match
+        let default_pol = ap_hook::policy_loader::ActivePolicy::default();
+        assert!(build_read_cap_outline_advisory_with_policy(
+            &secret_file.to_string_lossy(),
+            src.len() as u64,
+            120,
+            |p| is_path_blocked_by_policy(&default_pol, p),
+        )
+        .is_some());
+
+        // Blocked across read-cap, path-heal, and edit-heal when policy matches
+        assert!(build_read_cap_outline_advisory_with_policy(
+            &secret_file.to_string_lossy(),
+            src.len() as u64,
+            120,
+            |p| is_path_blocked_by_policy(&active, p),
+        )
+        .is_none());
+        let miss = denied_dir.join("modul.rs");
+        assert!(
+            build_path_heal_advisory(&miss.to_string_lossy(), |p| is_path_blocked_by_policy(
+                &active, p
+            ))
+            .is_none()
+        );
+        assert!(build_edit_heal_advisory(
+            &secret_file.to_string_lossy(),
+            &json!({"Target": "pub fn hidden_fn() {}"}),
+            |p| is_path_blocked_by_policy(&active, p),
+        )
+        .is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

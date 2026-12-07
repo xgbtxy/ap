@@ -1,6 +1,8 @@
 //! Quiet Frontier 1-line factual meter and O(1) zero-allocation JSONL integer prefilter
 //! for sub-millisecond transcript scanning.
 
+use crate::diagnostics::is_factual_diagnostic_advisory;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MeterSnapshot {
     pub turn: u64,
@@ -91,8 +93,8 @@ pub fn pre_invocation_output(
     pre_invocation_output_with_options(turn, calls, denies, alert, false)
 }
 
-/// Separate safety-critical advisories (always delivered verbatim) from non-safety
-/// coaching advisories (folded when `quiet_mode && !is_subworker`).
+/// Separate safety-critical and factual zero-turn diagnostic advisories (always delivered
+/// verbatim) from verbose coaching advisories (folded when `quiet_mode && !is_subworker`).
 pub fn fold_frontier_advisories(
     advisories: &[String],
     quiet_mode: bool,
@@ -112,7 +114,7 @@ pub fn fold_frontier_advisories(
             || lo.contains("hard-denied")
             || lo.contains("airgap")
             || lo.contains("privacy");
-        if safety_critical {
+        if safety_critical || is_factual_diagnostic_advisory(msg) {
             out.push(msg.clone());
         } else {
             folded_any = true;
@@ -255,14 +257,19 @@ mod tests {
             "[hook] Prefer ap search over serial read_file".to_string(),
             "[hook camel-ipi] Untrusted prompt-injection pattern detected".to_string(),
             "[hook airgap] Hard-denied protected path".to_string(),
+            "[ap-hook path-heal] 'foo.rs' not found. Closest existing: src/foo.rs".to_string(),
+            "[ap-hook read-cap outline] 'lib.rs' (12KB, capped L1-120)\nL130: pub fn run"
+                .to_string(),
         ];
 
-        // Quiet coordinator: coaching folded to [meter], safety-critical preserved verbatim
+        // Quiet coordinator: coaching folded to [meter], safety-critical & factual diagnostics preserved verbatim
         let folded = fold_frontier_advisories(&advs, true, false, Some(&snap));
-        assert_eq!(folded.len(), 3);
+        assert_eq!(folded.len(), 5);
         assert!(folded[0].contains("camel-ipi"));
         assert!(folded[1].contains("airgap"));
-        assert!(folded[2].starts_with("[meter] "));
+        assert!(folded[2].starts_with("[ap-hook path-heal]"));
+        assert!(folded[3].starts_with("[ap-hook read-cap outline]"));
+        assert!(folded[4].starts_with("[meter] "));
 
         // Subworker: keeps full coaching crutches verbatim
         let kept = fold_frontier_advisories(&advs, true, true, Some(&snap));

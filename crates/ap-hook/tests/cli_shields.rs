@@ -384,3 +384,134 @@ fn cli_stop_gate_is_policy_driven_and_non_looping() {
     );
     assert_eq!(out3.trim(), "{}");
 }
+
+#[test]
+fn cli_diagnostics_and_single_quote_compound_heal_work_end_to_end() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src_dir = tmp.path().join("src");
+    let blocked_dir = tmp.path().join("blocked");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&blocked_dir).unwrap();
+
+    let rs_file = src_dir.join("engine.rs");
+    let mut rs = String::new();
+    for i in 1..=125 {
+        rs.push_str(&format!("// line {i}\n"));
+    }
+    rs.push_str("pub fn compute_delta(alpha: usize, beta: usize) -> usize { alpha + beta }\n");
+    fs::write(&rs_file, &rs).unwrap();
+
+    let blocked_file = blocked_dir.join("secret.rs");
+    fs::write(&blocked_file, &rs).unwrap();
+
+    let pol_file = tmp.path().join("policy.json");
+    fs::write(
+        &pol_file,
+        r#"{"schema_version":1,"isolation":{"denied_path_patterns":["/blocked"]}}"#,
+    )
+    .unwrap();
+
+    // 1. --diagnose-read-cap returns post-cap symbols
+    let out_cap = Command::new(ap_hook_bin())
+        .args([
+            "--diagnose-read-cap",
+            "--file",
+            rs_file.to_str().unwrap(),
+            "--cap-line",
+            "120",
+            "--policy",
+            pol_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out_cap.status.success());
+    let rep_cap: Value = serde_json::from_slice(&out_cap.stdout).unwrap();
+    assert_eq!(rep_cap["matched"], true);
+    assert!(rep_cap["advisory"]
+        .as_str()
+        .unwrap_or("")
+        .contains("L126: pub fn compute_delta"));
+
+    // 2. --diagnose-path finds closest typo file and respects --policy blocklist
+    let miss_ok = src_dir.join("enginee.rs");
+    let out_path = Command::new(ap_hook_bin())
+        .args([
+            "--diagnose-path",
+            "--file",
+            miss_ok.to_str().unwrap(),
+            "--policy",
+            pol_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out_path.status.success());
+    let rep_path: Value = serde_json::from_slice(&out_path.stdout).unwrap();
+    assert_eq!(rep_path["matched"], true);
+    assert!(rep_path["advisory"]
+        .as_str()
+        .unwrap_or("")
+        .contains("engine.rs"));
+
+    let miss_blocked = blocked_dir.join("secrett.rs");
+    let out_blk = Command::new(ap_hook_bin())
+        .args([
+            "--diagnose-path",
+            "--file",
+            miss_blocked.to_str().unwrap(),
+            "--policy",
+            pol_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out_blk.status.success());
+    let rep_blk: Value = serde_json::from_slice(&out_blk.stdout).unwrap();
+    assert_eq!(rep_blk["matched"], false);
+
+    // 3. --diagnose-edit via stdin JSON matches reflowed Target
+    let edit_stdin = serde_json::json!({
+        "Target": "pub fn compute_delta(\n  alpha: usize,\n  beta: usize,\n) -> usize { alpha + beta }"
+    })
+    .to_string();
+    let (edit_code, edit_out) = run_stdin(
+        &[
+            "--diagnose-edit",
+            "--file",
+            rs_file.to_str().unwrap(),
+            "--policy",
+            pol_file.to_str().unwrap(),
+        ],
+        &edit_stdin,
+        &[],
+    );
+    assert_eq!(edit_code, Some(0));
+    let rep_edit: Value = serde_json::from_str(edit_out.trim()).unwrap();
+    assert_eq!(rep_edit["matched"], true);
+    assert!(rep_edit["advisory"]
+        .as_str()
+        .unwrap_or("")
+        .contains("L126: pub fn compute_delta"));
+
+    // 3b. --diagnose-edit fails cleanly (exit 2) on malformed JSON stdin
+    let (bad_code, bad_out) = run_stdin(
+        &["--diagnose-edit", "--file", rs_file.to_str().unwrap()],
+        "{not-json",
+        &[],
+    );
+    assert_eq!(bad_code, Some(2));
+    let rep_bad: Value = serde_json::from_str(bad_out.trim()).unwrap();
+    assert_eq!(rep_bad["ok"], false);
+
+    // 4. --heal-command handles compound semicolon + single-quoted python -c
+    let out_sq = Command::new(ap_hook_bin())
+        .args([
+            "--heal-command",
+            "--cmd",
+            r#"Write-Host "PRE"; python -c 'import json; print(json.dumps({"ok": True}))'"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(out_sq.status.success());
+    let rep_sq: Value = serde_json::from_slice(&out_sq.stdout).unwrap();
+    assert_eq!(rep_sq["changed"], true);
+    assert_eq!(rep_sq["rule"], "pwsh_python_c_b64");
+}

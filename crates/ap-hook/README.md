@@ -57,4 +57,13 @@ See [`examples/policy.example.json`](../../examples/policy.example.json) for the
 | Zero-token meter (`injectSteps[].systemMessage.metadata.user_markdown`, empty `systemMessage` unless `--alert`) | `ap-hook --pre-invocation --turn N --calls M --denies D [--alert TEXT]` | - |
 | Non-looping Stop guard (only when `terminationReason == NO_TOOL_CALL`, `fullyIdle`, not `continuationActive`; default OFF) | `ap-hook --stop-gate [--workspace DIR]` (Stop JSON on stdin) | `handoff_max_chars`, `handoff_path`, `blocked_stop_phrases` |
 
+## v2.108.0 zero-turn diagnostics & quoting healer
+
+| Capability | CLI | Details |
+|---|---|---|
+| Read-cap zero-subprocess structural outline (12 languages, `<= 1.5 MiB`) | `ap-hook --diagnose-read-cap --file <path> --cap-line <N> [--policy <path>]` | Emits sampled post-cap symbol lines (`[ap-hook read-cap outline]`) |
+| Missing-path bounded sibling/subdir recovery (`<= 250` entries, no symlink traversal) | `ap-hook --diagnose-path --file <path> [--policy <path>]` | Top-3 closest existing paths (`[ap-hook path-heal]`), policy-isolated |
+| Fuzzy edit-target sliding window (`cargo fmt` reflow + `&amp;` entity normalization) | `ap-hook --diagnose-edit --file <path> [--text <target>] [--policy <path>]` | Closest actual lines (`[ap-hook edit-heal]`) |
+| PowerShell single-quote `'...'`, `;` compound chains & `ap sieve run --` healer | `ap-hook --heal-command --cmd <str>` | Idempotent Base64 UTF-8 exec + `cd`/`$env:` prefix chains |
+
 Example policy: `{"schema_version":1,"hooks":{"handoff_max_chars":1750,"blocked_stop_phrases":["todo later"]}}`.

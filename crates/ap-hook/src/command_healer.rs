@@ -144,7 +144,7 @@ pub fn encode_base64(input: &[u8]) -> String {
     out
 }
 
-fn has_shell_var_or_backtick(body: &str) -> bool {
+fn has_pwsh_expansion_or_escape(body: &str) -> bool {
     let bytes = body.as_bytes();
     for i in 0..bytes.len() {
         if bytes[i] == b'`' {
@@ -163,10 +163,219 @@ fn has_shell_var_or_backtick(body: &str) -> bool {
     false
 }
 
-/// Actively heals standalone risky `python [flags] -c "<code with \" or multiline quotes>"`
-/// into a shell-quoting-proof UTF-8 base64 exec one-liner while skipping pipes/chains,
-/// `$var` expansions, backticks, heredocs, and benign single-line commands.
-pub fn heal_pwsh_python_c_b64(cmd: &str) -> Option<String> {
+fn has_unsafe_prefix_value_char(s: &str) -> bool {
+    s.bytes().any(|b| {
+        matches!(
+            b,
+            b'|' | b'>'
+                | b'<'
+                | b';'
+                | b'&'
+                | b'$'
+                | b'%'
+                | b'!'
+                | b'*'
+                | b'?'
+                | b'['
+                | b']'
+                | b'{'
+                | b'}'
+                | b'('
+                | b')'
+                | b'"'
+                | b'\''
+                | b'`'
+                | b'\n'
+                | b'\r'
+        )
+    })
+}
+
+fn is_simple_env_assign_prefix(seg: &str) -> bool {
+    let trimmed = seg.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Some(rest) = trimmed
+        .strip_prefix("$env:")
+        .or_else(|| trimmed.strip_prefix("$ENV:"))
+    else {
+        return false;
+    };
+    let Some((var, val)) = rest.split_once('=') else {
+        return false;
+    };
+    let var = var.trim();
+    let val = val.trim();
+    !var.is_empty()
+        && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !val.is_empty()
+        && val.len() <= 256
+        && !has_unsafe_prefix_value_char(val)
+}
+
+fn is_simple_cd_prefix(seg: &str) -> bool {
+    let trimmed = seg.trim();
+    if trimmed.is_empty() || has_unsafe_prefix_value_char(trimmed) {
+        return false;
+    }
+    let mut parts = trimmed.split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_none() {
+        return false;
+    }
+    if first.contains('/') || first.contains('\\') {
+        return false;
+    }
+    let base = first.to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "cd" | "set-location" | "sl" | "push-location" | "pushd"
+    )
+}
+
+fn is_simple_cd_or_env_prefix(seg: &str) -> bool {
+    is_simple_cd_prefix(seg) || is_simple_env_assign_prefix(seg)
+}
+
+/// Advances past quotes/escapes (`''`, `` `x ``, `""`, `\"`/`\\`) while inside quotes or entering quotes.
+/// Returns `Some(next_index)` if `bytes[i]` was consumed as quote syntax/interior, or `None` when
+/// currently unquoted and `bytes[i]` is a non-quote character.
+fn skip_quoted_byte(
+    bytes: &[u8],
+    i: usize,
+    in_single: &mut bool,
+    in_double: &mut bool,
+) -> Option<usize> {
+    let b = bytes[i];
+    if *in_single {
+        if b == b'\'' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                return Some(i + 2);
+            }
+            *in_single = false;
+        }
+        return Some(i + 1);
+    }
+    if *in_double {
+        if b == b'`' && i + 1 < bytes.len() {
+            return Some(i + 2);
+        }
+        if b == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'"' | b'\\') {
+            return Some(i + 2);
+        }
+        if b == b'"' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                return Some(i + 2);
+            }
+            *in_double = false;
+        }
+        return Some(i + 1);
+    }
+    if b == b'\'' {
+        *in_single = true;
+        return Some(i + 1);
+    }
+    if b == b'"' {
+        *in_double = true;
+        return Some(i + 1);
+    }
+    None
+}
+
+fn split_single_top_level_prefix_chain(trimmed: &str) -> Option<(&str, &str, &str)> {
+    let bytes = trimmed.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next_i) = skip_quoted_byte(bytes, i, &mut in_single, &mut in_double) {
+            i = next_i;
+            continue;
+        }
+        let c = bytes[i];
+        if c == b';' {
+            let lhs = trimmed[..i].trim_end();
+            let rhs = trimmed[i + 1..].trim();
+            if !lhs.is_empty() && !rhs.is_empty() {
+                return Some((lhs, ";", rhs));
+            }
+            return None;
+        }
+        if c == b'&' && bytes.get(i + 1) == Some(&b'&') {
+            let lhs = trimmed[..i].trim_end();
+            let rhs = trimmed[i + 2..].trim();
+            if !lhs.is_empty() && !rhs.is_empty() {
+                return Some((lhs, " &&", rhs));
+            }
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_last_unquoted_single_pipe(cmd: &str) -> Option<usize> {
+    let bytes = cmd.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut last_pipe: Option<usize> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next_i) = skip_quoted_byte(bytes, i, &mut in_single, &mut in_double) {
+            i = next_i;
+            continue;
+        }
+        if bytes[i] == b'|' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+                i += 2;
+                continue;
+            }
+            if i > 0 && bytes[i - 1] == b'|' {
+                i += 1;
+                continue;
+            }
+            last_pipe = Some(i);
+        }
+        i += 1;
+    }
+    last_pipe
+}
+
+fn find_last_unquoted_top_level_semicolon(cmd: &str) -> Option<usize> {
+    let bytes = cmd.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut paren_depth: usize = 0;
+    let mut brace_depth: usize = 0;
+    let mut bracket_depth: usize = 0;
+    let mut last_semi: Option<usize> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next_i) = skip_quoted_byte(bytes, i, &mut in_single, &mut in_double) {
+            i = next_i;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b';' if paren_depth == 0 && brace_depth == 0 && bracket_depth == 0 => {
+                last_semi = Some(i);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    last_semi
+}
+
+fn heal_pwsh_python_c_b64_single(cmd: &str) -> Option<String> {
     const MAX_PY_BODY_BYTES: usize = 8_192;
     let trimmed = cmd.trim();
     if trimmed.is_empty() || trimmed.contains("@'") || trimmed.contains("@\"") {
@@ -197,7 +406,11 @@ pub fn heal_pwsh_python_c_b64(cmd: &str) -> Option<String> {
     let mut found_c = false;
     for _ in 0..6 {
         let rlo = rest.to_ascii_lowercase();
-        if rlo.starts_with("-c ") || rlo.starts_with("-c\t") || rlo.starts_with("-c\"") {
+        if rlo.starts_with("-c ")
+            || rlo.starts_with("-c\t")
+            || rlo.starts_with("-c\"")
+            || rlo.starts_with("-c'")
+        {
             rest = rest[2..].trim_start();
             found_c = true;
             break;
@@ -224,43 +437,96 @@ pub fn heal_pwsh_python_c_b64(cmd: &str) -> Option<String> {
             return None;
         }
     }
-    if !found_c || !rest.starts_with('"') {
+    if !found_c || (!rest.starts_with('"') && !rest.starts_with('\'')) {
         return None;
     }
 
     let bytes = rest.as_bytes();
-    let mut i = 1usize;
     let mut body = String::with_capacity(rest.len());
-    let mut had_escaped_quote = false;
-    let mut closed = false;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-            body.push('"');
-            had_escaped_quote = true;
-            i += 2;
-            continue;
-        }
-        if bytes[i] == b'"' {
-            if i + 1 != bytes.len() {
-                return None;
+    if rest.starts_with('"') {
+        let mut i = 1usize;
+        let mut had_escaped_quote = false;
+        let mut closed = false;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                body.push('"');
+                had_escaped_quote = true;
+                i += 2;
+                continue;
             }
-            closed = true;
-            break;
+            if bytes[i] == b'"' {
+                if i + 1 != bytes.len() {
+                    return None;
+                }
+                closed = true;
+                break;
+            }
+            let ch = rest[i..].chars().next()?;
+            body.push(ch);
+            i += ch.len_utf8();
         }
-        let ch = rest[i..].chars().next()?;
-        body.push(ch);
-        i += ch.len_utf8();
-    }
-    if !closed || body.is_empty() || body.len() > MAX_PY_BODY_BYTES {
-        return None;
-    }
-    let is_multiline_quoted =
-        (body.contains('\n') || body.contains('\r')) && (body.contains('"') || body.contains('\''));
-    if !had_escaped_quote && !is_multiline_quoted {
-        return None;
-    }
-    if has_shell_var_or_backtick(&body) {
-        return None;
+        if !closed || body.is_empty() || body.len() > MAX_PY_BODY_BYTES {
+            return None;
+        }
+        // Idempotency guard: never double-wrap an already-encoded base64 exec one-liner.
+        if body.starts_with("import base64;exec(base64.b64decode('")
+            && body.ends_with("').decode('utf-8'))")
+        {
+            return None;
+        }
+        let is_multiline_quoted = (body.contains('\n') || body.contains('\r'))
+            && (body.contains('"') || body.contains('\''));
+        let single_quote_count = body.bytes().filter(|&b| b == b'\'').count();
+        let is_heavy_nested_single = body.contains('\'')
+            && (body.contains("f'")
+                || body.contains("f\"")
+                || body.contains("\"\"")
+                || (single_quote_count >= 4 && body.len() > 70));
+        if !had_escaped_quote && !is_multiline_quoted && !is_heavy_nested_single {
+            return None;
+        }
+        if has_pwsh_expansion_or_escape(&body) {
+            return None;
+        }
+    } else {
+        // PowerShell single-quoted `python [flags] -c '...'` active healer.
+        // Inside pwsh `'...'`, ONLY `''` represents literal `'`; `$var` & backticks are literal,
+        // while unescaped `"` is stripped by Windows CreateProcess argv parsing unless base64-encoded.
+        let mut i = 1usize;
+        let mut had_doubled_single = false;
+        let mut closed = false;
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    body.push('\'');
+                    had_doubled_single = true;
+                    i += 2;
+                    continue;
+                }
+                if i + 1 != bytes.len() {
+                    return None;
+                }
+                closed = true;
+                break;
+            }
+            let ch = rest[i..].chars().next()?;
+            body.push(ch);
+            i += ch.len_utf8();
+        }
+        if !closed || body.is_empty() || body.len() > MAX_PY_BODY_BYTES {
+            return None;
+        }
+        // Idempotency guard: never double-wrap an already-encoded base64 exec one-liner.
+        if body.starts_with("import base64;exec(base64.b64decode('")
+            && body.ends_with("').decode('utf-8'))")
+        {
+            return None;
+        }
+        let risky_single =
+            body.contains('"') || body.contains('\n') || body.contains('\r') || had_doubled_single;
+        if !risky_single {
+            return None;
+        }
     }
 
     let b64 = encode_base64(body.as_bytes());
@@ -272,6 +538,73 @@ pub fn heal_pwsh_python_c_b64(cmd: &str) -> Option<String> {
     Some(format!(
         "{exe_norm} -X utf8{flags_str} -c \"import base64;exec(base64.b64decode('{b64}').decode('utf-8'))\""
     ))
+}
+
+fn heal_pwsh_python_c_b64_tail(segment: &str) -> Option<String> {
+    let seg = segment.trim();
+    if let Some(h) = heal_pwsh_python_c_b64_single(seg) {
+        return Some(h);
+    }
+    if let Some(after_sieve) = seg.strip_prefix("ap sieve run -- ") {
+        if let Some(healed_inner) = heal_pwsh_python_c_b64_single(after_sieve) {
+            return Some(format!("ap sieve run -- {healed_inner}"));
+        }
+    }
+    let pipe_idx = find_last_unquoted_single_pipe(seg)?;
+    let lhs = seg[..pipe_idx].trim_end();
+    let rhs = seg[pipe_idx + 1..].trim();
+    if lhs.is_empty() || rhs.is_empty() {
+        return None;
+    }
+    let healed_rhs = heal_pwsh_python_c_b64_single(rhs)?;
+    Some(format!("{lhs} | {healed_rhs}"))
+}
+
+/// Pipe-tail, compound `;`-tail, prefix-chain, and PowerShell single-quote-aware healer for
+/// risky `python [flags] -c "..."` / `'...'` into a shell-quoting-proof UTF-8 base64 exec
+/// one-liner while skipping double-quoted `$var`/backticks, heredocs, trailing chains, and
+/// benign commands.
+pub fn heal_pwsh_python_c_b64(cmd: &str) -> Option<String> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() || trimmed.contains("@'") || trimmed.contains("@\"") {
+        return None;
+    }
+    if let Some(h) = heal_pwsh_python_c_b64_single(trimmed) {
+        return Some(h);
+    }
+    if let Some(after_sieve) = trimmed.strip_prefix("ap sieve run -- ") {
+        if let Some(healed_inner) = heal_pwsh_python_c_b64_single(after_sieve) {
+            return Some(format!("ap sieve run -- {healed_inner}"));
+        }
+    }
+    if let Some((prefix, sep, rhs)) = split_single_top_level_prefix_chain(trimmed) {
+        if is_simple_cd_or_env_prefix(prefix) {
+            if let Some(healed_rhs) = heal_pwsh_python_c_b64_tail(rhs) {
+                return Some(format!("{prefix}{sep} {healed_rhs}"));
+            }
+        }
+    }
+    if let Some(semi_idx) = find_last_unquoted_top_level_semicolon(trimmed) {
+        let lhs = trimmed[..semi_idx].trim_end();
+        let rhs = trimmed[semi_idx + 1..].trim();
+        if !lhs.is_empty() && !lhs.ends_with('`') {
+            if rhs.is_empty() {
+                if let Some(healed_lhs) = heal_pwsh_python_c_b64_single(lhs) {
+                    return Some(healed_lhs);
+                }
+            } else if let Some(healed_rhs) = heal_pwsh_python_c_b64_tail(rhs) {
+                return Some(format!("{lhs}; {healed_rhs}"));
+            }
+        }
+    }
+    let pipe_idx = find_last_unquoted_single_pipe(trimmed)?;
+    let lhs = trimmed[..pipe_idx].trim_end();
+    let rhs = trimmed[pipe_idx + 1..].trim();
+    if lhs.is_empty() || rhs.is_empty() {
+        return None;
+    }
+    let healed_rhs = heal_pwsh_python_c_b64_single(rhs)?;
+    Some(format!("{lhs} | {healed_rhs}"))
 }
 
 /// Applies safe, deterministic command healers in priority order, returning `(rule_name, healed_cmd)`.
@@ -367,5 +700,71 @@ mod tests {
             heal_curl_local_noproxy("curl --help http://127.0.0.1"),
             None
         );
+    }
+
+    #[test]
+    fn heals_pwsh_single_quoted_compound_semicolon_and_pipe_tails() {
+        // Single-quoted body containing double quotes and literal `$` -> Base64-healed safely
+        let sq = r#"python -X utf8 -c 'import re; print(re.sub(r"\s+", " ", "a  $b"))'"#;
+        let healed_sq =
+            heal_pwsh_python_c_b64(sq).expect("single-quoted with double quotes must heal");
+        assert!(healed_sq.starts_with("python -X utf8 -c \"import base64;exec(base64.b64decode('"));
+        assert_eq!(heal_pwsh_python_c_b64(&healed_sq), None);
+
+        // Simple single-quoted without double quotes/newlines/'' stays untouched
+        assert_eq!(heal_pwsh_python_c_b64("python -c 'print(123)'"), None);
+
+        // Compound `;` chain whose final statement is a risky single-quoted python -c
+        let compound =
+            r#"Write-Host "PRE"; python -X utf8 -c 'import json; print(json.dumps({"ok": True}))'"#;
+        let healed_c = heal_pwsh_python_c_b64(compound).expect("compound semicolon tail must heal");
+        assert!(healed_c.starts_with(r#"Write-Host "PRE"; python -X utf8 -c "import base64;"#));
+
+        // Safe prefix chain + pipe tail + ap sieve run
+        let prefixed = r#"cd /tmp && python -c "print(\"hi\")""#;
+        let healed_pref = heal_pwsh_python_c_b64(prefixed).expect("cd prefix chain must heal");
+        assert!(healed_pref.starts_with("cd /tmp && python -X utf8 -c \"import base64;"));
+
+        let piped = r#"echo hi | python -c "print(\"hi\")""#;
+        let healed_piped = heal_pwsh_python_c_b64(piped).expect("pipe tail must heal");
+        assert!(healed_piped.starts_with("echo hi | python -X utf8 -c \"import base64;"));
+
+        let sieved = r#"ap sieve run -- python -c 'print("sieved")'"#;
+        let healed_sieve = heal_pwsh_python_c_b64(sieved).expect("ap sieve tail must heal");
+        assert!(healed_sieve.starts_with("ap sieve run -- python -X utf8 -c \"import base64;"));
+
+        // Non-tail risky python -c with unknown trailing command or path-prefixed cd stays untouched
+        assert_eq!(
+            heal_pwsh_python_c_b64(r#"python -c 'print("a")'; Write-Host done"#),
+            None
+        );
+        assert_eq!(
+            heal_pwsh_python_c_b64(r#"evil/cd /tmp && python -c 'print("a")'"#),
+            None
+        );
+        assert_eq!(
+            heal_pwsh_python_c_b64(r#"cd /tmp/$FOO && python -c 'print("a")'"#),
+            None
+        );
+        assert_eq!(
+            heal_pwsh_python_c_b64(r#"cd *.rs && python -c 'print("a")'"#),
+            None
+        );
+        assert_eq!(
+            heal_pwsh_python_c_b64(r#"$env:FOO=$HOME && python -c 'print("a")'"#),
+            None
+        );
+
+        let env_pref = r#"$env:PYTHONIOENCODING=utf-8; python -c 'print("env")'"#;
+        let healed_env = heal_pwsh_python_c_b64(env_pref).expect("clean env prefix must heal");
+        assert!(healed_env
+            .starts_with(r#"$env:PYTHONIOENCODING=utf-8; python -X utf8 -c "import base64;"#));
+
+        // Backtick-escaped and doubled quotes inside double quotes do not mis-split `;` or `|`
+        let pwsh_quoted = r#"Write-Host "a`"b; c""d|e"; python -c 'print("q")'"#;
+        let healed_pq =
+            heal_pwsh_python_c_b64(pwsh_quoted).expect("pwsh escaped quotes must heal tail only");
+        assert!(healed_pq
+            .starts_with(r#"Write-Host "a`"b; c""d|e"; python -X utf8 -c "import base64;"#));
     }
 }

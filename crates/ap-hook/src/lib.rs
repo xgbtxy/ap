@@ -1,6 +1,7 @@
 pub mod camel_ipi;
 pub mod canonical_path_shield;
 pub mod command_healer;
+pub mod diagnostics;
 pub mod error_classifier;
 pub mod file_lease;
 pub mod policy_loader;
@@ -12,6 +13,11 @@ pub use camel_ipi::{detect_camel_ipi, quarantine_advisory, SCAN_MAX_BYTES};
 pub use canonical_path_shield::{expand_canonical_candidates, resolve_canonical_path_with_tail};
 pub use command_healer::{
     encode_base64, heal_command, heal_curl_local_noproxy, heal_pwsh_python_c_b64, heal_python_utf8,
+};
+pub use diagnostics::{
+    build_edit_heal_advisory, build_path_heal_advisory, build_read_cap_outline_advisory,
+    build_read_cap_outline_advisory_with_policy, is_factual_diagnostic_advisory,
+    looks_like_sensitive_path, EDIT_HEAL_PREFIX, PATH_HEAL_PREFIX, READ_CAP_OUTLINE_PREFIX,
 };
 pub use error_classifier::{
     classify_post_tool_error, is_benign_search_no_match, is_quoting_error_text,

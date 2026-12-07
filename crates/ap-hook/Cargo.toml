@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Generic Engine-vs-Policy loader/validator (schema_version: 1), intra-swarm file-lease shield, CaMeL IPI/BiDi Trojan Source detector, 16-class PostToolUse error taxonomy, and safe command healers."
+description = "Generic Engine-vs-Policy loader/validator (schema_version: 1), intra-swarm file-lease shield, CaMeL IPI/BiDi Trojan Source detector, 16-class PostToolUse error taxonomy, zero-turn diagnostics (outline/path-heal/edit-heal), and safe command healers."
 
 [dependencies]
 serde.workspace = true
