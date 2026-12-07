@@ -331,7 +331,12 @@ fn dispatch_primitive(name: &str, tail_args: &[String]) -> Option<i32> {
                     | ("probe", "smoke")
                     | ("guard", "verify" | "stop-gate")
                     | ("atlas", "impact" | "product")
-            ) {
+            ) || (stats_kind == "atlas"
+                && sub_action == "trace"
+                && tail_args
+                    .iter()
+                    .any(|a| a == "--cross-contract" || a == "--cross-contract=true"))
+            {
                 1
             } else {
                 0

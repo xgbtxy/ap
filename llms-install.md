@@ -24,7 +24,7 @@ curl -fsSL https://raw.githubusercontent.com/xgbtxy/ap/main/install.sh | sh
 
 ### Docker / Multi-Arch OCI (`linux/amd64` + `linux/arm64`)
 ```bash
-docker pull ghcr.io/xgbtxy/ap:2.103.0
+docker pull ghcr.io/xgbtxy/ap:2.104.0
 ```
 
 ## Step 2 — Verify Installation

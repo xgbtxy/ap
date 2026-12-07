@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 use ignore::WalkBuilder;
 pub mod changes;
+pub mod cross_contract;
 pub mod deps;
 pub mod history;
 pub mod impact;
@@ -196,12 +197,12 @@ enum SubCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Multi-hop Tree-sitter call-chain tracer (<30ms): maps upstream callers (1..depth hops), downstream callees, source-to-sink reachability & guard placement
+    /// Multi-hop Tree-sitter call-chain tracer (<30ms) & cross-contract DeFi callgraph/storage/CEI analyzer (`--cross-contract`)
     Trace {
-        /// Function or method symbol name to trace
-        symbol: String,
-        #[arg(default_value = ".")]
-        root: String,
+        /// Function or method symbol name to trace (or workspace root when `--cross-contract` is set without a second positional argument)
+        target: Option<String>,
+        /// Workspace root directory (default: `.`)
+        root: Option<String>,
         #[arg(short = 'd', long, default_value_t = 3)]
         depth: usize,
         /// Target sink or symbol name for shortest-path reachability + guard-placement classification
@@ -213,6 +214,15 @@ enum SubCmd {
         /// Filter out reachability paths whose sink call argument is a constant literal
         #[arg(long)]
         tainted_only: bool,
+        /// Cross-contract/cross-file smart-contract callgraph, interface-impl resolution, storage R/W map & CEI reentrancy tracer (Solidity/Vyper/Move/Anchor)
+        #[arg(long)]
+        cross_contract: bool,
+        /// Optional function/method symbol filter (combinable with `--cross-contract`)
+        #[arg(long = "symbol")]
+        symbol_opt: Option<String>,
+        /// Optional contract/module/program name filter (combinable with `--cross-contract`)
+        #[arg(long)]
+        contract: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -2503,17 +2513,63 @@ pub fn run_cli(args: &[String]) -> i32 {
             return 0;
         }
         Some(SubCmd::Trace {
-            symbol,
+            target,
             root,
             depth,
             to,
             sinks,
             tainted_only,
+            cross_contract,
+            symbol_opt,
+            contract,
             json,
         }) => {
-            let root_p = PathBuf::from(&root);
+            if cross_contract {
+                let single_pos_no_sym = target.is_some() && root.is_none() && symbol_opt.is_none();
+                let (root_str, sym_filter) = match (target, root) {
+                    (Some(t), Some(r)) => (r, symbol_opt.or(Some(t))),
+                    (Some(t), None) => (t, symbol_opt),
+                    (None, r) => (r.unwrap_or_else(|| ".".to_string()), symbol_opt),
+                };
+                let root_p = PathBuf::from(&root_str);
+                if !root_p.exists() {
+                    let msg = if single_pos_no_sym {
+                        format!(
+                            "[atlas] path not found: {root_str} (to filter by symbol with --cross-contract, pass `--symbol {root_str}`)"
+                        )
+                    } else {
+                        format!("[atlas] path not found: {root_str}")
+                    };
+                    emit_err(json, &msg);
+                    return 1;
+                }
+                let rep = cross_contract::analyze_cross_contract(
+                    &root_p,
+                    sym_filter.as_deref(),
+                    contract.as_deref(),
+                    depth,
+                );
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                } else {
+                    println!("{}", cross_contract::render_cross_contract_md(&rep));
+                }
+                return 0;
+            }
+            let (symbol, root_str) = match (symbol_opt, target, root) {
+                (Some(s), t, r) => (s, t.or(r).unwrap_or_else(|| ".".to_string())),
+                (None, Some(s), r) => (s, r.unwrap_or_else(|| ".".to_string())),
+                (None, None, _) => {
+                    emit_err(
+                        json,
+                        "[atlas] missing <symbol> (pass a symbol or --cross-contract)",
+                    );
+                    return 1;
+                }
+            };
+            let root_p = PathBuf::from(&root_str);
             if !root_p.exists() {
-                emit_err(json, &format!("[atlas] path not found: {root}"));
+                emit_err(json, &format!("[atlas] path not found: {root_str}"));
                 return 1;
             }
             let rep = trace::trace_symbol_chain_to_opts(

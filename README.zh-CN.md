@@ -29,8 +29,8 @@
 - **Scoop（Windows）：** `scoop install https://raw.githubusercontent.com/xgbtxy/ap/main/packaging/scoop/ap.json`
 - **Homebrew（macOS/Linux）：** `brew install --formula https://raw.githubusercontent.com/xgbtxy/ap/main/packaging/homebrew/ap.rb`
 - **Docker / GHCR MCP（`linux/amd64` + `linux/arm64`，37 个工具）：** `docker run -i --rm ghcr.io/xgbtxy/ap:latest`（挂载本地仓库可附加 `-v "$PWD:/workspace:ro"`）。
-- **Cargo：** `cargo install --git https://github.com/xgbtxy/ap --tag v2.103.0 --locked`
-- **发布二进制 + 校验和：** 从 [v2.103.0](https://github.com/xgbtxy/ap/releases/tag/v2.103.0) 下载，对照 `SHA256SUMS` 校验（`sha256sum -c SHA256SUMS --ignore-missing`，Windows 用 `Get-FileHash -Algorithm SHA256`）。
+- **Cargo：** `cargo install --git https://github.com/xgbtxy/ap --tag v2.104.0 --locked`
+- **发布二进制 + 校验和：** 从 [v2.104.0](https://github.com/xgbtxy/ap/releases/tag/v2.104.0) 下载，对照 `SHA256SUMS` 校验（`sha256sum -c SHA256SUMS --ignore-missing`，Windows 用 `Get-FileHash -Algorithm SHA256`）。
 - **Antigravity：** 复制自包含 [`plugin/`](./plugin/plugin.json) 包并运行 `plugin/install.ps1` / `plugin/install.sh`。
 
 **一行快装（跟随 `main`，未固定版本）：**
@@ -46,6 +46,8 @@ curl -fsSL https://raw.githubusercontent.com/xgbtxy/ap/main/install.sh | sh
 ```
 
 > **喜欢直接下载单文件？** 点击直链下载（**[Windows 64位 `ap.exe` (.zip)](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-pc-windows-msvc.zip)** · **[macOS M芯片](https://github.com/xgbtxy/ap/releases/latest/download/ap-aarch64-apple-darwin.tar.gz)** · **[macOS Intel](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-apple-darwin.tar.gz)** · **[Linux x64](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-unknown-linux-musl.tar.gz)** · **[Linux ARM64](https://github.com/xgbtxy/ap/releases/latest/download/ap-aarch64-unknown-linux-gnu.tar.gz)**），解压运行 `ap init` 即可。随时可用 `ap uninstall` 一键干净还原。
+
+> **v2.104.0 跨合约调用图、存储读写映射与 CEI 重入风险追踪（`ap atlas trace --cross-contract`）：** 零外部依赖、亚 50ms 跨合约/跨文件调用图、接口-实现解析（`interface_impls`）、可变存储状态变量读写映射（`shared_storage`）、回调/Hook 入口提取与 CEI 重入风险追踪（区分 `nonReentrant`/`@nonreentrant` 防护状态），覆盖 **Solidity（`.sol`）**、**Vyper（`.vy`/`.vyi`）**、**Sui/Aptos Move（`.move`）** 与严格门控的 **Solana/Anchor（`.rs`，普通 Rust 0 误报）**，同步接入 `ap atlas trace [ROOT] --cross-contract` 与 MCP `ap_trace(cross_contract=true)`。
 
 > **v2.103.0 原生 Move（Sui/Aptos）AST 与 Move + Solana/Anchor 12 轴 Web3 安全攻击面：** 零外部依赖全链路支持 **Move（`.move`，Sui Move 2024 与 Aptos Move）** 原生 AST（`module`、`public`/`entry`/`native`/`macro fun`、`struct` 能力约束、`enum`、`const`、`spec`、嵌套 `/* /* ... */ */` 注释、`Move.toml` `[addresses]`/`sources/` 模块依赖解析、`splice check` `move` 精确计数）、`.move` 门控 6 轴 Move DeFi 安全攻击面（`move_entry_access`/`move_value_transfer`/`move_unchecked_math`/`move_flash_hot_potato`/`move_dynamic_field_upgrade`/`move_oracle_clock_rand`）以及 Solana/Anchor 门控 6 轴 Rust 安全攻击面（`anchor_unchecked_account`/`anchor_cpi_invoke`/`anchor_pda_seeds`/`anchor_init_reinit_close`/`anchor_math_precision`/`anchor_signer_owner_auth`，普通 Rust 仓 0 误报），原生 AST 扩展至 **10 种语言**。
 

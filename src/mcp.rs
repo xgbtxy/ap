@@ -286,7 +286,7 @@ fn mcp_tools_schema() -> Value {
     },
     {
         "name": "ap_trace",
-        "description": "Multi-hop Tree-sitter call-chain, reachability, guard-placement & sibling guard-asymmetry (`variants_sink`) tracer across Py/TS/JS/Go/Rust/C/C++/Solidity/Vyper/Move.",
+        "description": "Multi-hop AST call-chain, reachability, guard-asymmetry (`variants_sink`) & smart-contract cross-contract/storage/CEI (`cross_contract`) tracer across Py/TS/JS/Go/Rust/C/C++/Solidity/Vyper/Move/Anchor.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -297,7 +297,9 @@ fn mcp_tools_schema() -> Value {
                 "sinks": { "type": "boolean" },
                 "variants_sink": { "type": "string" },
                 "guard": { "type": "string" },
-                "tainted_only": { "type": "boolean" }
+                "tainted_only": { "type": "boolean" },
+                "cross_contract": { "type": "boolean" },
+                "contract": { "type": "string" }
             }
         }
     },
@@ -2291,10 +2293,48 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
                 .get("tainted_only")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let cross_contract = args
+                .get("cross_contract")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let contract = args
+                .get("contract")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let to_sink = args
+                .get("to")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let include_sinks = args.get("sinks").and_then(Value::as_bool).unwrap_or(false);
             let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
             let root_p = std::path::Path::new(path);
             if !root_p.exists() {
                 return (false, format!("[atlas] path not found: {path}"));
+            }
+            if cross_contract {
+                if variants_sink.is_some()
+                    || to_sink.is_some()
+                    || include_sinks
+                    || guard.is_some()
+                    || tainted_only
+                {
+                    return (
+                        false,
+                        "`cross_contract: true` cannot be combined with `variants_sink`, `to`, `sinks`, `guard`, or `tainted_only` in `ap_trace`.".to_string(),
+                    );
+                }
+                let depth = args.get("depth").and_then(Value::as_u64).unwrap_or(3) as usize;
+                let rep = ap_atlas::cross_contract::analyze_cross_contract(
+                    root_p,
+                    (!sym.is_empty()).then_some(sym),
+                    contract,
+                    depth,
+                );
+                let out = ap_atlas::cross_contract::render_cross_contract_md(&rep);
+                record_sub("trace", 0, out.len() as u64, 0, 1, "mcp-xcontract");
+                return (true, out);
             }
             if variants_sink.is_some() {
                 let rep = ap_atlas::variants::analyze_variants_with_opts(
@@ -2311,16 +2351,10 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
             if sym.is_empty() {
                 return (
                     false,
-                    "Pass non-empty `symbol` or `variants_sink` to `ap_trace`.".to_string(),
+                    "Pass non-empty `symbol`, `variants_sink`, or `cross_contract: true` to `ap_trace`.".to_string(),
                 );
             }
             let depth = args.get("depth").and_then(Value::as_u64).unwrap_or(3) as usize;
-            let to_sink = args
-                .get("to")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let include_sinks = args.get("sinks").and_then(Value::as_bool).unwrap_or(false);
             let rep = ap_atlas::trace::trace_symbol_chain_to_opts(
                 root_p,
                 sym,
@@ -5013,6 +5047,88 @@ mod mcp_schema_tests {
         assert!(
             raw_bytes < 36_000,
             "raw 37-tool catalog payload too large: {raw_bytes}B"
+        );
+    }
+
+    #[test]
+    fn mcp_ap_trace_exposes_cross_contract_and_contract_schema_and_dispatches() {
+        let catalog = mcp_tools_schema();
+        let trace_tool = catalog
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "ap_trace")
+            .expect("ap_trace tool missing");
+        let props = &trace_tool["inputSchema"]["properties"];
+        assert_eq!(props["cross_contract"]["type"], "boolean");
+        assert_eq!(props["contract"]["type"], "string");
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("Vault.sol"),
+            r#"pragma solidity ^0.8.20;
+interface IVault { function withdraw(uint256 a) external; }
+contract Vault is IVault {
+    mapping(address => uint256) public bal;
+    function withdraw(uint256 a) external {
+        (bool ok, ) = msg.sender.call{value: a}("");
+        require(ok);
+        bal[msg.sender] -= a;
+    }
+}
+contract OtherPool {
+    uint256 public total;
+    function drain(address to) external {
+        (bool ok, ) = to.call("");
+        require(ok);
+        total = 0;
+    }
+}
+"#,
+        )
+        .unwrap();
+        let (ok, out) = dispatch_tool_call(
+            "ap_trace",
+            &json!({
+                "path": tmp.path().to_string_lossy(),
+                "cross_contract": true,
+                "contract": "Vault",
+                "depth": 2
+            }),
+        );
+        assert!(ok, "ap_trace cross_contract failed: {out}");
+        assert!(
+            out.contains("CROSS-CONTRACT TRACE"),
+            "missing header: {out}"
+        );
+        assert!(
+            out.contains("CEI Reentrancy Hazards"),
+            "missing CEI section: {out}"
+        );
+        assert!(
+            out.contains("HIGH/UNGUARDED"),
+            "missing unguarded hazard: {out}"
+        );
+        assert!(
+            !out.contains("OtherPool"),
+            "contract filter must exclude unrelated contracts: {out}"
+        );
+
+        let (bad_ok, bad_out) = dispatch_tool_call(
+            "ap_trace",
+            &json!({
+                "path": tmp.path().to_string_lossy(),
+                "cross_contract": true,
+                "sinks": true
+            }),
+        );
+        assert!(
+            !bad_ok,
+            "expected conflict error for cross_contract + sinks"
+        );
+        assert!(
+            bad_out.contains("cannot be combined"),
+            "unexpected conflict message: {bad_out}"
         );
     }
 }
