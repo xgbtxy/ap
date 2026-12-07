@@ -1,5 +1,9 @@
 # Changelog
 
+## v2.106.0
+- feat(recall,mcp): zero-dependency sub-millisecond SQLite co-read associative memory graph (`recall_transitions` + `recall_session_reads` with seamless idempotent WAL schema migration, `--cue`/`--when` trigger hints indexed in FTS5, `[1.0, 0.5, 0.25]` 3-step session co-read decay accumulation, `< 0.05` automatic low-weight edge pruning, `ap recall query`/`get`/`link`/`unlink`, Top-3 `--related` associative rule expansion, and MCP `ap_recall` actions `query`/`get`/`link`/`unlink` + `cue`/`related`).
+- fix(mcp,atlas): register `ap_audit` natively in `mcp_tools_schema()` (`tools/list`, 38-tool MCP catalog within `<36KB` / `<7k` inline budget), preserve accurate corpus `guarded`/`total` summary counts in `ap_trace(cross_contract=true, unguarded_only=true)` aligned with `ap_audit`, and enforce Solidity `using ... for Type` / `for *` / `{Lib.fn, freeFn}` receiver and 1st-parameter type validation in `cross_contract` inter-procedural CEI resolution.
+
 ## v2.105.0
 - feat(atlas): bounded-depth (depth 4, cycle-safe, 256-step-bounded) inter-procedural cross-internal-function CEI reentrancy analysis across Solidity (`internal`/`private`, `super`/true Solidity C3 diamond inheritance linearization, overload-safe dispatch, free & `using Lib for T` library storage-parameter helpers, `if`/`else` exclusivity, `view`/`pure` `STATICCALL` suppression, `nonReentrant`/mutex guard tagging) and Vyper (`@internal`/module helpers, `@nonreentrant` tagging) with exact `file:L#` call-chain witness paths and 0 FPs on ordinary polyglot repos.
 - feat(audit,mcp): `ap audit --cross-contract [PATH] [--contract <name>] [--symbol <fn>] [--depth <N>] [--unguarded-only] [--json]` + MCP `ap_trace(cross_contract=true, unguarded_only=true)` and `ap_call("ap_audit")` delivering deterministic, prioritized DeFi security audit reports (unguarded inter-procedural CEI, unguarded callbacks, shared mutable storage) while preserving the 37-tool MCP catalog budget.

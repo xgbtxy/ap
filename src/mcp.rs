@@ -6,7 +6,7 @@ fn mcp_tools_schema() -> Value {
     let mut tools = json!([
         {
             "name": "ap_read",
-            "description": "AST/universal reader: Py/TS/JS/Go/Rust/C/C++/Solidity/Vyper/Move --symbol/--outline & batch `targets`, .docx/.xlsx/.pptx/.pdf/.sqlite/.gz, .asar/.zip/.vsix/.jar/.whl archives, PE/ELF/Mach-O headers/RVA/VA/XREF/find_bytes, minified JS (--offset/--chars/--pretty), SourceMaps, GBK, routes, JWT, secrets, structural --diff, and JS-rendered URLs.",
+            "description": "AST/universal reader: Py/TS/JS/Go/Rust/C/C++/Sol/Vyper/Move --symbol/--outline & batch `targets`, .docx/.xlsx/.pptx/.pdf/.sqlite/.gz, archives (.asar/.zip/.vsix/.jar), PE/ELF/Mach-O/XREF, minified JS/SourceMaps/GBK, routes/JWT/secrets/--diff & URLs.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -109,7 +109,7 @@ fn mcp_tools_schema() -> Value {
         },
         {
             "name": "ap_undo",
-            "description": "Named checkpoints, diff-before-restore, and atomic file restore (works inside or outside Git). Supports `action`: `'restore'` (default), `'list'`, `'save'` (`label` + optional `files`/`cwd`), or `'diff'` (`id` or `label`), plus `keep` to preserve checkpoints.",
+            "description": "Named checkpoints, diff-before-restore & atomic restore (in/outside Git): `action`='restore'|'list'|'save' (`label`,`files`,`cwd`)|'diff', plus `keep`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -125,7 +125,7 @@ fn mcp_tools_schema() -> Value {
         },
         {
             "name": "ap_orient",
-            "description": "Call FIRST on any empty or existing project. Returns verified host runtimes (Node/SQLite/Python/Rust/Browser), Tree-sitter code map, reachable files (pruning dead slop), UI controls, API routes, and broken DOM #id or route mismatches in <30ms.",
+            "description": "Call FIRST on any project (<30ms): verified host runtimes, Tree-sitter code map, reachable files, UI controls, API routes & DOM #id/route mismatches.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -135,7 +135,7 @@ fn mcp_tools_schema() -> Value {
         },
         {
             "name": "ap_impact",
-            "description": "Call BEFORE changing any shared function, class, struct, interface, route, or file across modules. Maps exact Tree-sitter AST callers (`symbol`) OR cross-file outbound imports, multi-hop inbound importers, exported symbols & dependency cycles (`file`) in <25ms.",
+            "description": "Call BEFORE editing shared symbols/files (<25ms): Tree-sitter AST callers (`symbol`) OR cross-file imports/importers/exports & cycles (`file`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -150,7 +150,7 @@ fn mcp_tools_schema() -> Value {
         },
         {
             "name": "ap_edit",
-            "description": "Atomically create or edit multiple files in 1 call with zero shell-quoting issues. Cleans UTF-8 BOM/UTF-16LE, validates Tree-sitter AST syntax BEFORE writing to disk, and proactively warns if a modified function/type signature has untouched downstream callers (`[BLAST RADIUS]`).",
+            "description": "Atomically create/edit files in 1 call (zero quoting issues): cleans BOM/UTF-16LE, validates AST syntax pre-write & warns on untouched callers (`[BLAST RADIUS]`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -216,7 +216,7 @@ fn mcp_tools_schema() -> Value {
         },
         {
             "name": "ap_smoke",
-            "description": "Verify web/API apps on Windows/macOS/Linux without hanging terminals or leaking zombie processes. Auto-starts server on a free PORT, drives real headless Edge/Chrome CDP (OPEN /, FILL #id text, SELECT #id val, CLICK #id or text=Btn, EVAL <js>) + UTF-8 HTTP requests, checks 0 JS pageerror/console.error/server-stderr crashes, and kills all process trees.",
+            "description": "Verify web/API apps cleanly: auto-starts server on free PORT, drives headless Edge/Chrome CDP (OPEN/FILL/SELECT/CLICK/EVAL) + HTTP, checks 0 JS/stderr crashes & kills process trees.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -547,7 +547,7 @@ fn mcp_tools_schema() -> Value {
         },
         {
             "name": "ap_exec",
-            "description": "Run shell, build, git, package-manager, Python or Node commands on Windows/macOS/Linux WITHOUT PowerShell `&&`/`curl`/heredoc syntax crashes, GBK/BOM encoding mojibake, pipe deadlocks, or noisy log floods. Automatically heals Windows commands, frees locked ports (`free_port`), kills hung process trees on timeout, and compresses >1.8KB logs.",
+            "description": "Run shell/build/git/Python/Node cleanly: heals Windows PowerShell `&&`/curl/heredoc/GBK/BOM issues, frees ports (`free_port`), kills hung trees & compresses >1.8KB logs.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -578,7 +578,7 @@ fn mcp_tools_schema() -> Value {
     let mut extra = vec![
         json!({
             "name": "ap_rename",
-            "description": "Tree-sitter AST-exact workspace symbol rename (`old_name`+`new_name`) OR structural AST pattern codemod/rewrite (`pattern`+`replacement`, supporting `$VAR` and `$$$ARGS`, across Py/TS/TSX/JS/Go/Rust/C/C++/Solidity/Vyper/Move). Never touches comments or strings, validates 100% syntax before writing, records an `ap_undo` checkpoint, and supports `dry_run` + `run_tests` rollback.",
+            "description": "AST workspace symbol rename (`old_name`+`new_name`) or pattern codemod (`pattern`+`replacement`, `$VAR`/`$$$ARGS`): skips comments/strings, validates syntax, `ap_undo` checkpoint, `dry_run`+`run_tests` rollback.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -653,7 +653,7 @@ fn mcp_tools_schema() -> Value {
         }),
         json!({
             "name": "ap_recall",
-            "description": "Sub-ms SQLite FTS5 micro-memory vault with feedback & baton sync: match|add|sync|feedback|sync_baton|stats|verify.",
+            "description": "Sub-ms SQLite FTS5 micro-memory vault & co-read associative graph: match|query|get|add|link|unlink|sync|feedback|sync_baton|stats|verify.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -663,12 +663,15 @@ fn mcp_tools_schema() -> Value {
                     "scope": { "type": "string" },
                     "weight": { "type": "number" },
                     "section": { "type": "string" },
+                    "cue": { "type": "string" },
                     "path": { "type": "string" },
                     "glob": { "type": "string" },
                     "prune": { "type": "boolean" },
                     "query": { "type": "string" },
                     "files": { "type": "string" },
                     "top": { "type": "integer" },
+                    "related": { "type": "boolean" },
+                    "session": { "type": "string" },
                     "triggers": { "type": "string" },
                     "rule": { "type": "string" },
                     "kind": { "type": "string" },
@@ -677,6 +680,9 @@ fn mcp_tools_schema() -> Value {
                     "evidence": { "type": "string" },
                     "constraint": { "type": "string" },
                     "id": { "type": "string" },
+                    "from_id": { "type": "string" },
+                    "to_id": { "type": "string" },
+                    "bidirectional": { "type": "boolean" },
                     "outcome": { "type": "string" },
                     "only": { "type": "string" },
                     "prune_stale": { "type": "boolean" }
@@ -686,7 +692,7 @@ fn mcp_tools_schema() -> Value {
         }),
         json!({
             "name": "ap_changes",
-            "description": "Git-diff & symbol history impact brief (<35ms in-process): maps modified AST symbols, untouched callers & related tests for working-tree changes, OR when `history_file` is provided, extracts symbol/line commit history, blame authorship & temporal co-change files.",
+            "description": "Git-diff & symbol history brief (<35ms): modified AST symbols, untouched callers & tests, or `history_file` commit history, blame & co-change files.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -745,6 +751,27 @@ fn mcp_tools_schema() -> Value {
                 "required": ["action"]
             }
         }),
+        json!({
+            "name": "ap_audit",
+            "description": "Cross-contract inter-procedural CEI reentrancy auditor (`cross_contract=true`) or session telemetry auditor.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cross_contract": { "type": "boolean" },
+                    "path": { "type": "string" },
+                    "cwd": { "type": "string" },
+                    "contract": { "type": "string" },
+                    "symbol": { "type": "string" },
+                    "depth": { "type": "integer" },
+                    "unguarded_only": { "type": "boolean" },
+                    "json": { "type": "boolean" },
+                    "home": { "type": "string" },
+                    "max_sessions": { "type": "integer" },
+                    "compare": { "type": "boolean" },
+                    "no_cache": { "type": "boolean" }
+                }
+            }
+        }),
     ];
     if let Value::Array(ref mut arr) = tools {
         arr.append(&mut extra);
@@ -789,7 +816,7 @@ fn meta_tools_schema() -> Vec<Value> {
     vec![
         json!({
             "name": "ap_discover",
-            "description": "Search and load any of ap's 37 specialist tools by keyword/category (binaries, Win32 pipes/reg/acl/services, HTTP AuthZ/CORS, CDP, WebSocket, AST rename, OWASP sec, baton, etc.) without paying 11k schema tokens up front.",
+            "description": "Search and load any of ap's 38 specialist tools by keyword/category (binaries, Win32 pipes/reg/acl/services, HTTP AuthZ/CORS, CDP, WebSocket, AST rename, OWASP sec, baton, etc.) without paying 11k schema tokens up front.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1126,7 +1153,8 @@ fn tool_output_schema_for(name: &str) -> Value {
             },
             "additionalProperties": true
         }),
-        "ap_sieve" | "ap_baton" | "ap_recall" | "ap_read" | "ap_orient" | "ap_exec" => json!({
+        "ap_sieve" | "ap_baton" | "ap_recall" | "ap_read" | "ap_orient" | "ap_exec"
+        | "ap_audit" => json!({
             "type": "object",
             "properties": {
                 "ok": { "type": "boolean" },
@@ -2346,16 +2374,6 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
                 );
                 if unguarded_only {
                     rep.cei_hazards.retain(|h| !h.reentrancy_guarded);
-                    rep.summary.total_cei_hazards = rep.cei_hazards.len();
-                    rep.summary.unguarded_cei_hazards = rep.cei_hazards.len();
-                    rep.summary.guarded_cei_hazards = 0;
-                    let inter_cnt = rep
-                        .cei_hazards
-                        .iter()
-                        .filter(|h| h.inter_procedural)
-                        .count();
-                    rep.summary.inter_procedural_cei_hazards = inter_cnt;
-                    rep.summary.unguarded_inter_procedural_cei_hazards = inter_cnt;
                 }
                 let out = ap_atlas::cross_contract::render_cross_contract_md(&rep);
                 record_sub("trace", 0, out.len() as u64, 0, 1, "mcp-xcontract");
@@ -3772,7 +3790,7 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
                 );
             };
             match action.as_str() {
-                "match" => {
+                "match" | "query" => {
                     let q = args.get("query").and_then(Value::as_str).unwrap_or("");
                     let files_raw = args.get("files").and_then(Value::as_str).unwrap_or("");
                     let file_list: Vec<String> = files_raw
@@ -3782,6 +3800,9 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
                         .map(String::from)
                         .collect();
                     let top = args.get("top").and_then(Value::as_u64).unwrap_or(3) as usize;
+                    let include_related =
+                        args.get("related").and_then(Value::as_bool).unwrap_or(true);
+                    let session = args.get("session").and_then(Value::as_str).unwrap_or("");
                     let kind_opt = args
                         .get("kind")
                         .and_then(Value::as_str)
@@ -3811,6 +3832,7 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
                         .get("exclude_status")
                         .and_then(Value::as_str)
                         .unwrap_or("obsolete");
+                    let t_all = std::time::Instant::now();
                     match ap_recall::match_rules_iosm(
                         &conn,
                         cwd_p,
@@ -3823,7 +3845,19 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
                         reserve_negative,
                         exclude_status,
                     ) {
-                        Ok((hits, elapsed_ms)) => {
+                        Ok((hits, _)) => {
+                            let seed_ids: Vec<String> = hits.iter().map(|h| h.id.clone()).collect();
+                            let related = if include_related && !seed_ids.is_empty() {
+                                ap_recall::query_related_rules(&conn, &seed_ids, 3, exclude_status)
+                                    .unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
+                            if let Some(primary) = hits.first() {
+                                let _ =
+                                    ap_recall::record_session_access(&conn, session, &primary.id);
+                            }
+                            let elapsed_ms = t_all.elapsed().as_secs_f64() * 1000.0;
                             let negative_constraints: Vec<&ap_recall::RuleMatch> = hits
                                 .iter()
                                 .filter(|h| {
@@ -3847,15 +3881,62 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
                             (
                                 true,
                                 serde_json::to_string_pretty(&json!({
+                                    "ok": true,
                                     "elapsed_ms": (elapsed_ms * 100.0).round() / 100.0,
                                     "negative_constraints": negative_constraints,
                                     "rules": positive_rules,
-                                    "matches": hits
+                                    "matches": hits,
+                                    "related": related
                                 }))
                                 .unwrap_or_default(),
                             )
                         }
                         Err(e) => (false, format!("recall match failed: {e}")),
+                    }
+                }
+                "get" => {
+                    let id = args.get("id").and_then(Value::as_str).unwrap_or("").trim();
+                    if id.is_empty() {
+                        return (
+                            false,
+                            "Pass non-empty `id` for `ap_recall` action='get'.".to_string(),
+                        );
+                    }
+                    let include_related =
+                        args.get("related").and_then(Value::as_bool).unwrap_or(true);
+                    let session = args.get("session").and_then(Value::as_str).unwrap_or("");
+                    let exclude_status = args
+                        .get("exclude_status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("obsolete");
+                    let t0 = std::time::Instant::now();
+                    match ap_recall::get_rule(&conn, cwd_p, id) {
+                        Ok(rule) => {
+                            let related = if include_related {
+                                ap_recall::query_related_rules(
+                                    &conn,
+                                    std::slice::from_ref(&rule.id),
+                                    3,
+                                    exclude_status,
+                                )
+                                .unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
+                            let _ = ap_recall::record_session_access(&conn, session, &rule.id);
+                            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            (
+                                true,
+                                serde_json::to_string_pretty(&json!({
+                                    "ok": true,
+                                    "elapsed_ms": (elapsed_ms * 100.0).round() / 100.0,
+                                    "rule": rule,
+                                    "related": related
+                                }))
+                                .unwrap_or_default(),
+                            )
+                        }
+                        Err(msg) => (false, format!("recall get failed: {msg}")),
                     }
                 }
                 "add" => {
@@ -3885,10 +3966,15 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
                     let scope = args.get("scope").and_then(Value::as_str).unwrap_or("");
                     let weight = args.get("weight").and_then(Value::as_f64).unwrap_or(1.0);
                     let section = args.get("section").and_then(Value::as_str).unwrap_or("");
+                    let cue = args
+                        .get("cue")
+                        .or_else(|| args.get("when"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
                     let evidence = args.get("evidence").and_then(Value::as_str).unwrap_or("");
                     let constraint = args.get("constraint").and_then(Value::as_str).unwrap_or("");
                     let assumptions = args.get("assumptions").and_then(Value::as_str).unwrap_or("");
-                    match ap_recall::add_rule_iosm(
+                    match ap_recall::add_rule_iosm_cued(
                         &conn,
                         cwd_p,
                         triggers,
@@ -3898,9 +3984,12 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
                         scope,
                         weight,
                         section,
+                        cue,
                         evidence,
                         constraint,
                         assumptions,
+                        "agent",
+                        false,
                     ) {
                         Ok(id) => (
                             true,
@@ -3913,10 +4002,70 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
                                 "scope": ap_recall::normalize_scopes(scope),
                                 "weight": weight,
                                 "section": section,
+                                "cue": cue.trim(),
                             }))
                             .unwrap_or_default(),
                         ),
                         Err(e) => (false, format!("recall add failed: {e}")),
+                    }
+                }
+                "link" => {
+                    let from_id = args
+                        .get("from_id")
+                        .or_else(|| args.get("from"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    let to_id = args
+                        .get("to_id")
+                        .or_else(|| args.get("to"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if from_id.is_empty() || to_id.is_empty() {
+                        return (
+                            false,
+                            "Pass non-empty `from_id` and `to_id` for `ap_recall` action='link'."
+                                .to_string(),
+                        );
+                    }
+                    let weight = args.get("weight").and_then(Value::as_f64).unwrap_or(1.0);
+                    let bidir = args
+                        .get("bidirectional")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    match ap_recall::link_rules(&conn, from_id, to_id, weight, bidir) {
+                        Ok(rep) => (true, serde_json::to_string_pretty(&rep).unwrap_or_default()),
+                        Err(msg) => (false, format!("recall link failed: {msg}")),
+                    }
+                }
+                "unlink" => {
+                    let from_id = args
+                        .get("from_id")
+                        .or_else(|| args.get("from"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    let to_id = args
+                        .get("to_id")
+                        .or_else(|| args.get("to"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if from_id.is_empty() || to_id.is_empty() {
+                        return (
+                            false,
+                            "Pass non-empty `from_id` and `to_id` for `ap_recall` action='unlink'."
+                                .to_string(),
+                        );
+                    }
+                    let bidir = args
+                        .get("bidirectional")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    match ap_recall::unlink_rules(&conn, from_id, to_id, bidir) {
+                        Ok(rep) => (true, serde_json::to_string_pretty(&rep).unwrap_or_default()),
+                        Err(msg) => (false, format!("recall unlink failed: {msg}")),
                     }
                 }
                 "verify" => {
@@ -3955,7 +4104,7 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
                 },
                 _ => (
                     false,
-                    "Pass `action`: 'match', 'add', 'sync', 'feedback', 'sync_baton', 'stats', or 'verify' to `ap_recall`."
+                    "Pass `action`: 'match', 'query', 'get', 'add', 'link', 'unlink', 'sync', 'feedback', 'sync_baton', 'stats', or 'verify' to `ap_recall`."
                         .to_string(),
                 ),
             }
@@ -4442,7 +4591,7 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
                 .get("limit")
                 .and_then(Value::as_u64)
                 .unwrap_or(8)
-                .clamp(1, 37) as usize;
+                .clamp(1, 38) as usize;
 
             let q_tokens: Vec<&str> = query
                 .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
@@ -4483,7 +4632,7 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
                     ),
                     "guard" => matches!(
                         tname,
-                        "ap_verify" | "ap_diff_audit" | "ap_guard_pack" | "ap_exec"
+                        "ap_verify" | "ap_diff_audit" | "ap_guard_pack" | "ap_exec" | "ap_audit"
                     ),
                     "baton" => matches!(
                         tname,
@@ -4907,7 +5056,7 @@ fn handle_rpc_request(req: &Value, profile: McpProfile) -> Option<Value> {
                         "name": "agent-primitives",
                         "title": "Agent Primitives",
                         "version": env!("CARGO_PKG_VERSION"),
-                        "description": "Pure-Rust single-binary universal execution core & 37-tool MCP server",
+                        "description": "Pure-Rust single-binary universal execution core & 38-tool MCP server",
                         "websiteUrl": "https://github.com/xgbtxy/ap",
                         "profile": profile.as_str()
                     }
@@ -5138,16 +5287,16 @@ mod mcp_schema_tests {
     fn full_37_tool_mcp_catalog_fits_within_pi_inline_budget() {
         let catalog = mcp_tools_schema();
         let arr = catalog.as_array().unwrap();
-        assert_eq!(arr.len(), 37);
+        assert_eq!(arr.len(), 38);
         let est_tokens = estimate_pi_codemode_tokens(arr);
         assert!(
             est_tokens < 7000,
-            "37-tool Pi codemode declaration estimate too large: {est_tokens} tokens (expected <7000)"
+            "38-tool Pi codemode declaration estimate too large: {est_tokens} tokens (expected <7000)"
         );
         let raw_bytes = catalog.to_string().len();
         assert!(
             raw_bytes < 36_000,
-            "raw 37-tool catalog payload too large: {raw_bytes}B"
+            "raw 38-tool catalog payload too large: {raw_bytes}B"
         );
     }
 
@@ -5277,24 +5426,172 @@ contract Vault {
             !out_tr.contains("redeemGuarded"),
             "unguarded_only must filter guarded paths: {out_tr}"
         );
+        // P1 regression guard: `ap_trace(unguarded_only=true)` must preserve true corpus summary
+        // totals (`2 CEI hazards (1 unguarded, 1 guarded, 2 inter-procedural, 1 unguarded inter-procedural)`)
+        // matching `ap_audit` instead of zeroing `guarded`.
+        assert!(
+            out_tr.contains(
+                "2 CEI hazards (1 unguarded, 1 guarded, 2 inter-procedural, 1 unguarded inter-procedural)"
+            ),
+            "ap_trace(unguarded_only=true) must preserve accurate guarded/total summary: {out_tr}"
+        );
+        assert!(
+            out_tr.contains("(filtered: showing 1 of 2 total)"),
+            "ap_trace(unguarded_only=true) must label filtered view: {out_tr}"
+        );
 
-        let (ok_aud, out_aud) = dispatch_tool_call(
-            "ap_call",
+        // P1 regression guard: `ap_audit` is natively registered in `mcp_tools_schema()` (`tools/list`)
+        // and discoverable via `ap_discover(category='guard')` as well as direct `tools/call`.
+        let catalog = mcp_tools_schema();
+        let audit_tool = catalog
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "ap_audit")
+            .expect("ap_audit must be registered in mcp_tools_schema()");
+        let audit_props = &audit_tool["inputSchema"]["properties"];
+        for expected_prop in [
+            "cross_contract",
+            "path",
+            "cwd",
+            "contract",
+            "symbol",
+            "depth",
+            "unguarded_only",
+            "json",
+            "home",
+            "max_sessions",
+            "compare",
+            "no_cache",
+        ] {
+            assert!(
+                audit_props.get(expected_prop).is_some(),
+                "ap_audit inputSchema missing property `{expected_prop}`: {audit_props}"
+            );
+        }
+
+        let (ok_disc, out_disc) = dispatch_tool_call(
+            "ap_discover",
             &json!({
-                "tool": "ap_audit",
-                "arguments": {
-                    "cross_contract": true,
-                    "path": tmp.path().to_string_lossy(),
-                    "unguarded_only": true,
-                    "json": true
-                }
+                "query": "ap_audit",
+                "category": "guard",
+                "include_schema": true
             }),
         );
-        assert!(ok_aud, "ap_audit via ap_call failed: {out_aud}");
+        assert!(ok_disc, "ap_discover ap_audit failed: {out_disc}");
+        let disc_json: Value = serde_json::from_str(&out_disc).unwrap();
+        assert_eq!(disc_json["tools"][0]["name"], "ap_audit");
+
+        let (ok_aud, out_aud) = dispatch_tool_call(
+            "ap_audit",
+            &json!({
+                "cross_contract": true,
+                "path": tmp.path().to_string_lossy(),
+                "unguarded_only": true,
+                "json": true
+            }),
+        );
+        assert!(ok_aud, "direct ap_audit call failed: {out_aud}");
         let parsed: Value = serde_json::from_str(&out_aud).unwrap();
         assert_eq!(parsed["mode"], "cross_contract");
+        assert_eq!(parsed["summary"]["total_cei_hazards"], 2);
+        assert_eq!(parsed["summary"]["unguarded_cei_hazards"], 1);
+        assert_eq!(parsed["summary"]["guarded_cei_hazards"], 1);
         assert_eq!(parsed["findings"].as_array().unwrap().len(), 1);
         assert_eq!(parsed["findings"][0]["fn"], "redeemUnsafe");
         assert_eq!(parsed["findings"][0]["inter_procedural"], true);
+    }
+
+    #[test]
+    fn mcp_ap_recall_exposes_cue_get_query_link_unlink_and_top3_related() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("mcp_recall.db");
+        let store_s = store.to_string_lossy().to_string();
+        let cwd_s = tmp.path().to_string_lossy().to_string();
+
+        let add_one = |trig: &str, rule: &str, cue: &str| -> String {
+            let (ok, out) = dispatch_tool_call(
+                "ap_recall",
+                &json!({
+                    "action": "add",
+                    "cwd": cwd_s,
+                    "store": store_s,
+                    "triggers": trig,
+                    "rule": rule,
+                    "cue": cue
+                }),
+            );
+            assert!(ok, "ap_recall add failed: {out}");
+            let v: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["cue"].as_str().unwrap(), cue);
+            v["id"].as_str().unwrap().to_string()
+        };
+
+        let id_a = add_one(
+            "api/login.rs",
+            "Verify CSRF double-submit token.",
+            "When editing login handlers",
+        );
+        let id_b = add_one(
+            "api/cookie.rs",
+            "Set HttpOnly + Secure + SameSite=Lax.",
+            "When issuing session cookies",
+        );
+        let id_c = add_one(
+            "api/audit.rs",
+            "Record login_success audit event.",
+            "When changing auth flow",
+        );
+
+        // Build co-read transitions in session `mcp-s1`: id_a -> id_b (1.0), id_a -> id_c (0.5)
+        for id in [&id_a, &id_b, &id_c] {
+            let (ok, out) = dispatch_tool_call(
+                "ap_recall",
+                &json!({
+                    "action": "get",
+                    "cwd": cwd_s,
+                    "store": store_s,
+                    "session": "mcp-s1",
+                    "id": id
+                }),
+            );
+            assert!(ok, "ap_recall get failed: {out}");
+        }
+
+        let (ok_q, out_q) = dispatch_tool_call(
+            "ap_recall",
+            &json!({
+                "action": "query",
+                "cwd": cwd_s,
+                "store": store_s,
+                "session": "mcp-s2",
+                "query": "CSRF double-submit",
+                "top": 1,
+                "related": true
+            }),
+        );
+        assert!(ok_q, "ap_recall query failed: {out_q}");
+        let qv: Value = serde_json::from_str(&out_q).unwrap();
+        assert_eq!(qv["matches"][0]["id"], id_a);
+        let rel = qv["related"].as_array().unwrap();
+        assert_eq!(rel.len(), 2);
+        assert_eq!(rel[0]["id"], id_b);
+        assert_eq!(rel[0]["weight"], 1.0);
+        assert_eq!(rel[1]["id"], id_c);
+        assert_eq!(rel[1]["weight"], 0.5);
+
+        let (ok_ul, out_ul) = dispatch_tool_call(
+            "ap_recall",
+            &json!({
+                "action": "unlink",
+                "cwd": cwd_s,
+                "store": store_s,
+                "from_id": id_a,
+                "to_id": id_b
+            }),
+        );
+        assert!(ok_ul, "ap_recall unlink failed: {out_ul}");
+        let ulv: Value = serde_json::from_str(&out_ul).unwrap();
+        assert_eq!(ulv["removed_edges"], 1);
     }
 }

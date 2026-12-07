@@ -2643,7 +2643,7 @@ pub fn cmd_doctor(as_json: bool) -> i32 {
     );
     let wired_n = wired_harnesses.as_array().map(|a| a.len()).unwrap_or(0);
     println!(
-        "  [OK] Adapter Layers    : Core v{} (37 MCP tools, 390 idle tok) | model_profile={active_model_profile} (custom={}) | wired_adapters={wired_n}",
+        "  [OK] Adapter Layers    : Core v{} (38 MCP tools, 390 idle tok) | model_profile={active_model_profile} (custom={}) | wired_adapters={wired_n}",
         env!("CARGO_PKG_VERSION"),
         stored_profile.is_some()
     );

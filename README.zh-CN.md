@@ -1,7 +1,7 @@
 <div align="center">
   <img src="./assets/logo.svg" width="60" height="60" alt="ap logo" />
   <h1>ap</h1>
-  <p><strong>一条命令装上 37 个 MCP 工具：让编程与桌面智能体在 Windows / Mac 上快 2 倍、稳如磐石。</strong></p>
+  <p><strong>一条命令装上 38 个 MCP 工具：让编程与桌面智能体在 Windows / Mac 上快 2 倍、稳如磐石。</strong></p>
   <p>
     <a href="https://github.com/xgbtxy/ap/actions/workflows/ci.yml"><img src="https://github.com/xgbtxy/ap/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <a href="https://github.com/xgbtxy/ap/releases/latest"><img src="https://img.shields.io/github/v/release/xgbtxy/ap?color=22c55e&label=%E7%9B%B4%E6%8E%A5%E4%B8%8B%E8%BD%BD" alt="Latest Release" /></a>
@@ -25,12 +25,12 @@
 
 **固定版本、可校验（推荐）：**
 - **官方 MCP Registry：** `io.github.xgbtxy/ap`（[搜索](https://registry.modelcontextprotocol.io/v0/servers?search=io.github.xgbtxy/ap)）—— 双轨分发：五平台 `.mcpb` 包（SHA-256 固化）+ 多架构 `oci` 镜像（`ghcr.io/xgbtxy/ap`），统一声明在 `server.json`。
-- **在线试用与检视（Glama）：** 在 [glama.ai/mcp/servers/xgbtxy/ap](https://glama.ai/mcp/servers/xgbtxy/ap) 浏览全部 37 个工具、查看质量评分，或用 [MCP Inspector](https://glama.ai/mcp/inspector) 在线测试。
+- **在线试用与检视（Glama）：** 在 [glama.ai/mcp/servers/xgbtxy/ap](https://glama.ai/mcp/servers/xgbtxy/ap) 浏览全部 38 个工具、查看质量评分，或用 [MCP Inspector](https://glama.ai/mcp/inspector) 在线测试。
 - **Scoop（Windows）：** `scoop install https://raw.githubusercontent.com/xgbtxy/ap/main/packaging/scoop/ap.json`
 - **Homebrew（macOS/Linux）：** `brew install --formula https://raw.githubusercontent.com/xgbtxy/ap/main/packaging/homebrew/ap.rb`
-- **Docker / GHCR MCP（`linux/amd64` + `linux/arm64`，37 个工具）：** `docker run -i --rm ghcr.io/xgbtxy/ap:latest`（挂载本地仓库可附加 `-v "$PWD:/workspace:ro"`）。
-- **Cargo：** `cargo install --git https://github.com/xgbtxy/ap --tag v2.105.0 --locked`
-- **发布二进制 + 校验和：** 从 [v2.105.0](https://github.com/xgbtxy/ap/releases/tag/v2.105.0) 下载，对照 `SHA256SUMS` 校验（`sha256sum -c SHA256SUMS --ignore-missing`，Windows 用 `Get-FileHash -Algorithm SHA256`）。
+- **Docker / GHCR MCP（`linux/amd64` + `linux/arm64`，38 个工具）：** `docker run -i --rm ghcr.io/xgbtxy/ap:latest`（挂载本地仓库可附加 `-v "$PWD:/workspace:ro"`）。
+- **Cargo：** `cargo install --git https://github.com/xgbtxy/ap --tag v2.106.0 --locked`
+- **发布二进制 + 校验和：** 从 [v2.106.0](https://github.com/xgbtxy/ap/releases/tag/v2.106.0) 下载，对照 `SHA256SUMS` 校验（`sha256sum -c SHA256SUMS --ignore-missing`，Windows 用 `Get-FileHash -Algorithm SHA256`）。
 - **Antigravity：** 复制自包含 [`plugin/`](./plugin/plugin.json) 包并运行 `plugin/install.ps1` / `plugin/install.sh`。
 
 **一行快装（跟随 `main`，未固定版本）：**
@@ -47,7 +47,9 @@ curl -fsSL https://raw.githubusercontent.com/xgbtxy/ap/main/install.sh | sh
 
 > **喜欢直接下载单文件？** 点击直链下载（**[Windows 64位 `ap.exe` (.zip)](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-pc-windows-msvc.zip)** · **[macOS M芯片](https://github.com/xgbtxy/ap/releases/latest/download/ap-aarch64-apple-darwin.tar.gz)** · **[macOS Intel](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-apple-darwin.tar.gz)** · **[Linux x64](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-unknown-linux-musl.tar.gz)** · **[Linux ARM64](https://github.com/xgbtxy/ap/releases/latest/download/ap-aarch64-unknown-linux-gnu.tar.gz)**），解压运行 `ap init` 即可。随时可用 `ap uninstall` 一键干净还原。
 
-> **v2.105.0 跨合约调用图、存储读写映射与 CEI 重入风险追踪（`ap atlas trace --cross-contract`）：** 零外部依赖、亚 50ms 跨合约/跨文件调用图、接口-实现解析（`interface_impls`）、可变存储状态变量读写映射（`shared_storage`）、回调/Hook 入口提取与 CEI 重入风险追踪（区分 `nonReentrant`/`@nonreentrant` 防护状态），覆盖 **Solidity（`.sol`）**、**Vyper（`.vy`/`.vyi`）**、**Sui/Aptos Move（`.move`）** 与严格门控的 **Solana/Anchor（`.rs`，普通 Rust 0 误报）**，同步接入 `ap atlas trace [ROOT] --cross-contract` 与 MCP `ap_trace(cross_contract=true)`。
+> **v2.106.0 亚毫秒级 SQLite 共读联想记忆图（`ap recall` & `ap_recall`）：** 零外部依赖内置 SQLite 共读转移图（`recall_transitions` + `recall_session_reads`，`<1ms` WAL 执行，旧库无缝幂等迁移），支持 `--cue`/`--when` 触发提示词（纳入 FTS5 索引）、最近 3 步会话共读 `[1.0, 0.5, 0.25]` 衰减累加、`< 0.05` 低权边自动修剪、`ap recall query`/`get`/`link`/`unlink`、Top-3 `--related` 跨模块关联规则连带召回，以及 `ap_audit` 原生接入 MCP `tools/list`（38 工具仍严控 `<36KB` 内联预算）。
+
+> **跨合约调用图、存储读写映射与过程间 CEI 重入风险审计（`ap atlas trace --cross-contract` & `ap audit --cross-contract`）：** 零外部依赖、亚 50ms 跨合约/跨文件调用图、接口-实现解析（`interface_impls`）、可变存储状态变量读写映射（`shared_storage`）、回调/Hook 入口提取与 CEI 重入风险追踪（区分 `nonReentrant`/`@nonreentrant` 防护状态），覆盖 **Solidity（`.sol`）**、**Vyper（`.vy`/`.vyi`）**、**Sui/Aptos Move（`.move`）** 与严格门控的 **Solana/Anchor（`.rs`，普通 Rust 0 误报）**，同步接入 `ap atlas trace [ROOT] --cross-contract` 与 MCP `ap_trace(cross_contract=true)`。
 
 > **v2.103.0 原生 Move（Sui/Aptos）AST 与 Move + Solana/Anchor 12 轴 Web3 安全攻击面：** 零外部依赖全链路支持 **Move（`.move`，Sui Move 2024 与 Aptos Move）** 原生 AST（`module`、`public`/`entry`/`native`/`macro fun`、`struct` 能力约束、`enum`、`const`、`spec`、嵌套 `/* /* ... */ */` 注释、`Move.toml` `[addresses]`/`sources/` 模块依赖解析、`splice check` `move` 精确计数）、`.move` 门控 6 轴 Move DeFi 安全攻击面（`move_entry_access`/`move_value_transfer`/`move_unchecked_math`/`move_flash_hot_potato`/`move_dynamic_field_upgrade`/`move_oracle_clock_rand`）以及 Solana/Anchor 门控 6 轴 Rust 安全攻击面（`anchor_unchecked_account`/`anchor_cpi_invoke`/`anchor_pda_seeds`/`anchor_init_reinit_close`/`anchor_math_precision`/`anchor_signer_owner_auth`，普通 Rust 仓 0 误报），原生 AST 扩展至 **10 种语言**。
 

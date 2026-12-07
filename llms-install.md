@@ -1,6 +1,6 @@
 # Installing `ap` (Agent Primitives) MCP Server
 
-`ap` is a zero-dependency, single-binary Rust CLI and 37-tool Model Context Protocol (MCP) stdio server (`io.github.xgbtxy/ap`) providing native 10-language AST reading/editing (Python, TypeScript, JavaScript, Rust, Go, C, C++20, Solidity, Vyper, Move), SQLite FTS5 log compression, headless CDP QA, and Win32 Job Object sandboxing. It runs 100% locally with **zero API keys required**.
+`ap` is a zero-dependency, single-binary Rust CLI and 38-tool Model Context Protocol (MCP) stdio server (`io.github.xgbtxy/ap`) providing native 10-language AST reading/editing (Python, TypeScript, JavaScript, Rust, Go, C, C++20, Solidity, Vyper, Move), SQLite FTS5 log compression, headless CDP QA, and Win32 Job Object sandboxing. It runs 100% locally with **zero API keys required**.
 
 ## Step 1 — Install Binary (Choose One)
 
@@ -24,7 +24,7 @@ curl -fsSL https://raw.githubusercontent.com/xgbtxy/ap/main/install.sh | sh
 
 ### Docker / Multi-Arch OCI (`linux/amd64` + `linux/arm64`)
 ```bash
-docker pull ghcr.io/xgbtxy/ap:2.105.0
+docker pull ghcr.io/xgbtxy/ap:2.106.0
 ```
 
 ## Step 2 — Verify Installation
@@ -76,4 +76,4 @@ Add `ap` to your Cline MCP configuration file (`cline_mcp_settings.json`):
 
 ## Step 4 — Smoke Test
 
-In Cline, verify the server is connected and responsive by invoking `ap_orient` on the current workspace directory (or checking that all 37 tools are listed under the `ap` server entry).
+In Cline, verify the server is connected and responsive by invoking `ap_orient` on the current workspace directory (or checking that all 38 tools are listed under the `ap` server entry).

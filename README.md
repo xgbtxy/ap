@@ -1,7 +1,7 @@
 <div align="center">
   <img src="./assets/logo.svg" width="60" height="60" alt="ap logo" />
   <h1>ap</h1>
-  <p><strong>Install AI-agent superpowers in one command: 37 MCP tools that make coding &amp; desktop agents 2x faster and rock-solid on Windows &amp; macOS.</strong></p>
+  <p><strong>Install AI-agent superpowers in one command: 38 MCP tools that make coding &amp; desktop agents 2x faster and rock-solid on Windows &amp; macOS.</strong></p>
   <p>
     <a href="https://github.com/xgbtxy/ap/actions/workflows/ci.yml"><img src="https://github.com/xgbtxy/ap/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <a href="https://github.com/xgbtxy/ap/releases/latest"><img src="https://img.shields.io/github/v/release/xgbtxy/ap?color=22c55e&label=download" alt="Latest Release" /></a>
@@ -25,12 +25,12 @@ No `Python`, no `Node`, no `Playwright`, no `Docker`, and **zero new commands to
 
 **Pinned & verifiable (recommended):**
 - **Official MCP Registry:** `io.github.xgbtxy/ap` ([search](https://registry.modelcontextprotocol.io/v0/servers?search=io.github.xgbtxy/ap)) — dual distribution via five cross-platform `.mcpb` bundles (SHA-256 pinned) and the multi-arch `oci` image (`ghcr.io/xgbtxy/ap`) in `server.json`.
-- **Try & Inspect Online (Glama):** browse all 37 tools, check the quality score and test the server in the browser at [glama.ai/mcp/servers/xgbtxy/ap](https://glama.ai/mcp/servers/xgbtxy/ap) or with the [MCP Inspector](https://glama.ai/mcp/inspector).
+- **Try & Inspect Online (Glama):** browse all 38 tools, check the quality score and test the server in the browser at [glama.ai/mcp/servers/xgbtxy/ap](https://glama.ai/mcp/servers/xgbtxy/ap) or with the [MCP Inspector](https://glama.ai/mcp/inspector).
 - **Scoop (Windows):** `scoop install https://raw.githubusercontent.com/xgbtxy/ap/main/packaging/scoop/ap.json`
 - **Homebrew (macOS/Linux):** `brew install --formula https://raw.githubusercontent.com/xgbtxy/ap/main/packaging/homebrew/ap.rb`
-- **Docker / GHCR MCP (`linux/amd64` + `linux/arm64`, 37 tools):** `docker run -i --rm ghcr.io/xgbtxy/ap:latest` (add `-v "$PWD:/workspace:ro"` to inspect a local repository).
-- **Cargo:** `cargo install --git https://github.com/xgbtxy/ap --tag v2.105.0 --locked`
-- **Release binary + checksum:** download from [v2.105.0](https://github.com/xgbtxy/ap/releases/tag/v2.105.0), then verify against `SHA256SUMS` (`sha256sum -c SHA256SUMS --ignore-missing`, or `Get-FileHash -Algorithm SHA256` on Windows).
+- **Docker / GHCR MCP (`linux/amd64` + `linux/arm64`, 38 tools):** `docker run -i --rm ghcr.io/xgbtxy/ap:latest` (add `-v "$PWD:/workspace:ro"` to inspect a local repository).
+- **Cargo:** `cargo install --git https://github.com/xgbtxy/ap --tag v2.106.0 --locked`
+- **Release binary + checksum:** download from [v2.106.0](https://github.com/xgbtxy/ap/releases/tag/v2.106.0), then verify against `SHA256SUMS` (`sha256sum -c SHA256SUMS --ignore-missing`, or `Get-FileHash -Algorithm SHA256` on Windows).
 - **Antigravity:** copy the self-contained [`plugin/`](./plugin/plugin.json) bundle and run `plugin/install.ps1` / `plugin/install.sh`.
 
 **Quick one-liner (tracks `main`, unpinned):**
@@ -46,6 +46,8 @@ curl -fsSL https://raw.githubusercontent.com/xgbtxy/ap/main/install.sh | sh
 ```
 
 > **Prefer direct download?** Grab the standalone binary (**[Windows x64 `.zip`](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-pc-windows-msvc.zip)** · **[macOS Apple Silicon](https://github.com/xgbtxy/ap/releases/latest/download/ap-aarch64-apple-darwin.tar.gz)** · **[macOS Intel](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-apple-darwin.tar.gz)** · **[Linux x64](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-unknown-linux-musl.tar.gz)** · **[Linux ARM64](https://github.com/xgbtxy/ap/releases/latest/download/ap-aarch64-unknown-linux-gnu.tar.gz)**) and run `ap init`. Remove cleanly anytime via `ap uninstall`.
+
+> **v2.106.0 Sub-Millisecond SQLite Co-Read Associative Memory Graph (`ap recall` & `ap_recall`):** Zero-dependency bundled-SQLite co-read transition graph (`recall_transitions` + `recall_session_reads`, `<1ms` WAL execution, seamless idempotent schema migration) with `--cue`/`--when` trigger hints indexed in FTS5, `[1.0, 0.5, 0.25]` 3-step session co-read decay accumulation, `< 0.05` automatic low-weight edge pruning, `ap recall query`/`get`/`link`/`unlink`, Top-3 `--related` cross-module associative rule expansion, and native `ap_audit` discovery in MCP `tools/list` (38 tools within `<36KB` inline budget).
 
 > **Cross-Contract Callgraph, Storage R/W & Inter-Procedural CEI Auditor (`ap atlas trace --cross-contract` & `ap audit --cross-contract`):** Zero-dependency sub-50ms cross-contract callgraph, interface-to-implementation resolution, mutable storage state R/W mapping (`shared_storage`), callback/hook extraction, and bounded depth-4 inter-procedural Checks-Effects-Interactions (CEI) reentrancy tracing (across internal/private/inherited/library helpers, with `nonReentrant`/`@nonreentrant`/mutex guard classification and `file:line` witness paths) across **Solidity (`.sol`)**, **Vyper (`.vy`/`.vyi`)**, **Sui/Aptos Move (`.move`)**, and strictly-gated **Solana/Anchor (`.rs`, zero ordinary-Rust false positives)** via `ap audit --cross-contract [PATH] [--unguarded-only] [--json]`, `ap atlas trace [ROOT] --cross-contract`, and MCP `ap_trace(cross_contract=true)`.
 

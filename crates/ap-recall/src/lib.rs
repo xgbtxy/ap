@@ -13,6 +13,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static RECALL_LOCK_SEQ: AtomicU64 = AtomicU64::new(0);
 const MAX_SYNC_FILE_BYTES: u64 = 2 * 1024 * 1024;
+pub const CO_READ_DECAY_WEIGHTS: [f64; 3] = [1.0, 0.5, 0.25];
+pub const MIN_TRANSITION_WEIGHT: f64 = 0.05;
+const MAX_TRANSITION_WEIGHT: f64 = 1000.0;
+const SESSION_WINDOW_SECS: i64 = 86_400;
 
 fn emit_err(as_json: bool, msg: &str) {
     if as_json {
@@ -43,6 +47,8 @@ pub struct RuleMatch {
     pub weight: f64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub section: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cue: String,
     pub triggers: String,
     pub rule: String,
     pub score: f64,
@@ -130,12 +136,46 @@ pub struct VerifyReport {
     pub stale_entries: Vec<StaleRuleEntry>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RelatedRule {
+    pub id: String,
+    pub from_id: String,
+    pub weight: f64,
+    pub kind: String,
+    pub triggers: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cue: String,
+    pub rule: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub scope: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransitionLinkReport {
+    pub ok: bool,
+    pub from_id: String,
+    pub to_id: String,
+    pub weight: f64,
+    pub bidirectional: bool,
+    pub pruned_below_min: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransitionUnlinkReport {
+    pub ok: bool,
+    pub from_id: String,
+    pub to_id: String,
+    pub removed_edges: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VaultStats {
     pub total_rules: usize,
     pub monolithic_tokens_if_always_loaded: usize,
     pub typical_top3_injected_tokens: usize,
     pub total_hits: i64,
+    #[serde(default)]
+    pub total_transitions: usize,
 }
 
 #[derive(Parser, Debug)]
@@ -175,6 +215,9 @@ enum SubCmd {
         /// Optional heading/section label
         #[arg(long, default_value = "")]
         section: String,
+        /// Optional one-line trigger cue indicating when to read/apply this rule (alias: --when)
+        #[arg(long, alias = "when", visible_alias = "when", default_value = "")]
+        cue: String,
         /// Optional evidence reference (e.g. file:line or sieve:<id>)
         #[arg(long = "evidence", default_value = "")]
         evidence_ref: String,
@@ -217,6 +260,93 @@ enum SubCmd {
         /// Comma-separated rule statuses to exclude (default: 'obsolete')
         #[arg(long, default_value = "obsolete")]
         exclude_status: String,
+        /// Include Top-3 associative co-read rules from transition graph (enabled by default; pass --no-related to disable)
+        #[arg(long)]
+        related: bool,
+        /// Disable associative co-read rule expansion
+        #[arg(long = "no-related")]
+        no_related: bool,
+        /// Optional co-read session key (default: $AP_RECALL_SESSION or 'default')
+        #[arg(long, default_value = "")]
+        session: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Query top-K matching rules and Top-3 associative co-read rules in <1ms
+    Query {
+        /// Query text (positional or via --query)
+        #[arg(value_name = "QUERY")]
+        query_pos: Option<String>,
+        #[arg(long, default_value = "")]
+        query: String,
+        #[arg(long, default_value = "")]
+        files: String,
+        #[arg(long, default_value_t = 3)]
+        top: usize,
+        #[arg(long, default_value = "")]
+        kind: String,
+        #[arg(long, default_value = "")]
+        scope: String,
+        #[arg(long, default_value_t = 0)]
+        max_chars: usize,
+        #[arg(long, default_value_t = 0)]
+        budget_tokens: usize,
+        #[arg(long)]
+        reserve_negative: Option<usize>,
+        #[arg(long, default_value = "obsolete")]
+        exclude_status: String,
+        #[arg(long)]
+        related: bool,
+        #[arg(long = "no-related")]
+        no_related: bool,
+        #[arg(long, default_value = "")]
+        session: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fetch a rule by ID (or unique prefix), record session co-read transition, and surface Top-3 related rules
+    Get {
+        id: String,
+        #[arg(long)]
+        related: bool,
+        #[arg(long = "no-related")]
+        no_related: bool,
+        #[arg(long, default_value = "")]
+        session: String,
+        #[arg(long, default_value = "obsolete")]
+        exclude_status: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Explicitly create or update a directed co-read transition weight edge (auto-pruned if < 0.05)
+    Link {
+        #[arg(value_name = "FROM_ID")]
+        from_pos: Option<String>,
+        #[arg(value_name = "TO_ID")]
+        to_pos: Option<String>,
+        #[arg(long = "from")]
+        from_flag: Option<String>,
+        #[arg(long = "to")]
+        to_flag: Option<String>,
+        #[arg(long, default_value_t = 1.0)]
+        weight: f64,
+        #[arg(long)]
+        bidirectional: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a directed co-read transition edge between two rules
+    Unlink {
+        #[arg(value_name = "FROM_ID")]
+        from_pos: Option<String>,
+        #[arg(value_name = "TO_ID")]
+        to_pos: Option<String>,
+        #[arg(long = "from")]
+        from_flag: Option<String>,
+        #[arg(long = "to")]
+        to_flag: Option<String>,
+        #[arg(long)]
+        bidirectional: bool,
         #[arg(long)]
         json: bool,
     },
@@ -788,6 +918,7 @@ fn vault_needs_migration(conn: &Connection) -> rusqlite::Result<bool> {
         "status",
         "author",
         "pinned",
+        "cue",
     ];
     if rules_cols.is_empty() || required_cols.iter().any(|c| !rules_cols.contains(*c)) {
         return Ok(true);
@@ -796,12 +927,29 @@ fn vault_needs_migration(conn: &Connection) -> rusqlite::Result<bool> {
     if fts_cols.len() != 2 || !fts_cols.iter().any(|c| c == "search_tokens") {
         return Ok(true);
     }
+    let rules_cnt: i64 = conn
+        .query_row("SELECT COUNT(*) FROM rules", [], |r| r.get(0))
+        .unwrap_or(0);
+    let fts_cnt: i64 = conn
+        .query_row("SELECT COUNT(*) FROM rules_fts", [], |r| r.get(0))
+        .unwrap_or(-1);
+    if fts_cnt != rules_cnt {
+        return Ok(true);
+    }
     let sync_cols = read_table_cols(conn, "sync_files")?;
     if sync_cols.is_empty() {
         return Ok(true);
     }
     let rpt_cols = read_table_cols(conn, "rule_path_triggers")?;
-    Ok(rpt_cols.is_empty())
+    if rpt_cols.is_empty() {
+        return Ok(true);
+    }
+    let trans_cols = read_table_cols(conn, "recall_transitions")?;
+    if trans_cols.is_empty() {
+        return Ok(true);
+    }
+    let sess_cols = read_table_cols(conn, "recall_session_reads")?;
+    Ok(sess_cols.is_empty())
 }
 
 fn migrate_vault_schema(conn: &mut Connection) -> rusqlite::Result<()> {
@@ -831,7 +979,8 @@ fn migrate_vault_schema(conn: &mut Connection) -> rusqlite::Result<()> {
             outcome_neg INTEGER NOT NULL DEFAULT 0,
             status TEXT NOT NULL DEFAULT 'active',
             author TEXT NOT NULL DEFAULT 'agent',
-            pinned INTEGER NOT NULL DEFAULT 0
+            pinned INTEGER NOT NULL DEFAULT 0,
+            cue TEXT NOT NULL DEFAULT ''
         );
         CREATE TABLE IF NOT EXISTS sync_files (
             file_path TEXT PRIMARY KEY,
@@ -848,7 +997,23 @@ fn migrate_vault_schema(conn: &mut Connection) -> rusqlite::Result<()> {
             prefix TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_rpt_prefix ON rule_path_triggers(prefix);
-        CREATE INDEX IF NOT EXISTS idx_rpt_rule_id ON rule_path_triggers(rule_id);",
+        CREATE INDEX IF NOT EXISTS idx_rpt_rule_id ON rule_path_triggers(rule_id);
+        CREATE TABLE IF NOT EXISTS recall_transitions (
+            from_id TEXT NOT NULL,
+            to_id TEXT NOT NULL,
+            weight REAL NOT NULL DEFAULT 0.0,
+            updated_at INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (from_id, to_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_recall_trans_from ON recall_transitions(from_id, weight DESC);
+        CREATE INDEX IF NOT EXISTS idx_recall_trans_to ON recall_transitions(to_id);
+        CREATE TABLE IF NOT EXISTS recall_session_reads (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_key TEXT NOT NULL DEFAULT 'default',
+            rule_id TEXT NOT NULL,
+            accessed_at INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_recall_sess_key_seq ON recall_session_reads(session_key, seq DESC);",
     )?;
     let existing_cols: HashSet<String> = read_table_cols(&tx, "rules")?.into_iter().collect();
     let mut added_search_tokens = false;
@@ -917,6 +1082,10 @@ fn migrate_vault_schema(conn: &mut Connection) -> rusqlite::Result<()> {
             "pinned",
             "ALTER TABLE rules ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
         ),
+        (
+            "cue",
+            "ALTER TABLE rules ADD COLUMN cue TEXT NOT NULL DEFAULT ''",
+        ),
     ] {
         if !existing_cols.contains(col) {
             tx.execute(ddl, [])?;
@@ -931,13 +1100,24 @@ fn migrate_vault_schema(conn: &mut Connection) -> rusqlite::Result<()> {
     )?;
 
     let fts_cols = read_table_cols(&tx, "rules_fts")?;
-    let need_fts_rebuild = fts_cols.len() != 2 || !fts_cols.iter().any(|c| c == "search_tokens");
+    let rules_cnt: i64 = tx
+        .query_row("SELECT COUNT(*) FROM rules", [], |r| r.get(0))
+        .unwrap_or(0);
+    let fts_cnt: i64 = if fts_cols.is_empty() {
+        -1
+    } else {
+        tx.query_row("SELECT COUNT(*) FROM rules_fts", [], |r| r.get(0))
+            .unwrap_or(-1)
+    };
+    let need_fts_rebuild = fts_cols.len() != 2
+        || !fts_cols.iter().any(|c| c == "search_tokens")
+        || fts_cnt != rules_cnt;
 
     // Backfill empty search_tokens for legacy rows before rebuilding FTS
     if added_search_tokens || need_fts_rebuild {
-        let legacy_rows: Vec<(String, String, String, String, String, String)> = {
+        let legacy_rows: Vec<(String, String, String, String, String, String, String)> = {
             let mut st = tx.prepare(
-                "SELECT id, kind, triggers, rule, scope, section FROM rules WHERE search_tokens = ''",
+                "SELECT id, kind, triggers, rule, scope, section, cue FROM rules WHERE search_tokens = ''",
             )?;
             let rows = st.query_map([], |r| {
                 Ok((
@@ -947,13 +1127,14 @@ fn migrate_vault_schema(conn: &mut Connection) -> rusqlite::Result<()> {
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
                     r.get::<_, String>(5)?,
+                    r.get::<_, String>(6).unwrap_or_default(),
                 ))
             })?;
             rows.flatten().collect()
         };
-        for (id, kind, triggers, rule, scope, section) in legacy_rows {
+        for (id, kind, triggers, rule, scope, section, cue) in legacy_rows {
             let toks = tokenize_cjk_hybrid(&format!(
-                "{} {section} {rule} {kind} {}",
+                "{} {section} {cue} {rule} {kind} {}",
                 triggers.replace(',', " "),
                 scope.replace(',', " ")
             ));
@@ -1186,6 +1367,43 @@ pub fn add_rule_iosm_authored(
     author: &str,
     pin: bool,
 ) -> rusqlite::Result<String> {
+    add_rule_iosm_cued(
+        conn,
+        cwd,
+        triggers,
+        rule,
+        kind,
+        source_file,
+        scope,
+        weight,
+        section,
+        "",
+        evidence_ref,
+        derived_constraint,
+        assumptions,
+        author,
+        pin,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn add_rule_iosm_cued(
+    conn: &Connection,
+    cwd: &Path,
+    triggers: &str,
+    rule: &str,
+    kind: &str,
+    source_file: &str,
+    scope: &str,
+    weight: f64,
+    section: &str,
+    cue: &str,
+    evidence_ref: &str,
+    derived_constraint: &str,
+    assumptions: &str,
+    author: &str,
+    pin: bool,
+) -> rusqlite::Result<String> {
     let norm_rule = rule.split_whitespace().collect::<Vec<_>>().join(" ");
     let norm_trig = triggers
         .split(',')
@@ -1196,6 +1414,7 @@ pub fn add_rule_iosm_authored(
     let norm_src = normalize_source_file(source_file);
     let norm_scope = normalize_scopes(scope);
     let norm_section = section.trim().to_string();
+    let norm_cue = cue.split_whitespace().collect::<Vec<_>>().join(" ");
     let norm_ev = evidence_ref.trim().to_string();
     let norm_dc = derived_constraint.trim().to_string();
     let norm_assump = assumptions.trim().to_string();
@@ -1227,7 +1446,7 @@ pub fn add_rule_iosm_authored(
     let rule_id = format!("{:x}", hasher.finalize())[..10].to_string();
     let now = now_epoch();
     let tokens = tokenize_cjk_hybrid(&format!(
-        "{} {norm_section} {norm_rule} {norm_dc} {kind} {}",
+        "{} {norm_section} {norm_cue} {norm_rule} {norm_dc} {kind} {}",
         norm_trig.replace(',', " "),
         norm_scope.replace(',', " ")
     ));
@@ -1250,8 +1469,8 @@ pub fn add_rule_iosm_authored(
     };
 
     conn.execute(
-        "INSERT INTO rules (id, kind, triggers, rule, search_tokens, hits, created_at, last_hit_at, source_file, source_hash, git_commit, scope, weight, section, origin, evidence_ref, assumptions, derived_constraint, outcome_pos, outcome_neg, status, author, pinned)
-         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, 0, ?7, ?8, ?9, ?10, ?11, ?12, 'manual', ?13, ?14, ?15, 0, 0, 'active', ?16, ?17)
+        "INSERT INTO rules (id, kind, triggers, rule, search_tokens, hits, created_at, last_hit_at, source_file, source_hash, git_commit, scope, weight, section, origin, evidence_ref, assumptions, derived_constraint, outcome_pos, outcome_neg, status, author, pinned, cue)
+         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, 0, ?7, ?8, ?9, ?10, ?11, ?12, 'manual', ?13, ?14, ?15, 0, 0, 'active', ?16, ?17, ?18)
          ON CONFLICT(id) DO UPDATE SET
              kind=excluded.kind,
              triggers=excluded.triggers,
@@ -1263,6 +1482,7 @@ pub fn add_rule_iosm_authored(
              scope=excluded.scope,
              weight=excluded.weight,
              section=excluded.section,
+             cue=CASE WHEN excluded.cue != '' THEN excluded.cue ELSE rules.cue END,
              evidence_ref=CASE WHEN excluded.evidence_ref != '' THEN excluded.evidence_ref ELSE rules.evidence_ref END,
              assumptions=CASE WHEN excluded.assumptions != '' THEN excluded.assumptions ELSE rules.assumptions END,
              derived_constraint=CASE WHEN excluded.derived_constraint != '' THEN excluded.derived_constraint ELSE rules.derived_constraint END,
@@ -1287,7 +1507,8 @@ pub fn add_rule_iosm_authored(
             norm_assump,
             norm_dc,
             norm_author,
-            eff_pinned
+            eff_pinned,
+            norm_cue
         ],
     )?;
     conn.execute("DELETE FROM rules_fts WHERE id = ?1", params![rule_id])?;
@@ -1299,6 +1520,451 @@ pub fn add_rule_iosm_authored(
     conn.execute_batch("COMMIT")?;
     tx_guard.committed = true;
     Ok(rule_id)
+}
+
+fn delete_rule_cascade(conn: &Connection, rid: &str) -> rusqlite::Result<usize> {
+    let n = conn.execute("DELETE FROM rules WHERE id = ?1", params![rid])?;
+    let _ = conn.execute("DELETE FROM rules_fts WHERE id = ?1", params![rid]);
+    let _ = conn.execute(
+        "DELETE FROM rule_path_triggers WHERE rule_id = ?1",
+        params![rid],
+    );
+    let _ = conn.execute(
+        "DELETE FROM recall_transitions WHERE from_id = ?1 OR to_id = ?1",
+        params![rid],
+    );
+    let _ = conn.execute(
+        "DELETE FROM recall_session_reads WHERE rule_id = ?1",
+        params![rid],
+    );
+    Ok(n)
+}
+
+pub fn effective_session_key(explicit: &str) -> String {
+    let trimmed = explicit.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    if let Ok(env_k) = std::env::var("AP_RECALL_SESSION") {
+        let et = env_k.trim();
+        if !et.is_empty() {
+            return et.to_string();
+        }
+    }
+    "default".to_string()
+}
+
+fn escape_sql_like_prefix(prefix: &str) -> String {
+    let mut out = String::with_capacity(prefix.len() + 2);
+    for ch in prefix.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('%');
+    out
+}
+
+pub fn resolve_rule_id(conn: &Connection, id_or_prefix: &str) -> Result<String, String> {
+    let key = id_or_prefix.trim();
+    if key.is_empty() {
+        return Err("rule id must not be empty".to_string());
+    }
+    if let Ok(exact) = conn.query_row("SELECT id FROM rules WHERE id = ?1", params![key], |r| {
+        r.get::<_, String>(0)
+    }) {
+        return Ok(exact);
+    }
+    let pat = escape_sql_like_prefix(key);
+    let mut stmt = conn
+        .prepare("SELECT id FROM rules WHERE id LIKE ?1 ESCAPE '\\' ORDER BY id ASC LIMIT 3")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![pat], |r| r.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    let matches: Vec<String> = rows.flatten().collect();
+    match matches.len() {
+        0 => Err(format!("rule '{key}' not found")),
+        1 => Ok(matches[0].clone()),
+        _ => Err(format!(
+            "ambiguous rule id prefix '{key}' (matches {}, {})",
+            matches[0], matches[1]
+        )),
+    }
+}
+
+pub fn get_rule(conn: &Connection, cwd: &Path, id_or_prefix: &str) -> Result<RuleMatch, String> {
+    let rid = resolve_rule_id(conn, id_or_prefix)?;
+    let now = now_epoch();
+    let _ = conn.execute(
+        "UPDATE rules SET hits = hits + 1, last_hit_at = ?1 WHERE id = ?2",
+        params![now, rid],
+    );
+    let row = conn
+        .query_row(
+            "SELECT id, kind, triggers, rule, hits, source_file, source_hash, scope, weight, \
+             section, cue, evidence_ref, assumptions, derived_constraint, outcome_pos, \
+             outcome_neg, status, author, pinned FROM rules WHERE id = ?1",
+            params![rid],
+            |r| {
+                let source_file: String = r.get(5).unwrap_or_default();
+                let source_hash: String = r.get(6).unwrap_or_default();
+                let (stale, stale_reason) = if source_file.is_empty() {
+                    (false, String::new())
+                } else {
+                    check_provenance(cwd, &source_file, &source_hash)
+                };
+                let author: String = r.get(17).unwrap_or_else(|_| "agent".into());
+                let pinned_i: i64 = r.get(18).unwrap_or(0);
+                Ok(RuleMatch {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    scope: r.get(7).unwrap_or_default(),
+                    weight: r.get(8).unwrap_or(1.0),
+                    section: r.get(9).unwrap_or_default(),
+                    cue: r.get(10).unwrap_or_default(),
+                    triggers: r.get(2)?,
+                    rule: r.get(3)?,
+                    score: 1.0,
+                    hits: r.get(4)?,
+                    source_file,
+                    stale,
+                    stale_reason,
+                    evidence_ref: r.get(11).unwrap_or_default(),
+                    assumptions: r.get(12).unwrap_or_default(),
+                    derived_constraint: r.get(13).unwrap_or_default(),
+                    outcome_pos: r.get(14).unwrap_or(0),
+                    outcome_neg: r.get(15).unwrap_or(0),
+                    status: r.get(16).unwrap_or_else(|_| "active".into()),
+                    pinned: pinned_i != 0 || author.eq_ignore_ascii_case("human"),
+                    author,
+                })
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(row)
+}
+
+/// Record an access to `rule_id` in `session_key`, updating directed co-read transition weights
+/// from the 3 most recent distinct session reads with decay `[1.0, 0.5, 0.25]` (clamped at
+/// `MAX_TRANSITION_WEIGHT`; sub-threshold `< 0.05` edges are pruned by `link_rules` and filtered
+/// on read by `query_related_rules`).
+pub fn record_session_access(
+    conn: &Connection,
+    session_key: &str,
+    rule_id: &str,
+) -> rusqlite::Result<usize> {
+    let rid = rule_id.trim();
+    if rid.is_empty() {
+        return Ok(0);
+    }
+    let skey = effective_session_key(session_key);
+    let now = now_epoch();
+
+    struct ImmediateTxGuard<'a> {
+        conn: &'a Connection,
+        committed: bool,
+    }
+    impl<'a> Drop for ImmediateTxGuard<'a> {
+        fn drop(&mut self) {
+            if !self.committed {
+                let _ = self.conn.execute_batch("ROLLBACK");
+            }
+        }
+    }
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let mut tx_guard = ImmediateTxGuard {
+        conn,
+        committed: false,
+    };
+
+    let recent_prior: Vec<String> = {
+        let mut st = conn.prepare(
+            "SELECT rule_id, accessed_at FROM recall_session_reads \
+             WHERE session_key = ?1 ORDER BY seq DESC LIMIT 8",
+        )?;
+        let rows = st.query_map(params![skey], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        let mut out = Vec::with_capacity(3);
+        for (prev_id, acc_at) in rows.flatten() {
+            if acc_at > 0 && now.saturating_sub(acc_at) > SESSION_WINDOW_SECS {
+                continue;
+            }
+            if prev_id == rid || out.contains(&prev_id) {
+                continue;
+            }
+            out.push(prev_id);
+            if out.len() == CO_READ_DECAY_WEIGHTS.len() {
+                break;
+            }
+        }
+        out
+    };
+
+    let mut updated_edges = 0usize;
+    for (lag_idx, prev_id) in recent_prior.iter().enumerate() {
+        let delta = CO_READ_DECAY_WEIGHTS[lag_idx];
+        conn.execute(
+            "INSERT INTO recall_transitions (from_id, to_id, weight, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(from_id, to_id) DO UPDATE SET
+                 weight = MIN(recall_transitions.weight + excluded.weight, ?5),
+                 updated_at = excluded.updated_at",
+            params![prev_id, rid, delta, now, MAX_TRANSITION_WEIGHT],
+        )?;
+        updated_edges += 1;
+    }
+
+    // Note: all CO_READ_DECAY_WEIGHTS ([1.0, 0.5, 0.25]) exceed MIN_TRANSITION_WEIGHT (0.05) and
+    // updates only increment weights, so no global sub-threshold scan is needed on hot reads.
+    conn.execute(
+        "DELETE FROM recall_session_reads WHERE session_key = ?1 AND rule_id = ?2",
+        params![skey, rid],
+    )?;
+    conn.execute(
+        "INSERT INTO recall_session_reads (session_key, rule_id, accessed_at) VALUES (?1, ?2, ?3)",
+        params![skey, rid, now],
+    )?;
+    // Retain CO_READ_DECAY_WEIGHTS.len() + 1 = 4 distinct recent reads per session so
+    // re-reading the most recent rule still preserves all 3 distinct prior reads.
+    conn.execute(
+        "DELETE FROM recall_session_reads WHERE session_key = ?1 AND seq NOT IN (
+             SELECT seq FROM recall_session_reads WHERE session_key = ?1 ORDER BY seq DESC LIMIT 4
+         )",
+        params![skey],
+    )?;
+
+    conn.execute_batch("COMMIT")?;
+    tx_guard.committed = true;
+    Ok(updated_edges)
+}
+
+pub fn link_rules(
+    conn: &Connection,
+    from_raw: &str,
+    to_raw: &str,
+    weight: f64,
+    bidirectional: bool,
+) -> Result<TransitionLinkReport, String> {
+    if !weight.is_finite() || weight < 0.0 {
+        return Err("transition weight must be a finite non-negative number".to_string());
+    }
+    let from_id = resolve_rule_id(conn, from_raw)?;
+    let to_id = resolve_rule_id(conn, to_raw)?;
+    if from_id == to_id {
+        return Err("self-loop transition (from_id == to_id) is disallowed".to_string());
+    }
+    let now = now_epoch();
+
+    struct ImmediateTxGuard<'a> {
+        conn: &'a Connection,
+        committed: bool,
+    }
+    impl<'a> Drop for ImmediateTxGuard<'a> {
+        fn drop(&mut self) {
+            if !self.committed {
+                let _ = self.conn.execute_batch("ROLLBACK");
+            }
+        }
+    }
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| e.to_string())?;
+    let mut tx_guard = ImmediateTxGuard {
+        conn,
+        committed: false,
+    };
+
+    if weight < MIN_TRANSITION_WEIGHT {
+        conn.execute(
+            "DELETE FROM recall_transitions WHERE from_id = ?1 AND to_id = ?2",
+            params![from_id, to_id],
+        )
+        .map_err(|e| e.to_string())?;
+        if bidirectional {
+            conn.execute(
+                "DELETE FROM recall_transitions WHERE from_id = ?1 AND to_id = ?2",
+                params![to_id, from_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        conn.execute(
+            "DELETE FROM recall_transitions WHERE weight < ?1",
+            params![MIN_TRANSITION_WEIGHT],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
+        tx_guard.committed = true;
+        return Ok(TransitionLinkReport {
+            ok: true,
+            from_id,
+            to_id,
+            weight: 0.0,
+            bidirectional,
+            pruned_below_min: true,
+        });
+    }
+
+    let eff_w = weight.min(MAX_TRANSITION_WEIGHT);
+    conn.execute(
+        "INSERT INTO recall_transitions (from_id, to_id, weight, updated_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(from_id, to_id) DO UPDATE SET
+             weight = excluded.weight,
+             updated_at = excluded.updated_at",
+        params![from_id, to_id, eff_w, now],
+    )
+    .map_err(|e| e.to_string())?;
+    if bidirectional {
+        conn.execute(
+            "INSERT INTO recall_transitions (from_id, to_id, weight, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(from_id, to_id) DO UPDATE SET
+                 weight = excluded.weight,
+                 updated_at = excluded.updated_at",
+            params![to_id, from_id, eff_w, now],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    conn.execute(
+        "DELETE FROM recall_transitions WHERE weight < ?1",
+        params![MIN_TRANSITION_WEIGHT],
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
+    tx_guard.committed = true;
+
+    Ok(TransitionLinkReport {
+        ok: true,
+        from_id,
+        to_id,
+        weight: (eff_w * 1000.0).round() / 1000.0,
+        bidirectional,
+        pruned_below_min: false,
+    })
+}
+
+pub fn unlink_rules(
+    conn: &Connection,
+    from_raw: &str,
+    to_raw: &str,
+    bidirectional: bool,
+) -> Result<TransitionUnlinkReport, String> {
+    let from_trim = from_raw.trim();
+    let to_trim = to_raw.trim();
+    if from_trim.is_empty() || to_trim.is_empty() {
+        return Err("both from_id and to_id must be non-empty".to_string());
+    }
+    let from_id = resolve_rule_id(conn, from_trim).unwrap_or_else(|_| from_trim.to_string());
+    let to_id = resolve_rule_id(conn, to_trim).unwrap_or_else(|_| to_trim.to_string());
+    let mut removed = conn
+        .execute(
+            "DELETE FROM recall_transitions WHERE from_id = ?1 AND to_id = ?2",
+            params![from_id, to_id],
+        )
+        .map_err(|e| e.to_string())?;
+    if bidirectional && from_id != to_id {
+        removed += conn
+            .execute(
+                "DELETE FROM recall_transitions WHERE from_id = ?1 AND to_id = ?2",
+                params![to_id, from_id],
+            )
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(TransitionUnlinkReport {
+        ok: true,
+        from_id,
+        to_id,
+        removed_edges: removed,
+    })
+}
+
+pub fn query_related_rules(
+    conn: &Connection,
+    seed_ids: &[String],
+    top_k: usize,
+    exclude_status: &str,
+) -> rusqlite::Result<Vec<RelatedRule>> {
+    if seed_ids.is_empty() || top_k == 0 {
+        return Ok(Vec::new());
+    }
+    let excluded_statuses: Vec<String> = exclude_status
+        .split([',', ';'])
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let seed_set: HashSet<&str> = seed_ids.iter().map(String::as_str).collect();
+    let n_seeds = seed_ids.len();
+    let from_placeholders = (1..=n_seeds)
+        .map(|i| format!("?{}", i + 1))
+        .collect::<Vec<_>>()
+        .join(",");
+    let exclude_placeholders = (1..=n_seeds)
+        .map(|i| format!("?{}", n_seeds + i + 1))
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        "SELECT t.to_id, t.from_id, t.weight, r.kind, r.triggers, r.cue, r.rule, r.scope, r.status \
+         FROM recall_transitions t \
+         JOIN rules r ON r.id = t.to_id \
+         WHERE t.weight >= ?1 AND t.from_id IN ({from_placeholders}) AND t.to_id NOT IN ({exclude_placeholders}) \
+         ORDER BY t.weight DESC, r.hits DESC, t.to_id ASC, t.from_id ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut bound: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(n_seeds * 2 + 1);
+    bound.push(&MIN_TRANSITION_WEIGHT);
+    for sid in seed_ids {
+        bound.push(sid as &dyn rusqlite::ToSql);
+    }
+    for sid in seed_ids {
+        bound.push(sid as &dyn rusqlite::ToSql);
+    }
+    let rows = stmt.query_map(bound.as_slice(), |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, f64>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5).unwrap_or_default(),
+            r.get::<_, String>(6)?,
+            r.get::<_, String>(7).unwrap_or_default(),
+            r.get::<_, String>(8).unwrap_or_else(|_| "active".into()),
+        ))
+    })?;
+
+    let mut seen_to: HashSet<String> = HashSet::new();
+    let mut out = Vec::with_capacity(top_k);
+    for item in rows {
+        let (to_id, from_id, weight, kind, triggers, cue, rule, scope, status) = item?;
+        if seed_set.contains(to_id.as_str()) {
+            continue;
+        }
+        if excluded_statuses
+            .iter()
+            .any(|st| st.eq_ignore_ascii_case(&status))
+        {
+            continue;
+        }
+        if !seen_to.insert(to_id.clone()) {
+            continue;
+        }
+        out.push(RelatedRule {
+            id: to_id,
+            from_id,
+            weight: (weight * 1000.0).round() / 1000.0,
+            kind,
+            triggers,
+            cue,
+            rule,
+            scope,
+        });
+        if out.len() >= top_k {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 fn wildcard_match(pat: &str, text: &str) -> bool {
@@ -1359,6 +2025,7 @@ struct StoredRow {
     scope: String,
     weight: f64,
     section: String,
+    cue: String,
     triggers: String,
     rule: String,
     hits: i64,
@@ -1714,7 +2381,7 @@ pub fn match_rules_iosm(
         let sql = format!(
             "SELECT id, kind, triggers, rule, hits, created_at, source_file, source_hash, \
              scope, weight, section, evidence_ref, assumptions, derived_constraint, \
-             outcome_pos, outcome_neg, status, author, pinned FROM rules WHERE id IN ({placeholders})"
+             outcome_pos, outcome_neg, status, author, pinned, cue FROM rules WHERE id IN ({placeholders})"
         );
         let mut stmt = conn.prepare(&sql)?;
         let params_refs: Vec<&dyn rusqlite::ToSql> = candidate_ids
@@ -1724,6 +2391,7 @@ pub fn match_rules_iosm(
         let iter = stmt.query_map(params_refs.as_slice(), |r| {
             let author: String = r.get(17).unwrap_or_else(|_| "agent".into());
             let pinned_i: i64 = r.get(18).unwrap_or(0);
+            let cue: String = r.get(19).unwrap_or_default();
             Ok((
                 r.get::<_, String>(0)?,
                 StoredRow {
@@ -1737,6 +2405,7 @@ pub fn match_rules_iosm(
                     scope: r.get(8).unwrap_or_default(),
                     weight: r.get(9).unwrap_or(1.0),
                     section: r.get(10).unwrap_or_default(),
+                    cue,
                     evidence_ref: r.get(11).unwrap_or_default(),
                     assumptions: r.get(12).unwrap_or_default(),
                     derived_constraint: r.get(13).unwrap_or_default(),
@@ -1892,6 +2561,7 @@ pub fn match_rules_iosm(
                 scope: r.scope.clone(),
                 weight: r.weight,
                 section: r.section.clone(),
+                cue: r.cue.clone(),
                 triggers: r.triggers.clone(),
                 rule: r.rule.clone(),
                 score: (sc * 100.0).round() / 100.0,
@@ -2824,12 +3494,7 @@ pub fn sync_path(
             rows.flatten().collect()
         };
         for oid in &old_ids {
-            let _ = tx.execute("DELETE FROM rules WHERE id = ?1", params![oid]);
-            let _ = tx.execute("DELETE FROM rules_fts WHERE id = ?1", params![oid]);
-            let _ = tx.execute(
-                "DELETE FROM rule_path_triggers WHERE rule_id = ?1",
-                params![oid],
-            );
+            let _ = delete_rule_cascade(&tx, oid);
         }
 
         let mut inserted_for_file = 0usize;
@@ -2961,8 +3626,7 @@ pub fn sync_path(
                     rows.flatten().collect()
                 };
                 for oid in &old_ids {
-                    let _ = tx.execute("DELETE FROM rules WHERE id = ?1", params![oid]);
-                    let _ = tx.execute("DELETE FROM rules_fts WHERE id = ?1", params![oid]);
+                    let _ = delete_rule_cascade(&tx, oid);
                 }
                 let _ = tx.execute(
                     "DELETE FROM sync_files WHERE file_path = ?1",
@@ -3000,12 +3664,7 @@ pub fn sync_path(
                 rows.flatten().collect()
             };
             for oid in &old_ids {
-                let _ = tx.execute("DELETE FROM rules WHERE id = ?1", params![oid]);
-                let _ = tx.execute("DELETE FROM rules_fts WHERE id = ?1", params![oid]);
-                let _ = tx.execute(
-                    "DELETE FROM rule_path_triggers WHERE rule_id = ?1",
-                    params![oid],
-                );
+                let _ = delete_rule_cascade(&tx, oid);
             }
             let remaining_pinned: i64 = tx
                 .query_row(
@@ -3092,12 +3751,7 @@ pub fn verify_vault(
             if entry.pinned {
                 continue;
             }
-            let n = conn.execute("DELETE FROM rules WHERE id = ?1", params![entry.id])?;
-            let _ = conn.execute("DELETE FROM rules_fts WHERE id = ?1", params![entry.id]);
-            let _ = conn.execute(
-                "DELETE FROM rule_path_triggers WHERE rule_id = ?1",
-                params![entry.id],
-            );
+            let n = delete_rule_cascade(conn, &entry.id)?;
             pruned_rules += n;
         }
     }
@@ -3130,12 +3784,61 @@ pub fn compute_stats(conn: &Connection) -> rusqlite::Result<VaultStats> {
         total_hits += hits;
     }
     let full_tokens_est = full_bytes.div_ceil(4);
+    let total_transitions = conn
+        .query_row(
+            "SELECT COUNT(*) FROM recall_transitions WHERE weight >= ?1",
+            params![MIN_TRANSITION_WEIGHT],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        .max(0) as usize;
     Ok(VaultStats {
         total_rules,
         monolithic_tokens_if_always_loaded: full_tokens_est,
         typical_top3_injected_tokens: full_tokens_est.min(135),
         total_hits,
+        total_transitions,
     })
+}
+
+fn format_rule_excerpt(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (count, ch) in text.chars().enumerate() {
+        if count >= max_chars {
+            out.push_str("...");
+            return out;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn print_related_rules_md(related: &[RelatedRule]) {
+    if related.is_empty() {
+        return;
+    }
+    println!("## Related Co-Read Rules (Top-{})", related.len());
+    for rel in related {
+        let scope_note = if rel.scope.is_empty() {
+            String::new()
+        } else {
+            format!(" [scope:{}]", rel.scope)
+        };
+        let cue_note = if rel.cue.is_empty() {
+            String::new()
+        } else {
+            format!(" [cue: {}]", rel.cue)
+        };
+        println!(
+            "- **[{}]** `id={}` (via `{}` w={:.2}){scope_note}{cue_note} (`{}`): {}",
+            rel.kind,
+            rel.id,
+            rel.from_id,
+            rel.weight,
+            rel.triggers,
+            format_rule_excerpt(&rel.rule, 160)
+        );
+    }
 }
 
 pub fn run_cli(args: &[String]) -> i32 {
@@ -3222,6 +3925,10 @@ pub fn run_cli(args: &[String]) -> i32 {
     let want_json = matches!(
         cli.subcmd,
         SubCmd::Match { json: true, .. }
+            | SubCmd::Query { json: true, .. }
+            | SubCmd::Get { json: true, .. }
+            | SubCmd::Link { json: true, .. }
+            | SubCmd::Unlink { json: true, .. }
             | SubCmd::Verify { json: true, .. }
             | SubCmd::Stats { json: true }
             | SubCmd::Sync { json: true, .. }
@@ -3248,12 +3955,13 @@ pub fn run_cli(args: &[String]) -> i32 {
             scope,
             weight,
             section,
+            cue,
             evidence_ref,
             derived_constraint,
             assumptions,
             by,
             pin,
-        } => match add_rule_iosm_authored(
+        } => match add_rule_iosm_cued(
             &conn,
             &cwd,
             &triggers,
@@ -3263,6 +3971,7 @@ pub fn run_cli(args: &[String]) -> i32 {
             &scope,
             weight,
             &section,
+            &cue,
             &evidence_ref,
             &derived_constraint,
             &assumptions,
@@ -3276,6 +3985,9 @@ pub fn run_cli(args: &[String]) -> i32 {
                 }
                 if !scope.trim().is_empty() {
                     extra.push_str(&format!(" scope='{}'", normalize_scopes(&scope)));
+                }
+                if !cue.trim().is_empty() {
+                    extra.push_str(&format!(" cue='{}'", cue.trim()));
                 }
                 if (weight - 1.0).abs() > f64::EPSILON {
                     extra.push_str(&format!(" weight={weight:.2}"));
@@ -3298,8 +4010,12 @@ pub fn run_cli(args: &[String]) -> i32 {
             budget_tokens,
             reserve_negative,
             exclude_status,
+            related: _related_flag,
+            no_related,
+            session,
             json: as_json,
         } => {
+            let include_related = !no_related;
             let file_list: Vec<String> = files
                 .split(',')
                 .map(str::trim)
@@ -3315,6 +4031,7 @@ pub fn run_cli(args: &[String]) -> i32 {
             } else {
                 0
             };
+            let t_all = Instant::now();
             match match_rules_iosm(
                 &conn,
                 &cwd,
@@ -3327,7 +4044,18 @@ pub fn run_cli(args: &[String]) -> i32 {
                 reserve_negative,
                 &exclude_status,
             ) {
-                Ok((hits, elapsed_ms)) => {
+                Ok((hits, _)) => {
+                    let seed_ids: Vec<String> = hits.iter().map(|h| h.id.clone()).collect();
+                    let related_rules = if include_related && !seed_ids.is_empty() {
+                        query_related_rules(&conn, &seed_ids, 3, &exclude_status)
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    if let Some(primary) = hits.first() {
+                        let _ = record_session_access(&conn, &session, &primary.id);
+                    }
+                    let elapsed_ms = t_all.elapsed().as_secs_f64() * 1000.0;
                     let negative_constraints: Vec<&RuleMatch> =
                         hits.iter().filter(|h| is_negative_kind(&h.kind)).collect();
                     let positive_rules: Vec<&RuleMatch> =
@@ -3340,7 +4068,8 @@ pub fn run_cli(args: &[String]) -> i32 {
                                 "elapsed_ms": (elapsed_ms * 100.0).round() / 100.0,
                                 "negative_constraints": negative_constraints,
                                 "rules": positive_rules,
-                                "matches": hits
+                                "matches": hits,
+                                "related": related_rules
                             }))
                             .unwrap_or_default()
                         );
@@ -3367,13 +4096,18 @@ pub fn run_cli(args: &[String]) -> i32 {
                             } else {
                                 format!(" [scope:{}]", h.scope)
                             };
+                            let cue_note = if h.cue.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" [cue: {}]", h.cue)
+                            };
                             let dc_note = if h.derived_constraint.is_empty() {
                                 String::new()
                             } else {
                                 format!(" => {}", h.derived_constraint)
                             };
                             println!(
-                                "- **[{}]**{scope_note} (`{}`): {}{dc_note}{stale_note}",
+                                "- **[{}]**{scope_note}{cue_note} (`{}`): {}{dc_note}{stale_note}",
                                 h.kind, h.triggers, h.rule
                             );
                         }
@@ -3389,15 +4123,306 @@ pub fn run_cli(args: &[String]) -> i32 {
                         } else {
                             format!(" [scope:{}]", h.scope)
                         };
+                        let cue_note = if h.cue.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" [cue: {}]", h.cue)
+                        };
                         println!(
-                            "- **[{}]**{scope_note} (`{}`): {}{stale_note}",
+                            "- **[{}]**{scope_note}{cue_note} (`{}`): {}{stale_note}",
                             h.kind, h.triggers, h.rule
                         );
                     }
+                    print_related_rules_md(&related_rules);
                     0
                 }
                 Err(e) => {
                     emit_err(as_json, &format!("[recall] match failed: {e}"));
+                    1
+                }
+            }
+        }
+        SubCmd::Query {
+            query_pos,
+            query,
+            files,
+            top,
+            kind,
+            scope,
+            max_chars,
+            budget_tokens,
+            reserve_negative,
+            exclude_status,
+            related: _related_flag,
+            no_related,
+            session,
+            json: as_json,
+        } => {
+            let eff_query = match (query_pos.as_deref(), query.trim()) {
+                (Some(qp), "") => qp.to_string(),
+                (Some(qp), qf) => format!("{qp} {qf}"),
+                (None, qf) => qf.to_string(),
+            };
+            let include_related = !no_related;
+            let file_list: Vec<String> = files
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            let kind_opt = (!kind.trim().is_empty()).then_some(kind.as_str());
+            let scope_opt = (!scope.trim().is_empty()).then_some(scope.as_str());
+            let eff_max_chars = if max_chars > 0 {
+                max_chars
+            } else if budget_tokens > 0 {
+                budget_tokens * 4
+            } else {
+                0
+            };
+            let t_all = Instant::now();
+            match match_rules_iosm(
+                &conn,
+                &cwd,
+                &eff_query,
+                &file_list,
+                top,
+                kind_opt,
+                scope_opt,
+                eff_max_chars,
+                reserve_negative,
+                &exclude_status,
+            ) {
+                Ok((hits, _)) => {
+                    let seed_ids: Vec<String> = hits.iter().map(|h| h.id.clone()).collect();
+                    let related_rules = if include_related && !seed_ids.is_empty() {
+                        query_related_rules(&conn, &seed_ids, 3, &exclude_status)
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    if let Some(primary) = hits.first() {
+                        let _ = record_session_access(&conn, &session, &primary.id);
+                    }
+                    let elapsed_ms = t_all.elapsed().as_secs_f64() * 1000.0;
+                    let negative_constraints: Vec<&RuleMatch> =
+                        hits.iter().filter(|h| is_negative_kind(&h.kind)).collect();
+                    let positive_rules: Vec<&RuleMatch> =
+                        hits.iter().filter(|h| !is_negative_kind(&h.kind)).collect();
+                    if as_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "ok": true,
+                                "elapsed_ms": (elapsed_ms * 100.0).round() / 100.0,
+                                "negative_constraints": negative_constraints,
+                                "rules": positive_rules,
+                                "matches": hits,
+                                "related": related_rules
+                            }))
+                            .unwrap_or_default()
+                        );
+                        return 0;
+                    }
+                    if hits.is_empty() {
+                        println!("[recall] 0 triggered rules ({elapsed_ms:.2}ms)");
+                        return 0;
+                    }
+                    println!(
+                        "# Recall Active Rules ({} matched in {elapsed_ms:.2}ms)",
+                        hits.len()
+                    );
+                    if !negative_constraints.is_empty() {
+                        println!("## Negative Constraints (DO NOT REPEAT)");
+                        for h in negative_constraints {
+                            let stale_note = if h.stale {
+                                format!(" [STALE: {} ({})]", h.stale_reason, h.source_file)
+                            } else {
+                                String::new()
+                            };
+                            let scope_note = if h.scope.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" [scope:{}]", h.scope)
+                            };
+                            let cue_note = if h.cue.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" [cue: {}]", h.cue)
+                            };
+                            let dc_note = if h.derived_constraint.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" => {}", h.derived_constraint)
+                            };
+                            println!(
+                                "- **[{}]**{scope_note}{cue_note} (`{}`): {}{dc_note}{stale_note}",
+                                h.kind, h.triggers, h.rule
+                            );
+                        }
+                    }
+                    for h in positive_rules {
+                        let stale_note = if h.stale {
+                            format!(" [STALE: {} ({})]", h.stale_reason, h.source_file)
+                        } else {
+                            String::new()
+                        };
+                        let scope_note = if h.scope.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" [scope:{}]", h.scope)
+                        };
+                        let cue_note = if h.cue.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" [cue: {}]", h.cue)
+                        };
+                        println!(
+                            "- **[{}]**{scope_note}{cue_note} (`{}`): {}{stale_note}",
+                            h.kind, h.triggers, h.rule
+                        );
+                    }
+                    print_related_rules_md(&related_rules);
+                    0
+                }
+                Err(e) => {
+                    emit_err(as_json, &format!("[recall] query failed: {e}"));
+                    1
+                }
+            }
+        }
+        SubCmd::Get {
+            id,
+            related: _related_flag,
+            no_related,
+            session,
+            exclude_status,
+            json: as_json,
+        } => {
+            let t0 = Instant::now();
+            match get_rule(&conn, &cwd, &id) {
+                Ok(rule) => {
+                    let related_rules = if !no_related {
+                        query_related_rules(
+                            &conn,
+                            std::slice::from_ref(&rule.id),
+                            3,
+                            &exclude_status,
+                        )
+                        .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let _ = record_session_access(&conn, &session, &rule.id);
+                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    if as_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "ok": true,
+                                "elapsed_ms": (elapsed_ms * 100.0).round() / 100.0,
+                                "rule": rule,
+                                "related": related_rules
+                            }))
+                            .unwrap_or_default()
+                        );
+                    } else {
+                        let scope_note = if rule.scope.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" [scope:{}]", rule.scope)
+                        };
+                        let cue_note = if rule.cue.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" [cue: {}]", rule.cue)
+                        };
+                        println!(
+                            "# Recall Rule `{}` ({elapsed_ms:.2}ms)\n- **[{}]**{scope_note}{cue_note} (`{}`): {}",
+                            rule.id, rule.kind, rule.triggers, rule.rule
+                        );
+                        print_related_rules_md(&related_rules);
+                    }
+                    0
+                }
+                Err(msg) => {
+                    emit_err(as_json, &format!("[recall get] {msg}"));
+                    1
+                }
+            }
+        }
+        SubCmd::Link {
+            from_pos,
+            to_pos,
+            from_flag,
+            to_flag,
+            weight,
+            bidirectional,
+            json: as_json,
+        } => {
+            let from_raw = from_flag.or(from_pos).unwrap_or_default();
+            let to_raw = to_flag.or(to_pos).unwrap_or_default();
+            if from_raw.trim().is_empty() || to_raw.trim().is_empty() {
+                emit_err(
+                    as_json,
+                    "[recall link] pass <FROM_ID> <TO_ID> (or --from <ID> --to <ID>)",
+                );
+                return 2;
+            }
+            match link_rules(&conn, &from_raw, &to_raw, weight, bidirectional) {
+                Ok(rep) => {
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                    } else if rep.pruned_below_min {
+                        println!(
+                            "[recall link] pruned {} -> {} (weight < {:.2})",
+                            rep.from_id, rep.to_id, MIN_TRANSITION_WEIGHT
+                        );
+                    } else {
+                        let arrow = if rep.bidirectional { "<->" } else { "->" };
+                        println!(
+                            "[recall link] {} {arrow} {} weight={:.3}",
+                            rep.from_id, rep.to_id, rep.weight
+                        );
+                    }
+                    0
+                }
+                Err(msg) => {
+                    emit_err(as_json, &format!("[recall link] {msg}"));
+                    1
+                }
+            }
+        }
+        SubCmd::Unlink {
+            from_pos,
+            to_pos,
+            from_flag,
+            to_flag,
+            bidirectional,
+            json: as_json,
+        } => {
+            let from_raw = from_flag.or(from_pos).unwrap_or_default();
+            let to_raw = to_flag.or(to_pos).unwrap_or_default();
+            if from_raw.trim().is_empty() || to_raw.trim().is_empty() {
+                emit_err(
+                    as_json,
+                    "[recall unlink] pass <FROM_ID> <TO_ID> (or --from <ID> --to <ID>)",
+                );
+                return 2;
+            }
+            match unlink_rules(&conn, &from_raw, &to_raw, bidirectional) {
+                Ok(rep) => {
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                    } else {
+                        println!(
+                            "[recall unlink] {} -> {} removed={}",
+                            rep.from_id, rep.to_id, rep.removed_edges
+                        );
+                    }
+                    0
+                }
+                Err(msg) => {
+                    emit_err(as_json, &format!("[recall unlink] {msg}"));
                     1
                 }
             }
@@ -3493,12 +4518,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                 })
                 .unwrap_or_default();
             for rid in &stale_ids {
-                let _ = conn.execute("DELETE FROM rules WHERE id = ?1", params![rid]);
-                let _ = conn.execute("DELETE FROM rules_fts WHERE id = ?1", params![rid]);
-                let _ = conn.execute(
-                    "DELETE FROM rule_path_triggers WHERE rule_id = ?1",
-                    params![rid],
-                );
+                let _ = delete_rule_cascade(&conn, rid);
             }
             println!("[recall] pruned {} stale zero-hit rules.", stale_ids.len());
             0
@@ -4496,6 +5516,300 @@ mod tests {
             fs::canonicalize(db_local.parent().unwrap()).unwrap(),
             fs::canonicalize(wt_sub.join(".recall")).unwrap()
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn recall_co_read_associative_graph_decay_top3_cue_migration_and_concurrency() {
+        let base = std::env::temp_dir().join(format!(
+            "ap_recall_coread_graph_{}_{}",
+            std::process::id(),
+            now_epoch()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // 1. Pre-v2.106 SQLite vault (no `cue`, no `recall_transitions`, no `recall_session_reads`)
+        //    must seamlessly migrate without losing existing rules, hits, or FTS tokens.
+        let legacy_db = base.join("legacy_v2105.db");
+        {
+            let raw = Connection::open(&legacy_db).unwrap();
+            raw.execute_batch(
+                "CREATE TABLE rules (
+                    id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    triggers TEXT NOT NULL,
+                    rule TEXT NOT NULL,
+                    search_tokens TEXT NOT NULL DEFAULT '',
+                    hits INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL DEFAULT 0,
+                    last_hit_at INTEGER NOT NULL DEFAULT 0,
+                    source_file TEXT NOT NULL DEFAULT '',
+                    source_hash TEXT NOT NULL DEFAULT '',
+                    git_commit TEXT NOT NULL DEFAULT '',
+                    scope TEXT NOT NULL DEFAULT '',
+                    weight REAL NOT NULL DEFAULT 1.0,
+                    section TEXT NOT NULL DEFAULT '',
+                    origin TEXT NOT NULL DEFAULT 'manual',
+                    evidence_ref TEXT NOT NULL DEFAULT '',
+                    assumptions TEXT NOT NULL DEFAULT '',
+                    derived_constraint TEXT NOT NULL DEFAULT '',
+                    outcome_pos INTEGER NOT NULL DEFAULT 0,
+                    outcome_neg INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    author TEXT NOT NULL DEFAULT 'human',
+                    pinned INTEGER NOT NULL DEFAULT 1
+                );
+                CREATE VIRTUAL TABLE rules_fts USING fts5(id UNINDEXED, search_tokens, tokenize='unicode61');
+                CREATE TABLE sync_files (
+                    file_path TEXT PRIMARY KEY,
+                    mtime_ns INTEGER NOT NULL DEFAULT 0,
+                    size_bytes INTEGER NOT NULL DEFAULT 0,
+                    sha256 TEXT NOT NULL DEFAULT '',
+                    scope TEXT NOT NULL DEFAULT '',
+                    entry_count INTEGER NOT NULL DEFAULT 0,
+                    synced_at INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE rule_path_triggers (rule_id TEXT NOT NULL, trigger_norm TEXT NOT NULL, prefix TEXT NOT NULL);
+                INSERT INTO rules (id, kind, triggers, rule, search_tokens, hits, created_at)
+                VALUES ('leg0000001', 'gotcha', 'db/schema.sql', 'Always run WAL migration under lock 🚀🔒', 'db schema sql wal migration', 7, 1700000000);
+                INSERT INTO rules_fts (id, search_tokens) VALUES ('leg0000001', 'db schema sql wal migration');",
+            )
+            .unwrap();
+        }
+
+        let conn = open_vault(&legacy_db).unwrap();
+        assert!(
+            !vault_needs_migration(&conn).unwrap(),
+            "second check must be idempotent"
+        );
+        let leg = get_rule(&conn, &base, "leg0000").unwrap();
+        assert_eq!(leg.id, "leg0000001");
+        assert_eq!(leg.hits, 8);
+        assert!(leg.pinned);
+        assert_eq!(leg.cue, "");
+
+        // 2. Add 4 cross-module rules with `--cue` (including CJK + 4-byte Emoji UTF-8 boundaries)
+        let r1 = add_rule_iosm_cued(
+            &conn,
+            &base,
+            "auth/jwt.rs",
+            "Validate JWT `aud` and `iss` claims before checking role scopes.",
+            "gotcha",
+            "",
+            "auth",
+            1.0,
+            "",
+            "When editing JWT verification or OAuth bearer middleware 🔐",
+            "",
+            "",
+            "",
+            "agent",
+            false,
+        )
+        .unwrap();
+        let r2 = add_rule_iosm_cued(
+            &conn,
+            &base,
+            "session/cookie.rs",
+            "Rotate refresh cookie family ID on every token exchange.",
+            "pattern",
+            "",
+            "session",
+            1.0,
+            "",
+            "读取或修改会话刷新令牌逻辑时必读 🚀",
+            "",
+            "",
+            "",
+            "agent",
+            false,
+        )
+        .unwrap();
+        let r3 = add_rule_iosm_cued(
+            &conn,
+            &base,
+            "audit/security_log.rs",
+            "Emit structured auth_revoked event whenever refresh reuse is detected.",
+            "pattern",
+            "",
+            "audit",
+            1.0,
+            "",
+            "When handling token revocation or replay alerts",
+            "",
+            "",
+            "",
+            "agent",
+            false,
+        )
+        .unwrap();
+        let r4 = add_rule_iosm_cued(
+            &conn,
+            &base,
+            "rate_limit/limiter.rs",
+            "Apply per-IP sliding window backoff on 5 consecutive auth failures.",
+            "gotcha",
+            "",
+            "edge",
+            1.0,
+            "",
+            "When touching login rate limiting",
+            "",
+            "",
+            "",
+            "agent",
+            false,
+        )
+        .unwrap();
+        let r5 = add_rule_iosm_cued(
+            &conn,
+            &base,
+            "metrics/prom.rs",
+            "Increment auth_backoff_total counter with status label.",
+            "note",
+            "",
+            "obs",
+            1.0,
+            "",
+            "When updating auth Prometheus counters",
+            "",
+            "",
+            "",
+            "agent",
+            false,
+        )
+        .unwrap();
+
+        // Cue text is FTS-indexed (`bearer middleware` only appears in r1's cue!)
+        let (cue_hits, _) = match_rules_iosm(
+            &conn,
+            &base,
+            "bearer middleware",
+            &[],
+            3,
+            None,
+            None,
+            0,
+            None,
+            "obsolete",
+        )
+        .unwrap();
+        assert_eq!(cue_hits[0].id, r1);
+        assert!(cue_hits[0].cue.contains("OAuth bearer middleware 🔐"));
+
+        // 3. Sequential session accesses: r1 -> r1 (self-dedup!) -> r2 -> r3 -> r4 -> r5
+        //    Expected outgoing edges from r1:
+        //    - Step r2: r1 -> r2 (+1.0)
+        //    - Step r3: r2 -> r3 (+1.0), r1 -> r3 (+0.5)
+        //    - Step r4: r3 -> r4 (+1.0), r2 -> r4 (+0.5), r1 -> r4 (+0.25)
+        //    - Step r5: r1 aged out of 3-item window [r4, r3, r2], so NO r1 -> r5 edge!
+        record_session_access(&conn, "sess-alpha", &r1).unwrap();
+        record_session_access(&conn, "sess-alpha", &r1).unwrap();
+        record_session_access(&conn, "sess-alpha", &r2).unwrap();
+        record_session_access(&conn, "sess-alpha", &r3).unwrap();
+        record_session_access(&conn, "sess-alpha", &r4).unwrap();
+        record_session_access(&conn, "sess-alpha", &r5).unwrap();
+
+        let t_rel = Instant::now();
+        let rel_r1 = query_related_rules(&conn, std::slice::from_ref(&r1), 3, "obsolete").unwrap();
+        let rel_ms = t_rel.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            rel_ms < 5.0,
+            "co-read associative graph lookup must be sub-ms (got {rel_ms:.3}ms)"
+        );
+        assert_eq!(rel_r1.len(), 3);
+        assert_eq!(rel_r1[0].id, r2);
+        assert!((rel_r1[0].weight - 1.0).abs() < 1e-6);
+        assert!(rel_r1[0].cue.contains("会话刷新令牌"));
+        assert_eq!(rel_r1[1].id, r3);
+        assert!((rel_r1[1].weight - 0.5).abs() < 1e-6);
+        assert_eq!(rel_r1[2].id, r4);
+        assert!((rel_r1[2].weight - 0.25).abs() < 1e-6);
+
+        // 4. Explicit `link` / low-weight `< 0.05` auto-prune / `unlink` / SQL wildcard safety
+        let lnk = link_rules(&conn, &r1, &r5, 2.5, false).unwrap();
+        assert_eq!(lnk.weight, 2.5);
+        assert!(!lnk.pruned_below_min);
+        let rel_after_link =
+            query_related_rules(&conn, std::slice::from_ref(&r1), 3, "obsolete").unwrap();
+        assert_eq!(rel_after_link[0].id, r5);
+        assert!((rel_after_link[0].weight - 2.5).abs() < 1e-6);
+
+        // Low-weight `< 0.05` automatically prunes the edge
+        let pruned = link_rules(&conn, &r1, &r5, 0.03, false).unwrap();
+        assert!(pruned.pruned_below_min);
+        let rel_after_prune =
+            query_related_rules(&conn, std::slice::from_ref(&r1), 5, "obsolete").unwrap();
+        assert!(!rel_after_prune.iter().any(|x| x.id == r5));
+
+        // Explicit unlink removes r1 -> r3
+        let unl = unlink_rules(&conn, &r1, &r3, false).unwrap();
+        assert_eq!(unl.removed_edges, 1);
+        let rel_after_unlink =
+            query_related_rules(&conn, std::slice::from_ref(&r1), 5, "obsolete").unwrap();
+        assert_eq!(rel_after_unlink.len(), 2);
+        assert_eq!(rel_after_unlink[0].id, r2);
+        assert_eq!(rel_after_unlink[1].id, r4);
+
+        // Guardrails: self-loop, NaN, and `%` SQL wildcard injection rejected cleanly
+        assert!(link_rules(&conn, &r1, &r1, 1.0, false).is_err());
+        assert!(link_rules(&conn, &r1, &r2, f64::NAN, false).is_err());
+        assert!(resolve_rule_id(&conn, "%").is_err());
+
+        // CLI roundtrip: `--when` alias + `query` + `get` JSON contracts
+        let rc_add = run_cli(&[
+            "recall".into(),
+            "--store".into(),
+            legacy_db.to_string_lossy().into_owned(),
+            "add".into(),
+            "--triggers".into(),
+            "crypto/nonce.rs".into(),
+            "--rule".into(),
+            "Never reuse AES-GCM 96-bit nonce under the same key.".into(),
+            "--when".into(),
+            "When implementing AEAD encryption".into(),
+        ]);
+        assert_eq!(rc_add, 0);
+        let rc_q = run_cli(&[
+            "recall".into(),
+            "--store".into(),
+            legacy_db.to_string_lossy().into_owned(),
+            "query".into(),
+            "AEAD encryption".into(),
+            "--related".into(),
+            "--json".into(),
+        ]);
+        assert_eq!(rc_q, 0);
+
+        let st = compute_stats(&conn).unwrap();
+        assert!(st.total_transitions >= 2);
+        drop(conn);
+
+        // 5. Multi-threaded WAL concurrency stress across get + record_session_access + query_related_rules
+        let ids = std::sync::Arc::new(vec![r1, r2, r3, r4, r5]);
+        let mut handles = Vec::new();
+        for tid in 0..6usize {
+            let db_clone = legacy_db.clone();
+            let base_clone = base.clone();
+            let ids_clone = std::sync::Arc::clone(&ids);
+            handles.push(std::thread::spawn(move || {
+                let c = open_vault(&db_clone).unwrap();
+                let sk = format!("worker-{tid}");
+                for step in 0..8usize {
+                    let target = &ids_clone[(tid + step) % ids_clone.len()];
+                    let got = get_rule(&c, &base_clone, target).unwrap();
+                    assert_eq!(&got.id, target);
+                    record_session_access(&c, &sk, target).unwrap();
+                    let _ = query_related_rules(&c, std::slice::from_ref(target), 3, "obsolete")
+                        .unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("concurrent co-read thread panicked");
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

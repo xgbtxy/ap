@@ -211,10 +211,17 @@ struct CandidateFile {
     eco: EcoKind,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SolUsingBinding {
+    lib: Option<String>,
+    fn_filter: Option<String>,
+    target_type: String,
+}
+
 #[derive(Debug, Clone)]
 struct SolParsedContract {
     node: ContractNode,
-    using_libs: Vec<String>,
+    using_libs: Vec<SolUsingBinding>,
     struct_enum_names: HashSet<String>,
     cast_targets: HashSet<String>,
     fn_ro_sigs: Vec<(String, bool)>,
@@ -270,6 +277,7 @@ struct FileAnalysisOut {
     ecosystem: Option<&'static str>,
     sol_contracts: Vec<SolParsedContract>,
     sol_free_fns: Vec<SolFreeFnSource>,
+    sol_global_using: Vec<SolUsingBinding>,
     vyper_fns: Vec<VyperFnSummary>,
     contracts: Vec<ContractNode>,
     cross_calls: Vec<CrossCallEdge>,
@@ -713,7 +721,22 @@ fn parse_solidity_file_pass1(rel_path: &str, text: &str) -> FileAnalysisOut {
     let root = tree.root_node();
     let mut cur = root.walk();
 
+    // File-level (root AST) `using` directives apply to all contracts in this file;
+    // contract-scoped `using` directives are parsed per-contract inside `contract_body` below.
+    let mut file_using_libs: Vec<SolUsingBinding> = Vec::new();
     for child in root.children(&mut cur) {
+        if child.kind() == "using_directive" {
+            let (bindings, is_global) = parse_sol_using_directives(node_text(child, src));
+            for b in bindings {
+                if !file_using_libs.contains(&b) {
+                    file_using_libs.push(b.clone());
+                }
+                if is_global && !out.sol_global_using.contains(&b) {
+                    out.sol_global_using.push(b);
+                }
+            }
+            continue;
+        }
         if child.kind() == "function_definition" {
             out.sol_free_fns.push(SolFreeFnSource {
                 file: rel_path.to_string(),
@@ -799,31 +822,11 @@ fn parse_solidity_file_pass1(rel_path: &str, text: &str) -> FileAnalysisOut {
                         }
                     }
                     "using_directive" => {
-                        let raw_using = node_text(sub, src).trim();
-                        let lhs = raw_using
-                            .strip_prefix("using")
-                            .unwrap_or(raw_using)
-                            .split(" for ")
-                            .next()
-                            .unwrap_or("")
-                            .trim();
-                        for part in lhs.split([',', '{', '}']) {
-                            let tok = part.split_whitespace().next().unwrap_or("").trim();
-                            if tok.is_empty() || tok == "as" {
-                                continue;
-                            }
-                            let lib_nm = if let Some((prefix, _)) = tok.split_once('.') {
-                                prefix.trim()
-                            } else {
-                                tok
-                            };
-                            if !lib_nm.is_empty()
-                                && lib_nm
-                                    .chars()
-                                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
-                                && !using_libs.iter().any(|u| u == lib_nm)
-                            {
-                                using_libs.push(lib_nm.to_string());
+                        let (bindings, _is_global) =
+                            parse_sol_using_directives(node_text(sub, src));
+                        for b in bindings {
+                            if !using_libs.contains(&b) {
+                                using_libs.push(b);
                             }
                         }
                     }
@@ -867,6 +870,15 @@ fn parse_solidity_file_pass1(rel_path: &str, text: &str) -> FileAnalysisOut {
             raw_src: Arc::clone(&shared_src),
             byte_range: (child.start_byte(), child.end_byte()),
         });
+    }
+    if !file_using_libs.is_empty() {
+        for sc in &mut out.sol_contracts {
+            for b in &file_using_libs {
+                if !sc.using_libs.contains(b) {
+                    sc.using_libs.push(b.clone());
+                }
+            }
+        }
     }
     out
 }
@@ -1034,13 +1046,321 @@ enum SolStorageArg {
     CallerParam(usize),
 }
 
+fn is_valid_sol_ident(s: &str) -> bool {
+    s.chars().next().is_some_and(|c| !c.is_ascii_digit())
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+fn strip_sol_inline_comments(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '/' {
+            if chars.peek() == Some(&'/') {
+                let _ = chars.next();
+                for nc in chars.by_ref() {
+                    if nc == '\n' {
+                        out.push('\n');
+                        break;
+                    }
+                }
+                continue;
+            }
+            if chars.peek() == Some(&'*') {
+                let _ = chars.next();
+                while let Some(nc) = chars.next() {
+                    if nc == '*' && chars.peek() == Some(&'/') {
+                        let _ = chars.next();
+                        break;
+                    }
+                }
+                out.push(' ');
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn normalize_sol_using_type(raw: &str) -> String {
+    let mut trimmed = raw.trim();
+    for kw in ["contract ", "interface ", "struct ", "enum "] {
+        if let Some(rest) = trimmed.strip_prefix(kw) {
+            trimmed = rest.trim();
+        }
+    }
+    if trimmed == "*" {
+        return "*".to_string();
+    }
+    let mut tokens: Vec<(bool, String)> = Vec::new();
+    let mut chars = trimmed.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_whitespace() {
+            let _ = chars.next();
+            continue;
+        }
+        if c.is_ascii_alphanumeric() || c == '_' || c == '$' {
+            let mut word = String::new();
+            while let Some(&wc) = chars.peek() {
+                if wc.is_ascii_alphanumeric() || wc == '_' || wc == '$' {
+                    word.push(wc);
+                    let _ = chars.next();
+                } else {
+                    break;
+                }
+            }
+            if matches!(word.as_str(), "storage" | "memory" | "calldata") {
+                continue;
+            }
+            let canon = match word.as_str() {
+                "uint" => "uint256".to_string(),
+                "int" => "int256".to_string(),
+                "byte" => "bytes1".to_string(),
+                _ => word,
+            };
+            tokens.push((true, canon));
+            continue;
+        }
+        let _ = chars.next();
+        if c == '=' && chars.peek() == Some(&'>') {
+            let _ = chars.next();
+            tokens.push((false, "=>".to_string()));
+        } else {
+            tokens.push((false, c.to_string()));
+        }
+    }
+    let mut out = String::new();
+    let mut prev_was_word = false;
+    for (is_word, tok) in tokens {
+        if is_word && prev_was_word {
+            out.push(' ');
+        }
+        out.push_str(&tok);
+        prev_was_word = is_word;
+    }
+    out
+}
+
+fn parse_sol_using_directives(raw_using: &str) -> (Vec<SolUsingBinding>, bool) {
+    let cleaned = strip_sol_inline_comments(raw_using);
+    let mut body = cleaned.trim().trim_end_matches(';').trim();
+    if let Some(rest) = body.strip_prefix("using") {
+        if rest
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_whitespace() || c == '{')
+        {
+            body = rest.trim();
+        } else {
+            return (Vec::new(), false);
+        }
+    } else {
+        return (Vec::new(), false);
+    }
+
+    // Locate top-level `for` keyword outside `{ ... }` and `( ... )`
+    let mut depth = 0i32;
+    let mut split_at: Option<(usize, usize)> = None;
+    let mut prev_ch: Option<char> = None;
+    for (idx, ch) in body.char_indices() {
+        match ch {
+            '{' | '(' => depth += 1,
+            '}' | ')' => depth = (depth - 1).max(0),
+            _ => {}
+        }
+        if depth == 0 && body[idx..].starts_with("for") {
+            // Strict non-identifier boundaries (prev is whitespace/'}', next is whitespace/'*'/'(')
+            let before_ok = prev_ch.is_some_and(|p| p.is_whitespace() || p == '}');
+            let after_ch = body[idx + 3..].chars().next();
+            let after_ok = after_ch.is_some_and(|a| a.is_whitespace() || a == '*' || a == '(');
+            if before_ok && after_ok {
+                split_at = Some((idx, idx + 3));
+                break;
+            }
+        }
+        prev_ch = Some(ch);
+    }
+    let Some((for_start, for_end)) = split_at else {
+        return (Vec::new(), false);
+    };
+    let lhs = body[..for_start].trim();
+    let mut rhs = body[for_end..].trim();
+    let mut is_global = false;
+    if let Some(before_global) = rhs.strip_suffix("global") {
+        if before_global
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_whitespace() || c == '*' || c == ')' || c == ']')
+        {
+            is_global = true;
+            rhs = before_global.trim();
+        }
+    }
+    let target_type = normalize_sol_using_type(rhs);
+    if target_type.is_empty() {
+        return (Vec::new(), false);
+    }
+
+    let mut out = Vec::new();
+    if let (Some(open_b), Some(close_b)) = (lhs.find('{'), lhs.rfind('}')) {
+        if close_b > open_b {
+            for item in lhs[open_b + 1..close_b].split(',') {
+                let first_tok = item.split_whitespace().next().unwrap_or("").trim();
+                if first_tok.is_empty() || first_tok == "as" {
+                    continue;
+                }
+                if let Some((prefix, fn_part)) = first_tok.rsplit_once('.') {
+                    let lib_nm = prefix.rsplit('.').next().unwrap_or("").trim();
+                    let fn_nm = fn_part.trim();
+                    if is_valid_sol_ident(lib_nm) && is_valid_sol_ident(fn_nm) {
+                        let b = SolUsingBinding {
+                            lib: Some(lib_nm.to_string()),
+                            fn_filter: Some(fn_nm.to_string()),
+                            target_type: target_type.clone(),
+                        };
+                        if !out.contains(&b) {
+                            out.push(b);
+                        }
+                    }
+                } else if is_valid_sol_ident(first_tok) {
+                    let b = SolUsingBinding {
+                        lib: None,
+                        fn_filter: Some(first_tok.to_string()),
+                        target_type: target_type.clone(),
+                    };
+                    if !out.contains(&b) {
+                        out.push(b);
+                    }
+                }
+            }
+        }
+    } else {
+        let first_tok = lhs.split_whitespace().next().unwrap_or("").trim();
+        let lib_nm = first_tok.rsplit('.').next().unwrap_or("").trim();
+        if is_valid_sol_ident(lib_nm) {
+            out.push(SolUsingBinding {
+                lib: Some(lib_nm.to_string()),
+                fn_filter: None,
+                target_type,
+            });
+        }
+    }
+    (out, is_global)
+}
+
+fn extract_sol_mapping_value_type(norm_ty: &str) -> Option<String> {
+    let inner = norm_ty.strip_prefix("mapping(")?.strip_suffix(')')?;
+    let mut depth = 0i32;
+    for (idx, ch) in inner.char_indices() {
+        match ch {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = (depth - 1).max(0),
+            _ => {}
+        }
+        if depth == 0 && inner[idx..].starts_with("=>") {
+            let val = inner[idx + 2..].trim();
+            return (!val.is_empty()).then(|| val.to_string());
+        }
+    }
+    None
+}
+
+fn strip_sol_outer_array_dim(norm_ty: &str) -> Option<String> {
+    if !norm_ty.ends_with(']') {
+        return None;
+    }
+    let mut depth = 0i32;
+    for (idx, ch) in norm_ty.char_indices().rev() {
+        match ch {
+            ']' => depth += 1,
+            '[' => {
+                depth -= 1;
+                if depth == 0 {
+                    let elem = norm_ty[..idx].trim();
+                    return (!elem.is_empty()).then(|| elem.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn is_sol_int_type(ty: &str) -> bool {
+    for pfx in ["uint", "int"] {
+        if let Some(bits) = ty.strip_prefix(pfx) {
+            return !bits.is_empty() && bits.chars().all(|c| c.is_ascii_digit());
+        }
+    }
+    false
+}
+
+fn sol_using_types_compatible(
+    target_ty: &str,
+    actual_ty: &str,
+    defining_lib: Option<&str>,
+    linearized: Option<&HashMap<String, Vec<String>>>,
+) -> bool {
+    if target_ty == "*" || actual_ty == "*" {
+        return true;
+    }
+    if target_ty == actual_ty {
+        return true;
+    }
+    if target_ty == "address" && actual_ty == "address payable" {
+        return true;
+    }
+    if actual_ty == "@int_literal" {
+        return is_sol_int_type(target_ty);
+    }
+    if target_ty == "@int_literal" {
+        return is_sol_int_type(actual_ty);
+    }
+    // Library-scoped struct/enum qualification: inside `library L`, `struct S` has unqualified
+    // parameter type `S`, while callers bind `using L for L.S`.
+    if let Some(lib) = defining_lib {
+        if !target_ty.contains('.') && format!("{lib}.{target_ty}") == actual_ty {
+            return true;
+        }
+        if !actual_ty.contains('.') && format!("{lib}.{actual_ty}") == target_ty {
+            return true;
+        }
+    }
+    if target_ty.contains('.') ^ actual_ty.contains('.') {
+        let short_t = target_ty.rsplit('.').next().unwrap_or(target_ty);
+        let short_a = actual_ty.rsplit('.').next().unwrap_or(actual_ty);
+        if short_t == short_a && !short_t.contains(['[', '(']) && !is_solidity_builtin_type(short_t)
+        {
+            return true;
+        }
+    }
+    // Subtype compatibility for contract/interface receivers (e.g. `using SafeERC20 for IERC20` on `ERC20Token`)
+    if let Some(lin) = linearized {
+        let clean_t = target_ty.rsplit('.').next().unwrap_or(target_ty);
+        let clean_a = actual_ty.rsplit('.').next().unwrap_or(actual_ty);
+        if !clean_t.contains(['[', '('])
+            && !clean_a.contains(['[', '('])
+            && !is_solidity_builtin_type(clean_t)
+            && !is_solidity_builtin_type(clean_a)
+            && lin
+                .get(clean_a)
+                .is_some_and(|bases| bases.iter().any(|b| b == clean_t))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Debug, Clone)]
 enum SolInternalCallKind {
     Unqualified,
     Super,
     ExplicitBase(String),
     Library(String),
-    UsingLibs,
+    UsingLibs { receiver_type: Option<String> },
 }
 
 #[derive(Debug, Clone)]
@@ -1104,7 +1424,7 @@ struct SolFnWalkCtx<'a> {
     all_contract_kinds: &'a HashMap<String, String>,
     ro_methods: &'a HashMap<(String, String), bool>,
     interface_impls: &'a BTreeMap<String, Vec<String>>,
-    using_libs: &'a [String],
+    using_libs: &'a [SolUsingBinding],
     struct_enum_names: &'a HashSet<String>,
     state_vars: &'a HashMap<String, String>,
     storage_params: HashMap<String, usize>,
@@ -1926,7 +2246,29 @@ fn analyze_sol_call(call_node: Node, callee: Node, ctx: &mut SolFnWalkCtx<'_>) {
 
     // 7. Typed state variable / parameter / local external call (`vault.deposit(...)`)
     if let Some(target_ty) = resolve_sol_receiver_type(obj_unwrapped, ctx) {
-        if !ctx.struct_enum_names.contains(&target_ty) && !is_solidity_builtin_type(&target_ty) {
+        let raw_recv_opt = resolve_sol_receiver_raw_type(obj_unwrapped, ctx);
+        let is_lib_qualified_udt = raw_recv_opt
+            .as_deref()
+            .map(normalize_sol_using_type)
+            .and_then(|nt| {
+                nt.split_once('.').map(|(pfx, _)| {
+                    ctx.all_contract_kinds
+                        .get(pfx)
+                        .is_some_and(|k| k == "library")
+                })
+            })
+            .unwrap_or(false);
+        let is_storage_ref = obj_unwrapped.kind() == "identifier" && {
+            let nm = node_text(obj_unwrapped, ctx.src).trim();
+            ctx.storage_params.contains_key(nm)
+                || ctx.storage_aliases.contains_key(nm)
+                || ctx.param_storage_aliases.contains_key(nm)
+        };
+        if !is_lib_qualified_udt
+            && !is_storage_ref
+            && !ctx.struct_enum_names.contains(&target_ty)
+            && !is_solidity_builtin_type(&target_ty)
+        {
             let is_known_lib = ctx
                 .all_contract_kinds
                 .get(&target_ty)
@@ -1991,10 +2333,24 @@ fn analyze_sol_call(call_node: Node, callee: Node, ctx: &mut SolFnWalkCtx<'_>) {
 
     // 8. Known external transfer/send helpers even on untyped/address/SafeERC20 receivers
     if is_external_transfer_method(&method) {
-        let using_safe_lib = ctx.using_libs.iter().find(|l| {
-            let low = l.to_ascii_lowercase();
-            low.contains("erc20") || low.contains("address") || low.contains("transfer")
-        });
+        let recv_using_ty = infer_sol_receiver_using_type(obj_unwrapped, ctx);
+        let using_safe_lib = ctx
+            .using_libs
+            .iter()
+            .filter(|b| {
+                b.fn_filter.as_deref().map(|f| f == method).unwrap_or(true)
+                    && match recv_using_ty.as_deref() {
+                        Some(rt) => {
+                            sol_using_types_compatible(&b.target_type, rt, b.lib.as_deref(), None)
+                        }
+                        None => true,
+                    }
+            })
+            .filter_map(|b| b.lib.as_ref())
+            .find(|l| {
+                let low = l.to_ascii_lowercase();
+                low.contains("erc20") || low.contains("address") || low.contains("transfer")
+            });
         let target = if matches!(
             method.as_str(),
             "safeTransfer" | "safeTransferFrom" | "sendValue"
@@ -2007,9 +2363,9 @@ fn analyze_sol_call(call_node: Node, callee: Node, ctx: &mut SolFnWalkCtx<'_>) {
         };
         let recv_is_address = obj_txt == "msg.sender"
             || obj_txt.contains("payable")
-            || resolve_sol_receiver_raw_type(obj_unwrapped, ctx)
-                .map(|t| t == "address" || t.starts_with("address ") || t == "payable")
-                .unwrap_or(false);
+            || recv_using_ty
+                .as_deref()
+                .is_some_and(|t| t == "address" || t == "address payable");
         let call_kind = if matches!(method.as_str(), "transfer" | "send") && recv_is_address {
             "low_level_call"
         } else if matches!(
@@ -2041,18 +2397,93 @@ fn analyze_sol_call(call_node: Node, callee: Node, ctx: &mut SolFnWalkCtx<'_>) {
 
     // 9. `using Lib for Type` extension call (`pos.update(...)` or `recipient.safeSendETH(...)`)
     if !ctx.using_libs.is_empty() {
-        let mut using_args = Vec::with_capacity(call_storage_args.len() + 1);
-        using_args.push(classify_sol_storage_arg(obj, ctx));
-        using_args.extend(call_storage_args);
-        ctx.events.push(SolBodyEvent {
-            line,
-            branch_path: ctx.branch_path.clone(),
-            kind: SolBodyEventKind::InternalCall {
-                kind: SolInternalCallKind::UsingLibs,
-                callee_fn: method,
-                args: using_args,
-            },
+        let receiver_type = infer_sol_receiver_using_type(obj_unwrapped, ctx);
+        let has_candidate_binding = ctx.using_libs.iter().any(|b| {
+            b.fn_filter.as_deref().map(|f| f == method).unwrap_or(true)
+                && match receiver_type.as_deref() {
+                    Some(rt) => {
+                        sol_using_types_compatible(&b.target_type, rt, b.lib.as_deref(), None)
+                    }
+                    None => true,
+                }
         });
+        if has_candidate_binding {
+            let mut using_args = Vec::with_capacity(call_storage_args.len() + 1);
+            using_args.push(classify_sol_storage_arg(obj, ctx));
+            using_args.extend(call_storage_args);
+            ctx.events.push(SolBodyEvent {
+                line,
+                branch_path: ctx.branch_path.clone(),
+                kind: SolBodyEventKind::InternalCall {
+                    kind: SolInternalCallKind::UsingLibs { receiver_type },
+                    callee_fn: method,
+                    args: using_args,
+                },
+            });
+        }
+    }
+}
+
+fn infer_sol_receiver_using_type(obj: Node, ctx: &SolFnWalkCtx<'_>) -> Option<String> {
+    let obj = unwrap_sol_callee(obj);
+    let raw_txt = node_text(obj, ctx.src).trim();
+    match raw_txt {
+        "msg.sender" | "tx.origin" => return Some("address".to_string()),
+        "block.coinbase" => return Some("address payable".to_string()),
+        "msg.value" | "block.timestamp" | "block.number" | "block.chainid" | "block.basefee"
+        | "block.gaslimit" | "block.difficulty" | "block.prevrandao" | "tx.gasprice" => {
+            return Some("uint256".to_string())
+        }
+        "msg.data" => return Some("bytes".to_string()),
+        "msg.sig" => return Some("bytes4".to_string()),
+        "true" | "false" => return Some("bool".to_string()),
+        _ => {}
+    }
+    match obj.kind() {
+        "identifier" => {
+            resolve_sol_receiver_raw_type(obj, ctx).map(|rt| normalize_sol_using_type(&rt))
+        }
+        "number_literal" => Some("@int_literal".to_string()),
+        "string_literal" | "hex_string_literal" | "unicode_string_literal" => {
+            Some("string".to_string())
+        }
+        "boolean_literal" => Some("bool".to_string()),
+        "array_access" | "subscript_expression" => {
+            let base = obj
+                .child_by_field_name("base")
+                .or_else(|| obj.named_child(0))?;
+            let base_ty = infer_sol_receiver_using_type(base, ctx)?;
+            if base_ty.starts_with("mapping(") {
+                extract_sol_mapping_value_type(&base_ty)
+            } else if base_ty.ends_with(']') {
+                strip_sol_outer_array_dim(&base_ty)
+            } else if base_ty == "bytes" {
+                Some("bytes1".to_string())
+            } else {
+                None
+            }
+        }
+        "call_expression" | "type_cast_expression" => {
+            let cast_fn = obj
+                .child_by_field_name("function")
+                .or_else(|| obj.child_by_field_name("type"))
+                .or_else(|| obj.named_child(0))?;
+            let cast_fn = unwrap_sol_expr(cast_fn);
+            let cast_txt = node_text(cast_fn, ctx.src).trim();
+            if cast_txt == "payable" {
+                return Some("address payable".to_string());
+            }
+            let norm = normalize_sol_using_type(cast_txt);
+            if is_solidity_builtin_type(&norm)
+                || ctx.all_contract_kinds.contains_key(&norm)
+                || ctx.struct_enum_names.contains(&norm)
+            {
+                Some(norm)
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 
@@ -2098,9 +2529,10 @@ struct SolFnSummary {
     visibility: String,
     mutability: String,
     param_count: usize,
+    first_param_type: Option<String>,
     has_reentrancy_guard: bool,
     guard_modifiers: Vec<String>,
-    using_libs: Vec<String>,
+    using_libs: Vec<SolUsingBinding>,
     events: Vec<SolBodyEvent>,
 }
 
@@ -2244,7 +2676,7 @@ fn pick_best_overload(
 #[allow(clippy::too_many_arguments)]
 fn resolve_sol_internal_callee(
     self_contract: &str,
-    self_using_libs: &[String],
+    self_using_libs: &[SolUsingBinding],
     caller: &SolFnSummary,
     kind: &SolInternalCallKind,
     callee_fn: &str,
@@ -2355,18 +2787,101 @@ fn resolve_sol_internal_callee(
             let cands = fn_index.get(&(lib_name.clone(), callee_fn.to_string()))?;
             pick_best_overload(cands, fns, arg_count, Some(lib_name.as_str()))
         }
-        SolInternalCallKind::UsingLibs => {
-            for lib in caller.using_libs.iter().chain(self_using_libs.iter()) {
-                if let Some(cands) = fn_index.get(&(lib.clone(), callee_fn.to_string())) {
-                    let lib_only: Vec<usize> = cands
-                        .iter()
-                        .copied()
-                        .filter(|&id| fns[id].contract_kind == "library")
-                        .collect();
-                    if let Some(id) =
-                        pick_best_overload(&lib_only, fns, arg_count, Some(lib.as_str()))
-                    {
-                        return Some(id);
+        SolInternalCallKind::UsingLibs { receiver_type } => {
+            for binding in caller.using_libs.iter().chain(self_using_libs.iter()) {
+                if let Some(ref only_fn) = binding.fn_filter {
+                    if only_fn != callee_fn {
+                        continue;
+                    }
+                }
+                if let Some(ref recv_ty) = receiver_type {
+                    if !sol_using_types_compatible(
+                        &binding.target_type,
+                        recv_ty,
+                        binding.lib.as_deref(),
+                        Some(linearized),
+                    ) {
+                        continue;
+                    }
+                }
+                if let Some(ref lib) = binding.lib {
+                    if let Some(cands) = fn_index.get(&(lib.clone(), callee_fn.to_string())) {
+                        let lib_only: Vec<usize> = cands
+                            .iter()
+                            .copied()
+                            .filter(|&id| {
+                                if fns[id].contract_kind != "library" {
+                                    return false;
+                                }
+                                if let Some(ref p0_ty) = fns[id].first_param_type {
+                                    if binding.target_type != "*"
+                                        && !sol_using_types_compatible(
+                                            &binding.target_type,
+                                            p0_ty,
+                                            Some(lib.as_str()),
+                                            Some(linearized),
+                                        )
+                                    {
+                                        return false;
+                                    }
+                                    if let Some(ref recv_ty) = receiver_type {
+                                        if !sol_using_types_compatible(
+                                            p0_ty,
+                                            recv_ty,
+                                            Some(lib.as_str()),
+                                            Some(linearized),
+                                        ) {
+                                            return false;
+                                        }
+                                    }
+                                }
+                                true
+                            })
+                            .collect();
+                        if let Some(id) =
+                            pick_best_overload(&lib_only, fns, arg_count, Some(lib.as_str()))
+                        {
+                            return Some(id);
+                        }
+                    }
+                } else {
+                    // File-level or contract-level `using { freeFn } for Type;`
+                    let free_cands = free_fn_by_file
+                        .get(&(caller.file.clone(), callee_fn.to_string()))
+                        .or_else(|| free_fn_global.get(callee_fn));
+                    if let Some(cands) = free_cands {
+                        let typed_free: Vec<usize> = cands
+                            .iter()
+                            .copied()
+                            .filter(|&id| {
+                                if let Some(ref p0_ty) = fns[id].first_param_type {
+                                    if binding.target_type != "*"
+                                        && !sol_using_types_compatible(
+                                            &binding.target_type,
+                                            p0_ty,
+                                            None,
+                                            Some(linearized),
+                                        )
+                                    {
+                                        return false;
+                                    }
+                                    if let Some(ref recv_ty) = receiver_type {
+                                        if !sol_using_types_compatible(
+                                            p0_ty,
+                                            recv_ty,
+                                            None,
+                                            Some(linearized),
+                                        ) {
+                                            return false;
+                                        }
+                                    }
+                                }
+                                true
+                            })
+                            .collect();
+                        if let Some(id) = pick_best_overload(&typed_free, fns, arg_count, None) {
+                            return Some(id);
+                        }
                     }
                 }
             }
@@ -2377,7 +2892,7 @@ fn resolve_sol_internal_callee(
 
 struct SolExpandCtx<'a> {
     self_contract: &'a str,
-    self_using_libs: &'a [String],
+    self_using_libs: &'a [SolUsingBinding],
     fns: &'a [SolFnSummary],
     fn_index: &'a HashMap<(String, String), Vec<usize>>,
     free_fn_by_file: &'a HashMap<(String, String), Vec<usize>>,
@@ -2687,12 +3202,17 @@ fn analyze_solidity_pass2(
     let mut own_sv_map: HashMap<String, Vec<(String, String)>> = HashMap::new();
     let mut own_mutex_mods: HashMap<String, HashSet<String>> = HashMap::new();
     let mut ro_methods: HashMap<(String, String), bool> = HashMap::new();
-    let mut contract_using_libs: HashMap<String, Vec<String>> = HashMap::new();
+    let mut contract_using_libs: HashMap<String, Vec<SolUsingBinding>> = HashMap::new();
     let mut contract_files: HashMap<String, String> = HashMap::new();
+    let mut all_struct_enums: HashSet<String> = HashSet::new();
 
     for sc in sol_contracts.iter() {
         contract_using_libs.insert(sc.node.name.clone(), sc.using_libs.clone());
         contract_files.insert(sc.node.name.clone(), sc.node.file.clone());
+        for se in &sc.struct_enum_names {
+            all_struct_enums.insert(se.clone());
+            all_struct_enums.insert(format!("{}.{se}", sc.node.name));
+        }
         let entry = own_sv_map.entry(sc.node.name.clone()).or_default();
         for sv in &sc.node.state_vars {
             entry.push((sv.name.clone(), sv.var_type.clone()));
@@ -2783,6 +3303,7 @@ fn analyze_solidity_pass2(
         let mut local_raw_types = HashMap::new();
         let mut storage_params = HashMap::new();
         let mut param_count = 0usize;
+        let mut first_param_type: Option<String> = None;
         let mut fn_body: Option<Node> = None;
 
         let mut fcur = member.walk();
@@ -2805,6 +3326,12 @@ fn analyze_solidity_pass2(
                             .collect::<Vec<_>>()
                             .join(" ")
                     });
+                    if pidx == 0 {
+                        first_param_type = raw_ty
+                            .as_deref()
+                            .map(normalize_sol_using_type)
+                            .filter(|s| !s.is_empty());
+                    }
                     let ptype = raw_ty.as_deref().and_then(clean_sol_type_ident);
                     if !pname.is_empty() {
                         if is_storage {
@@ -2871,6 +3398,7 @@ fn analyze_solidity_pass2(
             visibility: "internal".to_string(),
             mutability,
             param_count,
+            first_param_type,
             has_reentrancy_guard: false,
             guard_modifiers: Vec::new(),
             using_libs: Vec::new(),
@@ -2982,6 +3510,7 @@ fn analyze_solidity_pass2(
             let mut local_raw_types = HashMap::new();
             let mut storage_params = HashMap::new();
             let mut param_count = 0usize;
+            let mut first_param_type: Option<String> = None;
             let mut fn_body: Option<Node> = None;
 
             let mut fcur = member.walk();
@@ -3016,6 +3545,12 @@ fn analyze_solidity_pass2(
                                 .collect::<Vec<_>>()
                                 .join(" ")
                         });
+                        if pidx == 0 {
+                            first_param_type = raw_ty
+                                .as_deref()
+                                .map(normalize_sol_using_type)
+                                .filter(|s| !s.is_empty());
+                        }
                         let ptype = raw_ty.as_deref().and_then(clean_sol_type_ident);
                         if !pname.is_empty() {
                             if is_storage {
@@ -3069,7 +3604,7 @@ fn analyze_solidity_pass2(
                 ro_methods: &ro_methods,
                 interface_impls,
                 using_libs: &sc.using_libs,
-                struct_enum_names: &sc.struct_enum_names,
+                struct_enum_names: &all_struct_enums,
                 state_vars: &eff_sv,
                 storage_params,
                 param_storage_aliases: HashMap::new(),
@@ -3113,6 +3648,7 @@ fn analyze_solidity_pass2(
                     visibility: visibility.clone(),
                     mutability: mutability.clone(),
                     param_count,
+                    first_param_type,
                     has_reentrancy_guard,
                     guard_modifiers,
                     using_libs: sc.using_libs.clone(),
@@ -5351,6 +5887,7 @@ pub fn analyze_cross_contract(
     let mut cei_hazards: Vec<CeiHazard> = Vec::new();
     let mut callbacks: Vec<CallbackEntry> = Vec::new();
     let mut interface_impls_set: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut sol_global_using: Vec<SolUsingBinding> = Vec::new();
 
     for f in per_file {
         if f.scanned {
@@ -5361,6 +5898,11 @@ pub fn analyze_cross_contract(
         }
         sol_contracts.extend(f.sol_contracts);
         sol_free_fns.extend(f.sol_free_fns);
+        for gb in f.sol_global_using {
+            if !sol_global_using.contains(&gb) {
+                sol_global_using.push(gb);
+            }
+        }
         vyper_fns.extend(f.vyper_fns);
         contracts.extend(f.contracts);
         cross_calls.extend(f.cross_calls);
@@ -5368,6 +5910,15 @@ pub fn analyze_cross_contract(
         callbacks.extend(f.callbacks);
         for (iface, imp) in f.explicit_impls {
             interface_impls_set.entry(iface).or_default().insert(imp);
+        }
+    }
+    if !sol_global_using.is_empty() {
+        for sc in &mut sol_contracts {
+            for gb in &sol_global_using {
+                if !sc.using_libs.contains(gb) {
+                    sc.using_libs.push(gb.clone());
+                }
+            }
         }
     }
 
@@ -5857,7 +6408,7 @@ pub fn render_cross_contract_md(rep: &CrossContractReport) -> String {
     }
     let s = &rep.summary;
     out.push_str(&format!(
-        "Summary: {} contracts, {} interfaces, {} libraries, {} functions, {} mutable state vars | {} cross-calls | {} CEI hazards ({} unguarded, {} inter-procedural) | {} callbacks\n",
+        "Summary: {} contracts, {} interfaces, {} libraries, {} functions, {} mutable state vars | {} cross-calls | {} CEI hazards ({} unguarded, {} guarded, {} inter-procedural, {} unguarded inter-procedural) | {} callbacks\n",
         s.total_contracts,
         s.total_interfaces,
         s.total_libraries,
@@ -5866,12 +6417,22 @@ pub fn render_cross_contract_md(rep: &CrossContractReport) -> String {
         s.total_cross_calls,
         s.total_cei_hazards,
         s.unguarded_cei_hazards,
+        s.guarded_cei_hazards,
         s.inter_procedural_cei_hazards,
+        s.unguarded_inter_procedural_cei_hazards,
         s.total_callbacks
     ));
 
     if !rep.cei_hazards.is_empty() {
-        out.push_str("\n## CEI Reentrancy Hazards\n");
+        if rep.cei_hazards.len() < s.total_cei_hazards {
+            out.push_str(&format!(
+                "\n## CEI Reentrancy Hazards (filtered: showing {} of {} total)\n",
+                rep.cei_hazards.len(),
+                s.total_cei_hazards
+            ));
+        } else {
+            out.push_str("\n## CEI Reentrancy Hazards\n");
+        }
         for h in rep.cei_hazards.iter().take(40) {
             let tag = if h.has_reentrancy_guard {
                 "GUARDED"
@@ -7054,6 +7615,7 @@ def exit_safe(amt: uint256):
                 visibility: "internal".to_string(),
                 mutability: String::new(),
                 param_count: 1,
+                first_param_type: Some("uint256".to_string()),
                 has_reentrancy_guard: false,
                 guard_modifiers: vec![],
                 using_libs: vec![],
@@ -7068,6 +7630,7 @@ def exit_safe(amt: uint256):
                 visibility: "internal".to_string(),
                 mutability: String::new(),
                 param_count: 3,
+                first_param_type: Some("uint256".to_string()),
                 has_reentrancy_guard: false,
                 guard_modifiers: vec![],
                 using_libs: vec![],
@@ -7077,5 +7640,131 @@ def exit_safe(amt: uint256):
         assert_eq!(pick_best_overload(&[0, 1], &fns, 2, Some("Lib")), None);
         assert_eq!(pick_best_overload(&[0, 1], &fns, 3, Some("Lib")), Some(1));
         assert_eq!(pick_best_overload(&[0], &fns, 2, Some("Lib")), Some(0));
+    }
+
+    #[test]
+    fn solidity_using_for_type_binding_wildcard_and_function_list_zero_fp() {
+        let dir =
+            std::env::temp_dir().join(format!("ap_xcontract_using_for_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("UsingBindings.sol"),
+            r#"pragma solidity ^0.8.20;
+
+library UintExt {
+    // Pure math helper with same name `dispatch` as AddressExt
+    function dispatch(uint256 x) internal pure returns (uint256) {
+        return x + 1;
+    }
+    // Helper that performs an external call ONLY when bound to address — never callable via `using UintExt for uint256`
+    function badCall(address target) internal {
+        (bool ok, ) = target.call("");
+        require(ok);
+    }
+}
+
+library AddressExt {
+    function dispatch(address to, uint256 amt) internal {
+        (bool ok, ) = to.call{value: amt}("");
+        require(ok);
+    }
+    function dispatch(address to) internal {
+        (bool ok, ) = to.call("");
+        require(ok);
+    }
+}
+
+library WildLib {
+    function pingUint(uint256 v) internal pure returns (uint256) {
+        return v * 2;
+    }
+    function notifyAddr(address who) internal {
+        (bool ok, ) = who.call("");
+        require(ok);
+    }
+}
+
+library PosLib {
+    struct Position {
+        uint256 debt;
+    }
+    function settle(Position storage self, uint256 paid) internal {
+        self.debt -= paid;
+    }
+    function unexposedPoke(Position storage self) internal {
+        self.debt = 0;
+    }
+}
+
+using { PosLib.settle } for PosLib.Position;
+
+contract TypeBoundVault {
+    using UintExt for uint256;
+    using AddressExt for address;
+    using WildLib for *;
+
+    mapping(address => uint256) public credits;
+    mapping(address => PosLib.Position) internal positions;
+
+    // 1. `amt` is `uint` (alias for `uint256`): `amt.dispatch()` MUST bind to `UintExt.dispatch(uint256)` (pure), NOT `AddressExt.dispatch(address)` -> ZERO CEI!
+    function safeUintDispatch(uint amt) external {
+        amt.dispatch();
+        credits[msg.sender] += amt;
+    }
+
+    // 2. `using UintExt for uint256` MUST NOT allow `address` receiver `who.badCall()` -> ZERO CEI!
+    //    `using WildLib for *` MUST NOT match `who.pingUint()` (1st param is uint256, receiver is address)!
+    //    `using { PosLib.settle } for PosLib.Position` MUST NOT expose `pos.unexposedPoke()`!
+    function mismatchedReceiverZeroFp(address who, uint256 amt) external {
+        who.badCall();
+        who.pingUint();
+        amt.pingUint();
+        PosLib.Position storage pos = positions[who];
+        pos.unexposedPoke();
+        credits[who] += amt;
+    }
+
+    // 3. `msg.sender` / `address` receiver `recipient.dispatch(amt)` MUST bind to `AddressExt.dispatch(address,uint256)` -> TRUE inter-proc CEI!
+    function unsafeAddressDispatch(address payable recipient, uint256 amt) external {
+        recipient.dispatch(amt);
+        credits[msg.sender] -= amt;
+    }
+
+    // 4. `using WildLib for *` with `address` receiver `who.notifyAddr()` + file-level `using { PosLib.settle } for PosLib.Position` on local storage pointer -> TRUE inter-proc CEI!
+    function unsafeWildcardAndLocalStorageStruct(address who, uint256 paid) external {
+        who.notifyAddr();
+        PosLib.Position storage pos = positions[who];
+        pos.settle(paid);
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        let rep = analyze_cross_contract(&dir, None, None, 4);
+        let _ = fs::remove_dir_all(&dir);
+
+        let fn_names: Vec<&str> = rep.cei_hazards.iter().map(|h| h.fn_name.as_str()).collect();
+        assert!(
+            !fn_names.contains(&"safeUintDispatch"),
+            "uint256 receiver must not misbind to AddressExt: {:?}",
+            rep.cei_hazards
+        );
+        assert!(
+            !fn_names.contains(&"mismatchedReceiverZeroFp"),
+            "mismatched receiver types must produce 0 false positives: {:?}",
+            rep.cei_hazards
+        );
+        assert!(
+            fn_names.contains(&"unsafeAddressDispatch"),
+            "address payable receiver must match `for address` binding: {:?}",
+            rep.cei_hazards
+        );
+        assert!(
+            fn_names.contains(&"unsafeWildcardAndLocalStorageStruct"),
+            "wildcard `for *` + file-level `{{PosLib.settle}}` on local storage struct must detect inter-proc CEI: {:?}",
+            rep.cei_hazards
+        );
     }
 }

@@ -6665,7 +6665,7 @@ fn test_v240_mcp_profiles_ast_code_search_and_resilient_splice() {
     );
     assert_eq!(
         full_resps[0]["result"]["tools"].as_array().unwrap().len(),
-        37
+        38
     );
 
     let (core_bytes, core_resps) = mcp_rpc(
@@ -6697,7 +6697,7 @@ fn test_v240_mcp_profiles_ast_code_search_and_resilient_splice() {
     assert_eq!(def_tools[1]["name"], "ap_call");
 
     let disc_sc = &def_resps[1]["result"]["structuredContent"];
-    assert_eq!(disc_sc["total_tools"].as_u64(), Some(37));
+    assert_eq!(disc_sc["total_tools"].as_u64(), Some(38));
     assert_eq!(disc_sc["tools"][0]["name"], "ap_http");
     assert!(disc_sc["tools"][0]["inputSchema"]["properties"].is_object());
 
@@ -7296,7 +7296,7 @@ fn test_v245_windows_win_probe_msys_shield_tmp_path_and_pi_patch14() {
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .find(|v| v.get("id") == Some(&serde_json::json!(1)))
         .expect("missing ap_discover response");
-    assert_eq!(disc["result"]["structuredContent"]["total_tools"], 37);
+    assert_eq!(disc["result"]["structuredContent"]["total_tools"], 38);
     let tools = disc["result"]["structuredContent"]["tools"]
         .as_array()
         .expect("tools array");
@@ -8178,7 +8178,7 @@ fn test_v249_multi_harness_mcp_git_history_and_post_edit_hook() {
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str::<Value>(l).unwrap())
         .collect();
-    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 37);
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 38);
     let hist_sc = &lines[2]["result"]["structuredContent"];
     assert_eq!(hist_sc["resolved_symbol"], "score_item");
     assert_eq!(
@@ -8300,7 +8300,7 @@ def test_validate():
         resps[0]["result"]["serverInfo"]["websiteUrl"],
         "https://github.com/xgbtxy/ap"
     );
-    assert_eq!(resps[1]["result"]["tools"].as_array().unwrap().len(), 37);
+    assert_eq!(resps[1]["result"]["tools"].as_array().unwrap().len(), 38);
     let m_sc = &resps[2]["result"]["structuredContent"];
     assert_eq!(
         m_sc["matches"][0]["captures"]["URL"],
@@ -8456,7 +8456,7 @@ export function poll() {
         .map(|l| serde_json::from_str::<Value>(l).unwrap())
         .collect();
     let tools = resps[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 37);
+    assert_eq!(tools.len(), 38);
     let rename_tool = tools.iter().find(|t| t["name"] == "ap_rename").unwrap();
     assert!(rename_tool["inputSchema"]["properties"]
         .get("pattern")
@@ -8678,7 +8678,7 @@ fn test_v252_module_deps_graph_named_checkpoints_and_ps_accel() {
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str::<Value>(l).unwrap())
         .collect();
-    assert_eq!(resps[1]["result"]["tools"].as_array().unwrap().len(), 37);
+    assert_eq!(resps[1]["result"]["tools"].as_array().unwrap().len(), 38);
     assert_eq!(resps[2]["result"]["isError"], false, "{}", resps[2]);
     let imp_txt = resps[2]["result"]["content"][0]["text"]
         .as_str()
@@ -8854,7 +8854,7 @@ fn test_v253_dead_code_audit_codex_patch_read_limit_and_sed_accel() {
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str::<Value>(l).unwrap())
         .collect();
-    assert_eq!(resps[1]["result"]["tools"].as_array().unwrap().len(), 37);
+    assert_eq!(resps[1]["result"]["tools"].as_array().unwrap().len(), 38);
     let dead_md = resps[2]["result"]["content"][0]["text"]
         .as_str()
         .unwrap_or("");
@@ -9010,7 +9010,7 @@ fn test_v254_supply_chain_sec_breaking_api_diff_and_mcp_codex_edit() {
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str::<Value>(l).unwrap())
         .collect();
-    assert_eq!(resps[1]["result"]["tools"].as_array().unwrap().len(), 37);
+    assert_eq!(resps[1]["result"]["tools"].as_array().unwrap().len(), 38);
     assert_eq!(resps[2]["result"]["isError"], false, "{}", resps[2]);
     assert!(fs::read_to_string(root.join("src/v83.ts"))
         .unwrap()
@@ -9163,7 +9163,7 @@ fn test_v255_recall_provenance_baton_drift_and_read_tail() {
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str::<Value>(l).unwrap())
         .collect();
-    assert_eq!(resps[1]["result"]["tools"].as_array().unwrap().len(), 37);
+    assert_eq!(resps[1]["result"]["tools"].as_array().unwrap().len(), 38);
     assert_eq!(resps[2]["result"]["isError"], false, "{}", resps[2]);
     assert!(resps[3]["result"]["content"][0]["text"]
         .as_str()
@@ -9312,7 +9312,7 @@ fn test_v256_scrub_sanitizer_enclosing_impact_trace_and_dir_heal() {
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str::<Value>(l).unwrap())
         .collect();
-    assert_eq!(resps[1]["result"]["tools"].as_array().unwrap().len(), 37);
+    assert_eq!(resps[1]["result"]["tools"].as_array().unwrap().len(), 38);
     let r_txt = resps[2]["result"]["content"][0]["text"]
         .as_str()
         .unwrap_or("");
@@ -12548,7 +12548,7 @@ fn test_v273_variants_http_flow_tcp_race_mcp_budget_and_pi_prefix_hash() {
         .collect();
     assert_eq!(
         mcp_resps[0]["result"]["tools"].as_array().unwrap().len(),
-        37
+        38
     );
     assert!(mcp_resps[0]["result"]["tools"].to_string().len() < 36_000);
     let vtxt = mcp_resps[1]["result"]["content"][0]["text"]
@@ -14139,7 +14139,7 @@ fn test_wave1_recall_sync_win_combined_excludes_and_har_json_contract() {
         .collect();
     assert_eq!(mlines.len(), 3);
     let tools = mlines[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 37, "MCP tool count must remain strictly 37");
+    assert_eq!(tools.len(), 38, "MCP tool count must remain strictly 38");
     let t_recall = tools.iter().find(|t| t["name"] == "ap_recall").unwrap();
     assert!(t_recall["inputSchema"]["properties"].get("store").is_some());
     assert!(t_recall["inputSchema"]["properties"].get("scope").is_some());
@@ -14449,7 +14449,7 @@ fn test_cycle2_hardening_migration_failclosed_json_contracts_and_mcp_errors() {
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(mlines[1]["result"]["tools"].as_array().unwrap().len(), 37);
+    assert_eq!(mlines[1]["result"]["tools"].as_array().unwrap().len(), 38);
     let err_res = &mlines[2]["result"];
     assert_eq!(err_res["isError"], true, "{err_res}");
     assert_eq!(err_res["structuredContent"]["ok"], false, "{err_res}");
@@ -14704,7 +14704,7 @@ fn test_cycle3_stats_atomicity_cli_telemetry_search_fastpath_recall_prune_and_pr
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 37);
+    assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 38);
     assert_eq!(resps[1]["result"]["isError"], true, "{}", resps[1]);
     assert_eq!(
         resps[1]["result"]["structuredContent"]["ok"], false,
@@ -15013,7 +15013,7 @@ fn test_cycle4_sieve_concurrency_isolation_splice_bom_atlas_and_fail_closed_json
         .collect();
     assert_eq!(
         mcp_lines[0]["result"]["tools"].as_array().unwrap().len(),
-        37
+        38
     );
     let mcp_stats: Vec<Value> = fs::read_to_string(mcp_home.join("stats.jsonl"))
         .unwrap()
@@ -16498,7 +16498,7 @@ fn test_v291_hashline_read_splice_mcp_and_upstream_primitives() {
         .collect();
     assert_eq!(mlines.len(), 3);
     let tools = mlines[0]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 37);
+    assert_eq!(tools.len(), 38);
     assert!(mlines[0]["result"]["tools"].to_string().len() < 36_000);
     let read_txt = mlines[1]["result"]["content"][0]["text"].as_str().unwrap();
     assert!(
