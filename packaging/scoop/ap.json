@@ -1,12 +1,12 @@
 {
-  "version": "2.104.0",
+  "version": "2.105.0",
   "description": "ap: pure-Rust 37-tool MCP server & CLI for AI coding agents (AST read/edit, log sieve, headless CDP)",
   "homepage": "https://github.com/xgbtxy/ap",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/xgbtxy/ap/releases/download/v2.104.0/ap-x86_64-pc-windows-msvc.zip",
-      "hash": "22f2583799f49538040c898e9a189724cb43d60a8fb2ce42a2ef352e72fd862d"
+      "url": "https://github.com/xgbtxy/ap/releases/download/v2.105.0/ap-x86_64-pc-windows-msvc.zip",
+      "hash": "01174ba91d4b3db11ef62aca6693ced09473bb84786f75361b1fb498a9d09df9"
     }
   },
   "bin": "ap.exe",
