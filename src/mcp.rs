@@ -1,4 +1,6 @@
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::io::{self, BufRead, Read, Write};
 use std::process::Command;
 
@@ -783,6 +785,8 @@ fn mcp_tools_schema() -> Value {
 pub enum McpProfile {
     Full,
     Core,
+    Scoped,
+    Audit,
     Deferred,
 }
 
@@ -798,6 +802,8 @@ impl McpProfile {
         };
         match raw.as_str() {
             "core" => Self::Core,
+            "scoped" | "slim" | "subagent" => Self::Scoped,
+            "audit" | "security" => Self::Audit,
             "deferred" | "minimal" | "lazy" => Self::Deferred,
             _ => Self::Full,
         }
@@ -807,7 +813,92 @@ impl McpProfile {
         match self {
             Self::Full => "full",
             Self::Core => "core",
+            Self::Scoped => "scoped",
+            Self::Audit => "audit",
             Self::Deferred => "deferred",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpFilterConfig {
+    pub profile: McpProfile,
+    pub custom_tools: Option<Vec<String>>,
+}
+
+impl McpFilterConfig {
+    pub fn from_profile(profile: McpProfile) -> Self {
+        Self {
+            profile,
+            custom_tools: None,
+        }
+    }
+
+    pub fn resolve(cli_profile: &str, cli_tools: &str) -> Result<Self, String> {
+        let profile = McpProfile::resolve(cli_profile);
+        let raw_tools = if !cli_tools.trim().is_empty() {
+            cli_tools.trim().to_string()
+        } else {
+            std::env::var("AP_MCP_TOOLS")
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        };
+        if raw_tools.is_empty() {
+            return Ok(Self {
+                profile,
+                custom_tools: None,
+            });
+        }
+        let mut valid_names: BTreeSet<String> = BTreeSet::new();
+        if let Some(arr) = mcp_tools_schema().as_array() {
+            for t in arr {
+                if let Some(n) = t.get("name").and_then(Value::as_str) {
+                    valid_names.insert(n.to_string());
+                }
+            }
+        }
+        for mt in meta_tools_schema() {
+            if let Some(n) = mt.get("name").and_then(Value::as_str) {
+                valid_names.insert(n.to_string());
+            }
+        }
+        let mut picked: BTreeSet<String> = BTreeSet::new();
+        let mut unknown: Vec<String> = Vec::new();
+        for tok in raw_tools.split(',') {
+            let clean = tok.trim().to_ascii_lowercase();
+            if clean.is_empty() {
+                continue;
+            }
+            if valid_names.contains(&clean) {
+                picked.insert(clean);
+            } else {
+                unknown.push(tok.trim().to_string());
+            }
+        }
+        if !unknown.is_empty() {
+            return Err(format!(
+                "Unknown MCP tool name(s): {}. Run `ap mcp --list-tools` to see valid names.",
+                unknown.join(", ")
+            ));
+        }
+        if picked.is_empty() {
+            return Err(
+                "Empty `--tools` allowlist after trimming. Pass comma-separated names (e.g. `ap_read,ap_search,ap_edit,ap_verify`)."
+                    .to_string(),
+            );
+        }
+        Ok(Self {
+            profile,
+            custom_tools: Some(picked.into_iter().collect()),
+        })
+    }
+
+    pub fn label(&self) -> String {
+        if self.custom_tools.is_some() {
+            "custom".to_string()
+        } else {
+            self.profile.as_str().to_string()
         }
     }
 }
@@ -842,11 +933,107 @@ fn meta_tools_schema() -> Vec<Value> {
     ]
 }
 
+fn sort_tools_by_name(tools: &mut [Value]) {
+    tools.sort_by(|a, b| {
+        let an = a.get("name").and_then(Value::as_str).unwrap_or("");
+        let bn = b.get("name").and_then(Value::as_str).unwrap_or("");
+        an.cmp(bn)
+    });
+}
+
+fn canonical_json_value(v: &Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, Value)> = map
+                .iter()
+                .map(|(k, val)| (k, canonical_json_value(val)))
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            let mut out = serde_json::Map::with_capacity(entries.len());
+            for (k, val) in entries {
+                out.insert(k.clone(), val);
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(canonical_json_value).collect()),
+        other => other.clone(),
+    }
+}
+
+fn compute_tools_prefix_sha256(tools: &Value) -> String {
+    let canonical = canonical_json_value(tools);
+    let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
 fn mcp_tools_for_profile(profile: McpProfile) -> Value {
     let all = mcp_tools_schema();
     match profile {
         McpProfile::Full => all,
         McpProfile::Deferred => annotate_mcp_tools(Value::Array(meta_tools_schema())),
+        McpProfile::Scoped => {
+            // Empirically optimal 6-tool subagent profile (minimal schema tax + zero discovery roundtrips,
+            // deterministically sorted for stable LLM prompt-cache prefixes).
+            const SCOPED_NAMES: &[&str] = &[
+                "ap_edit",
+                "ap_exec",
+                "ap_orient",
+                "ap_read",
+                "ap_search",
+                "ap_verify",
+            ];
+            let mut picked: Vec<Value> = all
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|t| {
+                            t.get("name")
+                                .and_then(Value::as_str)
+                                .map(|n| SCOPED_NAMES.contains(&n))
+                                .unwrap_or(false)
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            sort_tools_by_name(&mut picked);
+            Value::Array(picked)
+        }
+        McpProfile::Audit => {
+            // 6-tool security & smart-contract audit profile (deterministically sorted for cache stability).
+            const AUDIT_NAMES: &[&str] = &[
+                "ap_audit",
+                "ap_orient",
+                "ap_read",
+                "ap_search",
+                "ap_sieve",
+                "ap_trace",
+            ];
+            let mut picked: Vec<Value> = all
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|t| {
+                            t.get("name")
+                                .and_then(Value::as_str)
+                                .map(|n| AUDIT_NAMES.contains(&n))
+                                .unwrap_or(false)
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            sort_tools_by_name(&mut picked);
+            Value::Array(picked)
+        }
         McpProfile::Core => {
             const CORE_NAMES: &[&str] = &[
                 "ap_orient",
@@ -879,6 +1066,35 @@ fn mcp_tools_for_profile(profile: McpProfile) -> Value {
             Value::Array(picked)
         }
     }
+}
+
+fn mcp_tools_for_config(cfg: &McpFilterConfig) -> Value {
+    let Some(ref allow) = cfg.custom_tools else {
+        return mcp_tools_for_profile(cfg.profile);
+    };
+    let all = mcp_tools_schema();
+    let meta = annotate_mcp_tools(Value::Array(meta_tools_schema()));
+    let mut picked: Vec<Value> = Vec::with_capacity(allow.len());
+    if let Some(arr) = all.as_array() {
+        for t in arr {
+            if let Some(n) = t.get("name").and_then(Value::as_str) {
+                if allow.iter().any(|x| x == n) {
+                    picked.push(t.clone());
+                }
+            }
+        }
+    }
+    if let Some(arr) = meta.as_array() {
+        for t in arr {
+            if let Some(n) = t.get("name").and_then(Value::as_str) {
+                if allow.iter().any(|x| x == n) {
+                    picked.push(t.clone());
+                }
+            }
+        }
+    }
+    sort_tools_by_name(&mut picked);
+    Value::Array(picked)
 }
 
 fn tool_annotations_for(name: &str) -> (&'static str, bool, bool, bool, bool) {
@@ -5024,7 +5240,7 @@ fn get_mcp_prompt(name: &str, args: &Value) -> Result<Value, String> {
     }
 }
 
-fn handle_rpc_request(req: &Value, profile: McpProfile) -> Option<Value> {
+fn handle_rpc_request(req: &Value, cfg: &McpFilterConfig) -> Option<Value> {
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let id_opt = req.get("id").cloned();
 
@@ -5042,6 +5258,9 @@ fn handle_rpc_request(req: &Value, profile: McpProfile) -> Option<Value> {
                 "2025-11-25" | "2025-06-18" | "2025-03-26" | "2024-11-05" => client_proto,
                 _ => "2025-11-25",
             };
+            let exposed = mcp_tools_for_config(cfg);
+            let tool_count = exposed.as_array().map(Vec::len).unwrap_or(0);
+            let prefix_sha256 = compute_tools_prefix_sha256(&exposed);
             Some(json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -5058,7 +5277,9 @@ fn handle_rpc_request(req: &Value, profile: McpProfile) -> Option<Value> {
                         "version": env!("CARGO_PKG_VERSION"),
                         "description": "Pure-Rust single-binary universal execution core & 38-tool MCP server",
                         "websiteUrl": "https://github.com/xgbtxy/ap",
-                        "profile": profile.as_str()
+                        "profile": cfg.label(),
+                        "toolCount": tool_count,
+                        "prefixSha256": prefix_sha256
                     }
                 }
             }))
@@ -5068,7 +5289,7 @@ fn handle_rpc_request(req: &Value, profile: McpProfile) -> Option<Value> {
             "jsonrpc": "2.0",
             "id": id,
             "result": {
-                "tools": mcp_tools_for_profile(profile)
+                "tools": mcp_tools_for_config(cfg)
             }
         })),
         "resources/list" => Some(json!({
@@ -5118,6 +5339,54 @@ fn handle_rpc_request(req: &Value, profile: McpProfile) -> Option<Value> {
                 .pointer("/params/name")
                 .and_then(Value::as_str)
                 .unwrap_or("");
+            // Enforce fail-closed allowlist for `--tools` custom lists AND restrictive `scoped`/`audit` profiles.
+            // (`full`, `core`, and `deferred` intentionally allow dynamic specialist dispatch via `ap_call`.)
+            let enforced_allow: Option<Vec<String>> = if let Some(ref allow) = cfg.custom_tools {
+                Some(allow.clone())
+            } else if matches!(cfg.profile, McpProfile::Scoped | McpProfile::Audit) {
+                Some(
+                    mcp_tools_for_profile(cfg.profile)
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|t| t.get("name").and_then(Value::as_str))
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                )
+            } else {
+                None
+            };
+            if let Some(ref allow) = enforced_allow {
+                if !allow.iter().any(|x| x == tname) {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32602,
+                            "message": format!("Tool '{tname}' is not permitted by active MCP profile '{}'", cfg.label())
+                        }
+                    }));
+                }
+                if tname == "ap_call" {
+                    let inner = req
+                        .pointer("/params/arguments/tool")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if inner.is_empty() || !allow.iter().any(|x| x == inner) {
+                        return Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": -32602,
+                                "message": format!("Nested tool '{inner}' is missing or not permitted by active MCP profile '{}'", cfg.label())
+                            }
+                        }));
+                    }
+                }
+            }
             let mut targs = req
                 .pointer("/params/arguments")
                 .cloned()
@@ -5194,12 +5463,102 @@ fn handle_rpc_request(req: &Value, profile: McpProfile) -> Option<Value> {
     }
 }
 
+pub fn inspect_mcp_tools(cli_profile: &str, cli_tools: &str, as_json: bool) -> i32 {
+    let cfg = match McpFilterConfig::resolve(cli_profile, cli_tools) {
+        Ok(c) => c,
+        Err(msg) => {
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "ok": false, "error": msg }))
+                        .unwrap_or_default()
+                );
+            } else {
+                eprintln!("[ap mcp] {msg}");
+            }
+            return 2;
+        }
+    };
+    let tools = mcp_tools_for_config(&cfg);
+    let serialized = serde_json::to_string(&tools).unwrap_or_default();
+    let schema_bytes = serialized.len();
+    let est_schema_tokens = schema_bytes.div_ceil(4);
+    let prefix_sha256 = compute_tools_prefix_sha256(&tools);
+    let entries: Vec<Value> = tools
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|t| {
+                    let name = t.get("name").and_then(Value::as_str).unwrap_or("");
+                    let b = serde_json::to_string(t).map(|s| s.len()).unwrap_or(0);
+                    json!({ "name": name, "schema_bytes": b, "est_tokens": b.div_ceil(4) })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let full_bytes = serde_json::to_string(&mcp_tools_schema())
+        .map(|s| s.len())
+        .unwrap_or(1)
+        .max(1);
+    let reduction_pct =
+        ((1.0 - (schema_bytes as f64 / full_bytes as f64)).max(0.0) * 1000.0).round() / 10.0;
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "profile": cfg.label(),
+                "custom_tools": cfg.custom_tools,
+                "tool_count": entries.len(),
+                "schema_bytes": schema_bytes,
+                "est_schema_tokens": est_schema_tokens,
+                "schema_reduction_vs_full_pct": reduction_pct,
+                "prefix_sha256": prefix_sha256,
+                "tools": entries,
+            }))
+            .unwrap_or_default()
+        );
+        return 0;
+    }
+
+    let short_hash = prefix_sha256.get(..16).unwrap_or(&prefix_sha256);
+    println!(
+        "[ap mcp] profile={} | tools={} | schema={} B (~{} tok, -{:.1}% vs full) | prefix_sha256={}",
+        cfg.label(),
+        entries.len(),
+        schema_bytes,
+        est_schema_tokens,
+        reduction_pct,
+        short_hash
+    );
+    for e in &entries {
+        println!(
+            "  - {:<18} {:>5} B (~{:>3} tok)",
+            e["name"].as_str().unwrap_or(""),
+            e["schema_bytes"].as_u64().unwrap_or(0),
+            e["est_tokens"].as_u64().unwrap_or(0)
+        );
+    }
+    0
+}
+
 pub fn run_mcp_stdio() -> i32 {
-    run_mcp_stdio_with_profile("")
+    run_mcp_stdio_with_config("", "")
 }
 
 pub fn run_mcp_stdio_with_profile(cli_profile: &str) -> i32 {
-    let profile = McpProfile::resolve(cli_profile);
+    run_mcp_stdio_with_config(cli_profile, "")
+}
+
+pub fn run_mcp_stdio_with_config(cli_profile: &str, cli_tools: &str) -> i32 {
+    let cfg = match McpFilterConfig::resolve(cli_profile, cli_tools) {
+        Ok(c) => c,
+        Err(msg) => {
+            eprintln!("[ap mcp] {msg}");
+            return 2;
+        }
+    };
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = stdin.lock();
@@ -5237,7 +5596,7 @@ pub fn run_mcp_stdio_with_profile(cli_profile: &str) -> i32 {
                 break;
             }
             if let Ok(req) = serde_json::from_slice::<Value>(&body) {
-                if let Some(resp) = handle_rpc_request(&req, profile) {
+                if let Some(resp) = handle_rpc_request(&req, &cfg) {
                     let s = resp.to_string();
                     let _ = write!(writer, "Content-Length: {}\r\n\r\n{}", s.len(), s);
                     let _ = writer.flush();
@@ -5248,7 +5607,7 @@ pub fn run_mcp_stdio_with_profile(cli_profile: &str) -> i32 {
 
         // Mode B: Standard MCP 2024-11-05 / 2025-03-26 newline-delimited JSON-RPC
         if let Ok(req) = serde_json::from_str::<Value>(trimmed) {
-            if let Some(resp) = handle_rpc_request(&req, profile) {
+            if let Some(resp) = handle_rpc_request(&req, &cfg) {
                 let _ = writeln!(writer, "{resp}");
                 let _ = writer.flush();
             }
@@ -5593,5 +5952,155 @@ contract Vault {
         assert!(ok_ul, "ap_recall unlink failed: {out_ul}");
         let ulv: Value = serde_json::from_str(&out_ul).unwrap();
         assert_eq!(ulv["removed_edges"], 1);
+    }
+
+    #[test]
+    fn scoped_and_audit_profiles_expose_exact_6_sorted_tools_with_stable_prefix_hash() {
+        let scoped = mcp_tools_for_profile(McpProfile::Scoped);
+        let scoped_names: Vec<&str> = scoped
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            scoped_names,
+            vec![
+                "ap_edit",
+                "ap_exec",
+                "ap_orient",
+                "ap_read",
+                "ap_search",
+                "ap_verify"
+            ]
+        );
+        let audit = mcp_tools_for_profile(McpProfile::Audit);
+        let audit_names: Vec<&str> = audit
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            audit_names,
+            vec![
+                "ap_audit",
+                "ap_orient",
+                "ap_read",
+                "ap_search",
+                "ap_sieve",
+                "ap_trace"
+            ]
+        );
+        assert_eq!(McpProfile::resolve("slim"), McpProfile::Scoped);
+        assert_eq!(McpProfile::resolve("subagent"), McpProfile::Scoped);
+        assert_eq!(McpProfile::resolve("security"), McpProfile::Audit);
+
+        let h1 = compute_tools_prefix_sha256(&scoped);
+        let h2 = compute_tools_prefix_sha256(&mcp_tools_for_profile(McpProfile::Scoped));
+        assert_eq!(h1.len(), 64);
+        assert_eq!(h1, h2);
+        let full_len = serde_json::to_string(&mcp_tools_schema()).unwrap().len();
+        let scoped_len = serde_json::to_string(&scoped).unwrap().len();
+        assert!(
+            scoped_len * 3 < full_len,
+            "scoped profile ({scoped_len} B) should be >66% smaller than full ({full_len} B)"
+        );
+    }
+
+    #[test]
+    fn custom_tools_allowlist_validates_sorts_deduplicates_and_rejects_unknown() {
+        let cfg = McpFilterConfig::resolve("full", " ap_verify , ap_read , ap_read , ap_edit ")
+            .expect("valid custom tools");
+        assert_eq!(cfg.label(), "custom");
+        let tools = mcp_tools_for_config(&cfg);
+        let names: Vec<&str> = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["ap_edit", "ap_read", "ap_verify"]);
+
+        // Same set in reversed order must yield byte-identical prefix hash for prompt-cache pinning
+        let cfg_rev = McpFilterConfig::resolve("", "ap_edit,ap_verify,ap_read").unwrap();
+        assert_eq!(
+            compute_tools_prefix_sha256(&tools),
+            compute_tools_prefix_sha256(&mcp_tools_for_config(&cfg_rev))
+        );
+
+        // Fail-closed on unknown tool name
+        let err = McpFilterConfig::resolve("", "ap_read,ap_nonexistent_tool").unwrap_err();
+        assert!(err.contains("ap_nonexistent_tool"));
+
+        // Verify initialize & tools/list RPC honor custom config and expose prefixSha256
+        let init = handle_rpc_request(
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(init["result"]["serverInfo"]["profile"], "custom");
+        assert_eq!(init["result"]["serverInfo"]["toolCount"], 3);
+        assert_eq!(
+            init["result"]["serverInfo"]["prefixSha256"]
+                .as_str()
+                .unwrap(),
+            compute_tools_prefix_sha256(&tools)
+        );
+        let list = handle_rpc_request(
+            &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 3);
+
+        // Enforce fail-closed allowlist on tools/call (disallowed tool MUST be rejected with -32602)
+        let denied = handle_rpc_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "ap_exec", "arguments": { "cmd": "echo hi" } }
+            }),
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(denied["error"]["code"], -32602);
+        assert!(denied["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("ap_exec"));
+
+        // Restrictive `--profile audit` (read-only) MUST also fail-closed on mutating `ap_edit` / `ap_exec`
+        let audit_cfg = McpFilterConfig::from_profile(McpProfile::Audit);
+        let audit_denied = handle_rpc_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "ap_edit", "arguments": {} }
+            }),
+            &audit_cfg,
+        )
+        .unwrap();
+        assert_eq!(audit_denied["error"]["code"], -32602);
+        assert!(audit_denied["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("ap_edit"));
+
+        // Fail-closed on empty inner `ap_call` when explicit `--tools` includes `ap_call`
+        let call_cfg = McpFilterConfig::resolve("", "ap_call,ap_read").unwrap();
+        let empty_inner = handle_rpc_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": { "name": "ap_call", "arguments": {} }
+            }),
+            &call_cfg,
+        )
+        .unwrap();
+        assert_eq!(empty_inner["error"]["code"], -32602);
     }
 }

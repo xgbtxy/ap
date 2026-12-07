@@ -54,7 +54,7 @@ enum TopCmd {
         with_mcp: bool,
         #[arg(long)]
         no_rules: bool,
-        /// MCP tool schema profile (`full`, `core`, or `deferred`)
+        /// MCP tool schema profile (`full`, `core`, `scoped`, `audit`, or `deferred`)
         #[arg(long, default_value = "")]
         mcp_profile: String,
         /// On-demand Layer 3 model profile (`auto`, `balanced`, `deepseek`, `fast`, `reasoning`, `small`)
@@ -116,11 +116,31 @@ enum TopCmd {
         #[arg(long)]
         home: Option<String>,
     },
+    /// Local zero-telemetry token, prompt-cache hit-rate & estimated cost report across coding agents
+    Usage {
+        #[arg(long, default_value = "")]
+        home: String,
+        #[arg(long, default_value_t = 50)]
+        max_sessions: usize,
+        #[arg(long)]
+        no_cache: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Start native Model Context Protocol (MCP) stdio JSON-RPC server
     Mcp {
-        /// Exposed tool profile: full (37 tools, default), core (8 everyday tools + ap_discover/ap_call), or deferred (only ap_discover + ap_call, ~94% fewer schema tokens)
+        /// Exposed tool profile: full (38 tools, default), core (10 tools), scoped (aliases: slim/subagent; 6 everyday tools, sorted for prompt-cache pinning), audit (alias: security; 6 security-audit tools), or deferred (aliases: minimal/lazy; 2 meta-tools)
         #[arg(long, default_value = "")]
         profile: String,
+        /// Optional comma-separated exact tool allowlist (e.g. `ap_read,ap_search,ap_edit,ap_verify`, overrides `--profile`; also via `AP_MCP_TOOLS`)
+        #[arg(long, default_value = "")]
+        tools: String,
+        /// Print exposed tools, byte/token budget & deterministic `prefix_sha256` without starting stdio server
+        #[arg(long)]
+        list_tools: bool,
+        /// Emit JSON output for `--list-tools`
+        #[arg(long)]
+        json: bool,
     },
     /// Run deterministic micro-benchmark suite (with honest negative controls)
     Bench {
@@ -450,7 +470,42 @@ fn main() {
         TopCmd::Uninstall { here, dir, home } => {
             install::cmd_uninstall(here, dir.as_deref(), home.as_deref())
         }
-        TopCmd::Mcp { profile } => mcp::run_mcp_stdio_with_profile(&profile),
+        TopCmd::Usage {
+            home,
+            max_sessions,
+            no_cache,
+            json,
+        } => {
+            let mut u_argv = vec![
+                "audit".to_string(),
+                "--usage".to_string(),
+                "--max-sessions".to_string(),
+                max_sessions.to_string(),
+            ];
+            if !home.trim().is_empty() {
+                u_argv.push("--home".to_string());
+                u_argv.push(home);
+            }
+            if no_cache {
+                u_argv.push("--no-cache".to_string());
+            }
+            if json {
+                u_argv.push("--json".to_string());
+            }
+            audit::run_cli(&u_argv)
+        }
+        TopCmd::Mcp {
+            profile,
+            tools,
+            list_tools,
+            json,
+        } => {
+            if list_tools {
+                mcp::inspect_mcp_tools(&profile, &tools, json)
+            } else {
+                mcp::run_mcp_stdio_with_config(&profile, &tools)
+            }
+        }
         TopCmd::Bench { out } => bench::run_bench(std::path::Path::new(&out)),
     };
     std::process::exit(code);

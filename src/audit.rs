@@ -12,8 +12,9 @@ use std::time::{Instant, UNIX_EPOCH};
 
 const MAX_LINE_PARSE_BYTES: usize = 128 * 1024;
 const MAX_FILE_TAIL_BYTES: u64 = 16 * 1024 * 1024;
-const AUDIT_CACHE_SCHEMA_VERSION: u32 = 1;
+const AUDIT_CACHE_SCHEMA_VERSION: u32 = 2;
 const AUDIT_CACHE_MAX_ENTRIES: usize = 2048;
+const CACHE_LEAK_THRESHOLD_PCT: f64 = 95.0;
 const MODEL_FAMILIES: [&str; 7] = [
     "deepseek", "claude", "openai", "gemini", "grok", "qwen", "other",
 ];
@@ -39,6 +40,9 @@ struct AuditCli {
     /// Emit a strictly anonymized, zero-PII Maintainer Brief mapping top observed process bottlenecks directly to `ap` source modules
     #[arg(long)]
     maintainer: bool,
+    /// Emit a 100% local, zero-telemetry token usage, prompt-cache hit-rate & estimated API-equivalent cost report across harnesses
+    #[arg(long)]
+    usage: bool,
     /// Bypass the memoized transcript cursor cache (`audit-cache.json`) and force a full cold rescan
     #[arg(long)]
     no_cache: bool,
@@ -84,6 +88,12 @@ pub struct Counters {
     pub kv_cache_cold_drops: usize,
     pub prompt_input_tokens: u64,
     pub prompt_cache_read_tokens: u64,
+    #[serde(default)]
+    pub prompt_cache_create_tokens: u64,
+    #[serde(default)]
+    pub prompt_output_tokens: u64,
+    #[serde(default)]
+    pub turns_with_usage: usize,
 }
 
 impl Counters {
@@ -109,6 +119,9 @@ impl Counters {
         self.kv_cache_cold_drops += o.kv_cache_cold_drops;
         self.prompt_input_tokens += o.prompt_input_tokens;
         self.prompt_cache_read_tokens += o.prompt_cache_read_tokens;
+        self.prompt_cache_create_tokens += o.prompt_cache_create_tokens;
+        self.prompt_output_tokens += o.prompt_output_tokens;
+        self.turns_with_usage += o.turns_with_usage;
     }
 }
 
@@ -507,6 +520,10 @@ fn scan_codex(f: &Path) -> SessionScan {
         return SessionScan::default();
     };
     let mut recent: VecDeque<String> = VecDeque::with_capacity(7);
+    let mut prev_prompt_tokens = 0u64;
+    let mut saw_delta_usage = false;
+    let mut best_total_snapshot: Option<(u64, u64, u64)> = None;
+    let mut total_usage_events = 0usize;
     for_each_bounded_line(file, MAX_LINE_PARSE_BYTES, |line, raw_len| {
         if raw_len > MAX_LINE_PARSE_BYTES {
             if line.contains("_call_output\"") && raw_len >= 8192 {
@@ -515,7 +532,11 @@ fn scan_codex(f: &Path) -> SessionScan {
             classify_err(line, &mut st);
             return;
         }
-        if !line.contains("call") && !line.contains("\"model") {
+        if !line.contains("call")
+            && !line.contains("\"model")
+            && !line.contains("token_count")
+            && !line.contains("\"usage\"")
+        {
             return;
         }
         if line.contains("_call_output\"") {
@@ -539,6 +560,67 @@ fn scan_codex(f: &Path) -> SessionScan {
             record_model_hint(&mut hist, m);
         }
         let pt = o["payload"]["type"].as_str().unwrap_or("");
+        if pt == "token_count" {
+            let info = &o["payload"]["info"];
+            if let Some(u) = info["last_token_usage"].as_object() {
+                let raw_in = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let u_cr = u
+                    .get("cached_input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .min(raw_in);
+                let u_in = raw_in.saturating_sub(u_cr);
+                let u_out = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                if raw_in > 0 || u_out > 0 {
+                    saw_delta_usage = true;
+                    st.prompt_input_tokens = st.prompt_input_tokens.saturating_add(u_in);
+                    st.prompt_cache_read_tokens = st.prompt_cache_read_tokens.saturating_add(u_cr);
+                    st.prompt_output_tokens = st.prompt_output_tokens.saturating_add(u_out);
+                    st.turns_with_usage += 1;
+                    if raw_in >= 10_000
+                        && prev_prompt_tokens >= 10_000
+                        && (u_cr as f64 / raw_in as f64) < 0.45
+                    {
+                        st.kv_cache_cold_drops += 1;
+                    }
+                    if raw_in > 0 {
+                        prev_prompt_tokens = raw_in;
+                    }
+                }
+            } else if let Some(u) = info["total_token_usage"].as_object() {
+                let raw_in = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let u_cr = u
+                    .get("cached_input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .min(raw_in);
+                let u_out = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let cand = (raw_in, u_out, u_cr);
+                if raw_in > 0 || u_out > 0 {
+                    let is_newer = best_total_snapshot.map(|prev| cand >= prev).unwrap_or(true);
+                    if is_newer {
+                        best_total_snapshot = Some(cand);
+                        total_usage_events += 1;
+                    }
+                }
+            }
+        } else if let Some(u) = o["usage"].as_object() {
+            let raw_in = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+            let u_cr = u
+                .get("cached_input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(raw_in);
+            let u_in = raw_in.saturating_sub(u_cr);
+            let u_out = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+            if raw_in > 0 || u_out > 0 {
+                saw_delta_usage = true;
+                st.prompt_input_tokens = st.prompt_input_tokens.saturating_add(u_in);
+                st.prompt_cache_read_tokens = st.prompt_cache_read_tokens.saturating_add(u_cr);
+                st.prompt_output_tokens = st.prompt_output_tokens.saturating_add(u_out);
+                st.turns_with_usage += 1;
+            }
+        }
         if pt == "function_call" || pt == "custom_tool_call" {
             st.tool_calls += 1;
             let inp = o["payload"]["arguments"]
@@ -557,6 +639,17 @@ fn scan_codex(f: &Path) -> SessionScan {
             classify_err(out_s, &mut st);
         }
     });
+    if !saw_delta_usage {
+        if let Some((raw_in, u_out, u_cr)) = best_total_snapshot {
+            let clamped_cr = u_cr.min(raw_in);
+            st.prompt_input_tokens = st
+                .prompt_input_tokens
+                .saturating_add(raw_in.saturating_sub(clamped_cr));
+            st.prompt_cache_read_tokens = st.prompt_cache_read_tokens.saturating_add(clamped_cr);
+            st.prompt_output_tokens = st.prompt_output_tokens.saturating_add(u_out);
+            st.turns_with_usage += total_usage_events;
+        }
+    }
     SessionScan {
         counters: st,
         model_family: pick_dominant_family(&hist),
@@ -591,6 +684,7 @@ fn scan_agy(f: &Path) -> SessionScan {
             && !line.contains("\"model\"")
             && !line.contains("\"content\"")
             && !line.contains("\"input_tokens\"")
+            && !line.contains("\"output_tokens\"")
             && !line.contains("\"USER_INPUT\"")
         {
             return;
@@ -608,15 +702,23 @@ fn scan_agy(f: &Path) -> SessionScan {
         }
         let u_in = o["input_tokens"].as_u64().unwrap_or(0);
         let u_cr = o["cache_read_tokens"].as_u64().unwrap_or(0);
-        if u_in > 0 || u_cr > 0 {
+        let u_cw = o["cache_creation_tokens"]
+            .as_u64()
+            .or_else(|| o["cache_write_tokens"].as_u64())
+            .unwrap_or(0);
+        let u_out = o["output_tokens"].as_u64().unwrap_or(0);
+        if u_in > 0 || u_cr > 0 || u_cw > 0 || u_out > 0 {
             st.prompt_input_tokens += u_in;
             st.prompt_cache_read_tokens += u_cr;
-            let prompt_tok = u_in + u_cr;
+            st.prompt_cache_create_tokens += u_cw;
+            st.prompt_output_tokens += u_out;
+            st.turns_with_usage += 1;
+            let prompt_tok = u_in + u_cr + u_cw;
             let status = o["status"].as_str().unwrap_or("");
             if step_type != "ERROR_MESSAGE" && !status.eq_ignore_ascii_case("error") {
                 if prompt_tok >= 10_000
                     && prev_prompt_tokens >= 10_000
-                    && (u_cr * 100) / prompt_tok < 45
+                    && (u_cr as f64 / prompt_tok as f64) < 0.45
                 {
                     st.kv_cache_cold_drops += 1;
                 }
@@ -694,6 +796,10 @@ fn scan_claude(f: &Path) -> SessionScan {
         return SessionScan::default();
     };
     let mut seen_reads: HashMap<String, usize> = HashMap::new();
+    // Deduplicate streaming Claude assistant chunks that repeat the same `message.id`
+    let mut msg_usage_order: Vec<String> = Vec::new();
+    let mut msg_usage_by_id: HashMap<String, (u64, u64, u64, u64)> = HashMap::new();
+    let mut unkeyed_turns: Vec<(u64, u64, u64, u64)> = Vec::new();
     for_each_bounded_line(file, MAX_LINE_PARSE_BYTES, |line, raw_len| {
         if raw_len > MAX_LINE_PARSE_BYTES {
             if line.contains("tool_result") && raw_len >= 8192 {
@@ -702,7 +808,7 @@ fn scan_claude(f: &Path) -> SessionScan {
             classify_err(line, &mut st);
             return;
         }
-        if !line.contains("tool_") && !line.contains("\"model\"") {
+        if !line.contains("tool_") && !line.contains("\"model\"") && !line.contains("\"usage\"") {
             return;
         }
         let Ok(o) = serde_json::from_str::<Value>(line) else {
@@ -713,6 +819,36 @@ fn scan_claude(f: &Path) -> SessionScan {
             .or_else(|| o["model"].as_str())
         {
             record_model_hint(&mut hist, m);
+        }
+        if let Some(u) = o["message"]["usage"]
+            .as_object()
+            .or_else(|| o["usage"].as_object())
+        {
+            let u_in = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+            let u_cr = u
+                .get("cache_read_input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let u_cw = u
+                .get("cache_creation_input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let u_out = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+            if u_in > 0 || u_cr > 0 || u_cw > 0 || u_out > 0 {
+                if let Some(mid) = o["message"]["id"].as_str().filter(|s| !s.is_empty()) {
+                    if let Some(prev) = msg_usage_by_id.get_mut(mid) {
+                        prev.0 = prev.0.max(u_in);
+                        prev.1 = prev.1.max(u_cr);
+                        prev.2 = prev.2.max(u_cw);
+                        prev.3 = prev.3.max(u_out);
+                    } else {
+                        msg_usage_order.push(mid.to_string());
+                        msg_usage_by_id.insert(mid.to_string(), (u_in, u_cr, u_cw, u_out));
+                    }
+                } else {
+                    unkeyed_turns.push((u_in, u_cr, u_cw, u_out));
+                }
+            }
         }
         if let Some(arr) = o["message"]["content"].as_array() {
             for blk in arr {
@@ -749,6 +885,28 @@ fn scan_claude(f: &Path) -> SessionScan {
             }
         }
     });
+    let mut prev_prompt_tokens = 0u64;
+    for (u_in, u_cr, u_cw, u_out) in msg_usage_order
+        .iter()
+        .filter_map(|id| msg_usage_by_id.get(id).copied())
+        .chain(unkeyed_turns)
+    {
+        st.prompt_input_tokens = st.prompt_input_tokens.saturating_add(u_in);
+        st.prompt_cache_read_tokens = st.prompt_cache_read_tokens.saturating_add(u_cr);
+        st.prompt_cache_create_tokens = st.prompt_cache_create_tokens.saturating_add(u_cw);
+        st.prompt_output_tokens = st.prompt_output_tokens.saturating_add(u_out);
+        st.turns_with_usage += 1;
+        let prompt_tok = u_in.saturating_add(u_cr).saturating_add(u_cw);
+        if prompt_tok >= 10_000
+            && prev_prompt_tokens >= 10_000
+            && (u_cr as f64 / prompt_tok as f64) < 0.45
+        {
+            st.kv_cache_cold_drops += 1;
+        }
+        if prompt_tok > 0 {
+            prev_prompt_tokens = prompt_tok;
+        }
+    }
     SessionScan {
         counters: st,
         model_family: pick_dominant_family(&hist),
@@ -904,18 +1062,27 @@ fn scan_pi(f: &Path) -> SessionScan {
                 if let Some(u) = msg["usage"].as_object() {
                     let u_in = u.get("input").and_then(Value::as_u64).unwrap_or(0);
                     let u_cr = u.get("cacheRead").and_then(Value::as_u64).unwrap_or(0);
-                    st.prompt_input_tokens += u_in;
-                    st.prompt_cache_read_tokens += u_cr;
-                    let prompt_tok = u_in + u_cr;
-                    if stop_reason != "error" && stop_reason != "aborted" {
-                        if prompt_tok >= 10_000
-                            && prev_prompt_tokens >= 10_000
-                            && (u_cr * 100) / prompt_tok < 45
-                        {
-                            st.kv_cache_cold_drops += 1;
-                        }
-                        if prompt_tok > 0 {
-                            prev_prompt_tokens = prompt_tok;
+                    let u_cw = u.get("cacheWrite").and_then(Value::as_u64).unwrap_or(0);
+                    let u_out = u.get("output").and_then(Value::as_u64).unwrap_or(0);
+                    if u_in > 0 || u_cr > 0 || u_cw > 0 || u_out > 0 {
+                        st.prompt_input_tokens = st.prompt_input_tokens.saturating_add(u_in);
+                        st.prompt_cache_read_tokens =
+                            st.prompt_cache_read_tokens.saturating_add(u_cr);
+                        st.prompt_cache_create_tokens =
+                            st.prompt_cache_create_tokens.saturating_add(u_cw);
+                        st.prompt_output_tokens = st.prompt_output_tokens.saturating_add(u_out);
+                        st.turns_with_usage += 1;
+                        let prompt_tok = u_in.saturating_add(u_cr).saturating_add(u_cw);
+                        if stop_reason != "error" && stop_reason != "aborted" {
+                            if prompt_tok >= 10_000
+                                && prev_prompt_tokens >= 10_000
+                                && (u_cr as f64 / prompt_tok as f64) < 0.45
+                            {
+                                st.kv_cache_cold_drops += 1;
+                            }
+                            if prompt_tok > 0 {
+                                prev_prompt_tokens = prompt_tok;
+                            }
                         }
                     }
                 }
@@ -1214,9 +1381,35 @@ fn scan_gemini(f: &Path) -> SessionScan {
         };
     };
     let mut seen_reads: HashMap<String, usize> = HashMap::new();
+    let mut prev_prompt_tokens = 0u64;
     for m in msgs {
         if let Some(mm) = m.get("model").and_then(Value::as_str) {
             record_model_hint(&mut hist, mm);
+        }
+        if let Some(tok) = m.get("tokens").and_then(Value::as_object) {
+            let raw_in = tok.get("input").and_then(Value::as_u64).unwrap_or(0);
+            let u_cr = tok
+                .get("cached")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(raw_in);
+            let u_in = raw_in.saturating_sub(u_cr);
+            let u_out = tok.get("output").and_then(Value::as_u64).unwrap_or(0);
+            if raw_in > 0 || u_out > 0 {
+                st.prompt_input_tokens += u_in;
+                st.prompt_cache_read_tokens += u_cr;
+                st.prompt_output_tokens += u_out;
+                st.turns_with_usage += 1;
+                if raw_in >= 10_000
+                    && prev_prompt_tokens >= 10_000
+                    && (u_cr as f64 / raw_in as f64) < 0.45
+                {
+                    st.kv_cache_cold_drops += 1;
+                }
+                if raw_in > 0 {
+                    prev_prompt_tokens = raw_in;
+                }
+            }
         }
         if let Some(tcs) = m.get("toolCalls").and_then(Value::as_array) {
             for tc in tcs {
@@ -1420,6 +1613,55 @@ struct ModelFamilyAgg {
     outputs_over_8kb: usize,
     adhoc_inline_python: usize,
     shell_quoting_collision: usize,
+    prompt_input_tokens: u64,
+    prompt_cache_read_tokens: u64,
+    prompt_cache_create_tokens: u64,
+    prompt_output_tokens: u64,
+    turns_with_usage: usize,
+    est_api_equiv_usd: f64,
+    cache_savings_usd: f64,
+}
+
+/// Reference API-equivalent USD rates per 1M tokens `(input, cache_read, cache_create, output)`
+/// keyed strictly by allowlisted model family (zero vendor lock-in, offline approximation only).
+fn reference_family_rates_per_mtok(family: &str) -> (f64, f64, f64, f64) {
+    match family {
+        "claude" => (3.0, 0.30, 3.75, 15.0),
+        "openai" => (2.5, 0.25, 2.50, 10.0),
+        "gemini" => (1.25, 0.125, 1.25, 10.0),
+        "deepseek" => (0.28, 0.028, 0.28, 0.42),
+        "grok" => (3.0, 0.75, 3.0, 15.0),
+        "qwen" => (0.80, 0.08, 0.80, 2.40),
+        _ => (2.0, 0.20, 2.0, 8.0),
+    }
+}
+
+fn estimate_session_usage_usd(family: &str, c: &Counters) -> (f64, f64) {
+    let (r_in, r_cr, r_cw, r_out) = reference_family_rates_per_mtok(family);
+    let m = 1_000_000.0;
+    let est = (c.prompt_input_tokens as f64 * r_in
+        + c.prompt_cache_read_tokens as f64 * r_cr
+        + c.prompt_cache_create_tokens as f64 * r_cw
+        + c.prompt_output_tokens as f64 * r_out)
+        / m;
+    let saved = (c.prompt_cache_read_tokens as f64 * (r_in - r_cr).max(0.0)) / m;
+    (est, saved)
+}
+
+fn round_usd(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn calc_cache_hit_pct(uncached_in: u64, cache_read: u64, cache_create: u64) -> f64 {
+    let denom = uncached_in
+        .saturating_add(cache_read)
+        .saturating_add(cache_create);
+    if denom == 0 {
+        0.0
+    } else {
+        let clamped = cache_read.min(denom);
+        (((clamped as f64 / denom as f64) * 1000.0).round() / 10.0).clamp(0.0, 100.0)
+    }
 }
 
 pub fn audit_home(home: &Path, max_per_harness: usize, compare: bool) -> Value {
@@ -1441,7 +1683,7 @@ pub fn audit_home_ex(
         Option<&'a str>,
         fn(&Path) -> SessionScan,
     );
-    let specs: [AuditSpec; 6] = [
+    let specs: [AuditSpec; 7] = [
         (
             "codex_cli",
             home.join(".codex").join("sessions"),
@@ -1459,6 +1701,13 @@ pub fn audit_home_ex(
         (
             "antigravity_cli",
             home.join(".gemini").join("antigravity-cli").join("brain"),
+            "transcript.jsonl",
+            None,
+            scan_agy,
+        ),
+        (
+            "antigravity_desktop",
+            home.join(".gemini").join("antigravity").join("brain"),
             "transcript.jsonl",
             None,
             scan_agy,
@@ -1505,8 +1754,8 @@ pub fn audit_home_ex(
         load_audit_cache(&cache_path)
     };
 
-    let mut per_harness_files: [Vec<(PathBuf, FileStamp)>; 6] = Default::default();
-    let mut per_harness_counts = [0usize; 6];
+    let mut per_harness_files: [Vec<(PathBuf, FileStamp)>; 7] = Default::default();
+    let mut per_harness_counts = [0usize; 7];
     std::thread::scope(|s| {
         let handles: Vec<_> = specs
             .iter()
@@ -1525,7 +1774,7 @@ pub fn audit_home_ex(
         }
     });
 
-    let mut per_harness_scans: [Vec<Option<SessionScan>>; 6] =
+    let mut per_harness_scans: [Vec<Option<SessionScan>>; 7] =
         std::array::from_fn(|i| vec![None; per_harness_counts[i]]);
     let mut jobs: Vec<ScanJob> = Vec::new();
     let mut cache_hits = 0usize;
@@ -1635,6 +1884,10 @@ pub fn audit_home_ex(
     let mut comparisons = serde_json::Map::new();
     let mut totals = Counters::default();
     let mut family_aggs: BTreeMap<&'static str, ModelFamilyAgg> = BTreeMap::new();
+    let mut usage_per_harness = serde_json::Map::new();
+    let mut cache_leak_harnesses: Vec<String> = Vec::new();
+    let mut total_est_usd = 0.0f64;
+    let mut total_saved_usd = 0.0f64;
 
     for (h_idx, (hname, _, _, _, _)) in specs.iter().enumerate() {
         let scans = &per_harness_scans[h_idx];
@@ -1643,8 +1896,14 @@ pub fn audit_home_ex(
         }
         let mut h_agg = Counters::default();
         let mut per_session = Vec::with_capacity(scans.len());
+        let mut h_est_usd = 0.0f64;
+        let mut h_saved_usd = 0.0f64;
         for scan in scans.iter().flatten() {
             h_agg.add(&scan.counters);
+            let fam_key = scan.model_family.unwrap_or("other");
+            let (s_usd, s_saved) = estimate_session_usage_usd(fam_key, &scan.counters);
+            h_est_usd += s_usd;
+            h_saved_usd += s_saved;
             if let Some(fam) = scan.model_family {
                 let agg = family_aggs.entry(fam).or_default();
                 agg.sessions += 1;
@@ -1654,13 +1913,52 @@ pub fn audit_home_ex(
                 agg.outputs_over_8kb += scan.counters.outputs_over_8kb;
                 agg.adhoc_inline_python += scan.counters.adhoc_inline_python;
                 agg.shell_quoting_collision += scan.counters.shell_quoting_collision;
+                agg.prompt_input_tokens += scan.counters.prompt_input_tokens;
+                agg.prompt_cache_read_tokens += scan.counters.prompt_cache_read_tokens;
+                agg.prompt_cache_create_tokens += scan.counters.prompt_cache_create_tokens;
+                agg.prompt_output_tokens += scan.counters.prompt_output_tokens;
+                agg.turns_with_usage += scan.counters.turns_with_usage;
+                agg.est_api_equiv_usd += s_usd;
+                agg.cache_savings_usd += s_saved;
             }
             per_session.push(scan.counters.clone());
         }
         totals.add(&h_agg);
+        total_est_usd += h_est_usd;
+        total_saved_usd += h_saved_usd;
         let mut hv = serde_json::to_value(&h_agg).unwrap_or_default();
         hv["sessions"] = json!(scans.len());
         harnesses.insert((*hname).to_string(), hv);
+
+        let h_prompt_total = h_agg.prompt_input_tokens
+            + h_agg.prompt_cache_read_tokens
+            + h_agg.prompt_cache_create_tokens;
+        let h_hit_pct = calc_cache_hit_pct(
+            h_agg.prompt_input_tokens,
+            h_agg.prompt_cache_read_tokens,
+            h_agg.prompt_cache_create_tokens,
+        );
+        let h_leak_warn = h_prompt_total >= 50_000 && h_hit_pct < CACHE_LEAK_THRESHOLD_PCT;
+        if h_leak_warn {
+            cache_leak_harnesses.push((*hname).to_string());
+        }
+        usage_per_harness.insert(
+            (*hname).to_string(),
+            json!({
+                "sessions": scans.len(),
+                "turns_with_usage": h_agg.turns_with_usage,
+                "input_tokens": h_agg.prompt_input_tokens,
+                "cache_read_tokens": h_agg.prompt_cache_read_tokens,
+                "cache_create_tokens": h_agg.prompt_cache_create_tokens,
+                "output_tokens": h_agg.prompt_output_tokens,
+                "total_tokens": h_prompt_total + h_agg.prompt_output_tokens,
+                "cache_hit_pct": h_hit_pct,
+                "cache_leak_warning": h_leak_warn,
+                "kv_cache_cold_drops": h_agg.kv_cache_cold_drops,
+                "est_api_equiv_usd": round_usd(h_est_usd),
+                "cache_savings_usd": round_usd(h_saved_usd),
+            }),
+        );
         if compare {
             if let Some(cmp) = compute_half_comparison(&per_session) {
                 comparisons.insert((*hname).to_string(), cmp);
@@ -1669,6 +1967,7 @@ pub fn audit_home_ex(
     }
 
     let mut model_families_detected = serde_json::Map::new();
+    let mut usage_per_family = serde_json::Map::new();
     for (fam, agg) in family_aggs {
         model_families_detected.insert(
             fam.to_string(),
@@ -1680,6 +1979,27 @@ pub fn audit_home_ex(
                 "outputs_over_8kb": agg.outputs_over_8kb,
                 "adhoc_inline_python": agg.adhoc_inline_python,
                 "shell_quoting_collision": agg.shell_quoting_collision,
+            }),
+        );
+        let f_prompt =
+            agg.prompt_input_tokens + agg.prompt_cache_read_tokens + agg.prompt_cache_create_tokens;
+        usage_per_family.insert(
+            fam.to_string(),
+            json!({
+                "sessions": agg.sessions,
+                "turns_with_usage": agg.turns_with_usage,
+                "input_tokens": agg.prompt_input_tokens,
+                "cache_read_tokens": agg.prompt_cache_read_tokens,
+                "cache_create_tokens": agg.prompt_cache_create_tokens,
+                "output_tokens": agg.prompt_output_tokens,
+                "total_tokens": f_prompt + agg.prompt_output_tokens,
+                "cache_hit_pct": calc_cache_hit_pct(
+                    agg.prompt_input_tokens,
+                    agg.prompt_cache_read_tokens,
+                    agg.prompt_cache_create_tokens,
+                ),
+                "est_api_equiv_usd": round_usd(agg.est_api_equiv_usd),
+                "cache_savings_usd": round_usd(agg.cache_savings_usd),
             }),
         );
     }
@@ -1739,15 +2059,31 @@ pub fn audit_home_ex(
     }
 
     let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
-    let prompt_cache_hit_pct = if totals.prompt_input_tokens + totals.prompt_cache_read_tokens > 0 {
-        ((totals.prompt_cache_read_tokens as f64
-            / (totals.prompt_input_tokens + totals.prompt_cache_read_tokens) as f64)
-            * 1000.0)
-            .round()
-            / 10.0
-    } else {
-        0.0
-    };
+    let prompt_cache_hit_pct = calc_cache_hit_pct(
+        totals.prompt_input_tokens,
+        totals.prompt_cache_read_tokens,
+        totals.prompt_cache_create_tokens,
+    );
+    let total_tokens_all = totals.prompt_input_tokens
+        + totals.prompt_cache_read_tokens
+        + totals.prompt_cache_create_tokens
+        + totals.prompt_output_tokens;
+    let usage_summary = json!({
+        "total_input_tokens": totals.prompt_input_tokens,
+        "total_cache_read_tokens": totals.prompt_cache_read_tokens,
+        "total_cache_create_tokens": totals.prompt_cache_create_tokens,
+        "total_output_tokens": totals.prompt_output_tokens,
+        "total_tokens": total_tokens_all,
+        "turns_with_usage": totals.turns_with_usage,
+        "prompt_cache_hit_pct": prompt_cache_hit_pct,
+        "est_api_equiv_usd": round_usd(total_est_usd),
+        "cache_savings_usd": round_usd(total_saved_usd),
+        "cache_leak_threshold_pct": CACHE_LEAK_THRESHOLD_PCT,
+        "pricing_note": "Approximate API-equivalent USD using 2026 reference per-family $/1M rates (for relative trend tracking only).",
+        "cache_leak_harnesses": cache_leak_harnesses,
+        "per_harness": usage_per_harness,
+        "per_model_family": usage_per_family,
+    });
     let maintainer_targets = build_maintainer_targets(&totals);
     let recommended_adapters =
         build_adapter_recommendations(&harnesses, &model_families_detected, &totals);
@@ -1757,6 +2093,7 @@ pub fn audit_home_ex(
         "cache_hits": cache_hits,
         "cache_misses": cache_misses,
         "prompt_cache_hit_pct": prompt_cache_hit_pct,
+        "usage_summary": usage_summary,
         "harnesses_detected": harnesses,
         "model_families_detected": model_families_detected,
         "aggregate_friction_counts": totals,
@@ -2115,10 +2452,29 @@ pub fn run_cli(args: &[String]) -> i32 {
         explicit_home,
     );
     if cli.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report).unwrap_or_default()
-        );
+        if cli.usage {
+            let compact = json!({
+                "privacy_guarantee": report["privacy_guarantee"],
+                "elapsed_ms": report["elapsed_ms"],
+                "cache_hits": report["cache_hits"],
+                "cache_misses": report["cache_misses"],
+                "usage_summary": report["usage_summary"],
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&compact).unwrap_or_default()
+            );
+        } else {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_default()
+            );
+        }
+        return 0;
+    }
+
+    if cli.usage {
+        print!("{}", render_usage_report(&report));
         return 0;
     }
 
@@ -2322,6 +2678,109 @@ pub fn run_cli(args: &[String]) -> i32 {
         }
     }
     0
+}
+
+fn fmt_tok(n: u64) -> String {
+    if n >= 1_000_000_000 {
+        format!("{:.2}B", n as f64 / 1_000_000_000.0)
+    } else if n >= 1_000_000 {
+        format!("{:.2}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}K", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+pub fn render_usage_report(report: &Value) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let u = &report["usage_summary"];
+    let _ = writeln!(
+        out,
+        "# ap usage — 100% Local Zero-Telemetry Token & Prompt-Cache Ledger ({} ms)",
+        report["elapsed_ms"]
+    );
+    let _ = writeln!(
+        out,
+        "> Zero upload · Zero PII · Scanned across Codex, Pi, Antigravity (CLI + Desktop), Claude Code, Grok & Gemini CLI\n"
+    );
+    let total_tok = u["total_tokens"].as_u64().unwrap_or(0);
+    let hit_pct = u["prompt_cache_hit_pct"].as_f64().unwrap_or(0.0);
+    let est_usd = u["est_api_equiv_usd"].as_f64().unwrap_or(0.0);
+    let saved_usd = u["cache_savings_usd"].as_f64().unwrap_or(0.0);
+    let _ = writeln!(
+        out,
+        "- Total Tokens: **{}** (uncached in: **{}**, cache read: **{}**, cache write: **{}**, output: **{}**)",
+        fmt_tok(total_tok),
+        fmt_tok(u["total_input_tokens"].as_u64().unwrap_or(0)),
+        fmt_tok(u["total_cache_read_tokens"].as_u64().unwrap_or(0)),
+        fmt_tok(u["total_cache_create_tokens"].as_u64().unwrap_or(0)),
+        fmt_tok(u["total_output_tokens"].as_u64().unwrap_or(0)),
+    );
+    let _ = writeln!(
+        out,
+        "- Prompt Cache Hit Rate: **{hit_pct:.1}%** | Approx. API-Equiv Spend (2026 ref rates): **${est_usd:.2}** (est. cache savings: **${saved_usd:.2}**)\n"
+    );
+    if let Some(hmap) = u["per_harness"].as_object().filter(|m| !m.is_empty()) {
+        let _ = writeln!(
+            out,
+            "| Harness | Sessions | Total Tok | Cache Hit% | Output | Est. API$ | Cache Health |"
+        );
+        let _ = writeln!(out, "|---|---:|---:|---:|---:|---:|---|");
+        for (h, v) in hmap {
+            let leak = v["cache_leak_warning"].as_bool().unwrap_or(false);
+            let status = if leak {
+                format!(
+                    "WARN (<{CACHE_LEAK_THRESHOLD_PCT:.0}% prefix leak; pin `--profile scoped`)"
+                )
+            } else if v["total_tokens"].as_u64().unwrap_or(0) == 0 {
+                "no token telemetry".to_string()
+            } else {
+                "OK".to_string()
+            };
+            let _ = writeln!(
+                out,
+                "| `{h}` | {} | {} | {:.1}% | {} | ${:.2} | {status} |",
+                v["sessions"].as_u64().unwrap_or(0),
+                fmt_tok(v["total_tokens"].as_u64().unwrap_or(0)),
+                v["cache_hit_pct"].as_f64().unwrap_or(0.0),
+                fmt_tok(v["output_tokens"].as_u64().unwrap_or(0)),
+                v["est_api_equiv_usd"].as_f64().unwrap_or(0.0),
+            );
+        }
+    } else {
+        let _ = writeln!(
+            out,
+            "No local session logs found under ~/.codex, ~/.pi, ~/.claude, ~/.grok, ~/.gemini/tmp, or ~/.gemini/antigravity*."
+        );
+    }
+    if let Some(fmap) = u["per_model_family"].as_object().filter(|m| !m.is_empty()) {
+        let _ = writeln!(out, "\n## By Allowlisted Model Family");
+        for (fam, v) in fmap {
+            let _ = writeln!(
+                out,
+                "- **{fam}**: {} sessions · {} tok · cache **{:.1}%** · est. **${:.2}** (saved ${:.2})",
+                v["sessions"].as_u64().unwrap_or(0),
+                fmt_tok(v["total_tokens"].as_u64().unwrap_or(0)),
+                v["cache_hit_pct"].as_f64().unwrap_or(0.0),
+                v["est_api_equiv_usd"].as_f64().unwrap_or(0.0),
+                v["cache_savings_usd"].as_f64().unwrap_or(0.0),
+            );
+        }
+    }
+    if let Some(leaks) = u["cache_leak_harnesses"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+    {
+        let names: Vec<&str> = leaks.iter().filter_map(Value::as_str).collect();
+        let _ = writeln!(
+            out,
+            "\n> Prompt-Cache Advisory: `{}` fell below {CACHE_LEAK_THRESHOLD_PCT:.1}% cache hit rate. Reduce MCP schema drift with `ap mcp --profile scoped` (6 sorted tools) or `--tools <csv>`.",
+            names.join(", ")
+        );
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2738,5 +3197,108 @@ contract Pool {
         );
 
         let _ = fs::remove_dir_all(&defi_dir);
+    }
+
+    #[test]
+    fn audit_usage_extracts_tokens_cache_hit_and_leak_warnings_across_harnesses_zero_pii() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ap_audit_usage_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+
+        // 1. Antigravity Desktop transcript (92% cache hit -> triggers <95% leak warning!)
+        let agy_dir = tmp
+            .join(".gemini")
+            .join("antigravity")
+            .join("brain")
+            .join("conv-demo-01")
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&agy_dir).unwrap();
+        let agy_log = "{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon\",\"input_tokens\":8000,\"cache_read_tokens\":92000,\"output_tokens\":1500,\"content\":\"SECRET_PROMPT_SHOULD_NEVER_APPEAR\"}\n";
+        fs::write(agy_dir.join("transcript.jsonl"), agy_log).unwrap();
+
+        // 2. Claude Code session (duplicate streaming chunks with same message.id must NOT double-count!)
+        let claude_dir = tmp.join(".claude").join("projects").join("demo-proj");
+        fs::create_dir_all(&claude_dir).unwrap();
+        let claude_log = concat!(
+            "{\"message\":{\"id\":\"msg_01\",\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":1500,\"cache_read_input_tokens\":98000,\"cache_creation_input_tokens\":500,\"output_tokens\":400},\"content\":[]}}\n",
+            "{\"message\":{\"id\":\"msg_01\",\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":1500,\"cache_read_input_tokens\":98000,\"cache_creation_input_tokens\":500,\"output_tokens\":2000},\"content\":[]}}\n"
+        );
+        fs::write(claude_dir.join("s1.jsonl"), claude_log).unwrap();
+
+        // 3. Codex CLI rollout (cached_input_tokens is subset of input_tokens -> no >100% double-count!)
+        let codex_dir = tmp.join(".codex").join("sessions");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let codex_log = "{\"payload\":{\"model\":\"gpt-5-codex\",\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":100000,\"cached_input_tokens\":97000,\"output_tokens\":1200}}}}\n";
+        fs::write(codex_dir.join("rollout-demo.jsonl"), codex_log).unwrap();
+
+        // 4. Gemini CLI session
+        let gem_dir = tmp.join(".gemini").join("tmp").join("proj-a");
+        fs::create_dir_all(&gem_dir).unwrap();
+        let gem_log = r#"{"model":"gemini-2.5-pro","messages":[{"tokens":{"input":60000,"cached":58800,"output":900}}]}"#;
+        fs::write(gem_dir.join("session-demo.json"), gem_log).unwrap();
+
+        let rep = audit_home(&tmp, 20, false);
+        let u = &rep["usage_summary"];
+        assert_eq!(
+            u["per_harness"]["antigravity_desktop"]["cache_hit_pct"],
+            92.0
+        );
+        assert_eq!(
+            u["per_harness"]["antigravity_desktop"]["cache_leak_warning"],
+            true
+        );
+        assert_eq!(
+            u["per_harness"]["antigravity_desktop"]["output_tokens"],
+            1500
+        );
+
+        assert_eq!(u["per_harness"]["claude_code"]["cache_hit_pct"], 98.0);
+        assert_eq!(u["per_harness"]["claude_code"]["cache_leak_warning"], false);
+        assert_eq!(u["per_harness"]["claude_code"]["cache_create_tokens"], 500);
+
+        // Codex: input_tokens(uncached) = 100000 - 97000 = 3000, cache_read = 97000 -> 97.0%
+        assert_eq!(u["per_harness"]["codex_cli"]["input_tokens"], 3000);
+        assert_eq!(u["per_harness"]["codex_cli"]["cache_read_tokens"], 97000);
+        assert_eq!(u["per_harness"]["codex_cli"]["cache_hit_pct"], 97.0);
+        assert_eq!(u["per_harness"]["codex_cli"]["cache_leak_warning"], false);
+
+        assert_eq!(u["per_harness"]["gemini_cli"]["cache_hit_pct"], 98.0);
+        assert_eq!(u["total_output_tokens"], 1500 + 2000 + 1200 + 900);
+        let leaks: Vec<&str> = u["cache_leak_harnesses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(leaks, vec!["antigravity_desktop"]);
+
+        // Zero-PII invariant: neither secret prompt text nor temp path leaks into JSON or Markdown
+        let dumped = serde_json::to_string(&rep).unwrap();
+        let md = render_usage_report(&rep);
+        assert!(!dumped.contains("SECRET_PROMPT_SHOULD_NEVER_APPEAR"));
+        assert!(!md.contains("SECRET_PROMPT_SHOULD_NEVER_APPEAR"));
+        assert!(!dumped.contains("ap_audit_usage_test_"));
+        assert!(!md.contains("ap_audit_usage_test_"));
+        assert!(md.contains("antigravity_desktop"));
+        assert!(md.contains("WARN (<95% prefix leak"));
+
+        assert_eq!(
+            run_cli(&[
+                "audit".to_string(),
+                "--usage".to_string(),
+                "--home".to_string(),
+                tmp.to_string_lossy().into_owned(),
+                "--json".to_string(),
+            ]),
+            0
+        );
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -163,9 +163,11 @@ pub fn parse_mcp_profile_arg(raw: &str) -> Result<Option<&'static str>, String> 
     match t.as_str() {
         "full" => Ok(Some("full")),
         "core" => Ok(Some("core")),
+        "scoped" | "slim" | "subagent" => Ok(Some("scoped")),
+        "audit" | "security" => Ok(Some("audit")),
         "deferred" => Ok(Some("deferred")),
         _ => Err(format!(
-            "Unknown MCP profile '{raw}'. Choose from: full, core, deferred"
+            "Unknown MCP profile '{raw}'. Choose from: full, core, scoped, audit, deferred"
         )),
     }
 }

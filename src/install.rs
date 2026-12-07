@@ -673,6 +673,8 @@ fn remove_antigravity_hooks(hooks_path: &Path) -> bool {
 fn mcp_args_for_profile(mcp_profile: &str) -> Vec<&'static str> {
     match mcp_profile {
         "core" => vec!["mcp", "--profile", "core"],
+        "scoped" => vec!["mcp", "--profile", "scoped"],
+        "audit" => vec!["mcp", "--profile", "audit"],
         "deferred" => vec!["mcp", "--profile", "deferred"],
         _ => vec!["mcp"],
     }
@@ -943,6 +945,12 @@ fn extract_mcp_profile_from_toml(cfg_path: &Path) -> Option<&'static str> {
             if body.starts_with("args") && body.contains("--profile") {
                 if body.contains("\"core\"") || body.contains("'core'") {
                     return Some("core");
+                }
+                if body.contains("\"scoped\"") || body.contains("'scoped'") {
+                    return Some("scoped");
+                }
+                if body.contains("\"audit\"") || body.contains("'audit'") {
+                    return Some("audit");
                 }
                 if body.contains("\"deferred\"") || body.contains("'deferred'") {
                     return Some("deferred");

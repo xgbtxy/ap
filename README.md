@@ -26,11 +26,11 @@ No `Python`, no `Node`, no `Playwright`, no `Docker`, and **zero new commands to
 **Pinned & verifiable (recommended):**
 - **Official MCP Registry:** `io.github.xgbtxy/ap` ([search](https://registry.modelcontextprotocol.io/v0/servers?search=io.github.xgbtxy/ap)) — dual distribution via five cross-platform `.mcpb` bundles (SHA-256 pinned) and the multi-arch `oci` image (`ghcr.io/xgbtxy/ap`) in `server.json`.
 - **Try & Inspect Online (Glama):** browse all 38 tools, check the quality score and test the server in the browser at [glama.ai/mcp/servers/xgbtxy/ap](https://glama.ai/mcp/servers/xgbtxy/ap) or with the [MCP Inspector](https://glama.ai/mcp/inspector).
-- **Scoop (Windows):** `scoop install https://raw.githubusercontent.com/xgbtxy/ap/main/packaging/scoop/ap.json`
-- **Homebrew (macOS/Linux):** `brew install --formula https://raw.githubusercontent.com/xgbtxy/ap/main/packaging/homebrew/ap.rb`
+- **Scoop (Windows native bucket):** `scoop bucket add xgbtxy-ap https://github.com/xgbtxy/ap && scoop install xgbtxy-ap/ap` *(auto-updates via `scoop update ap`)*
+- **Homebrew (macOS/Linux native tap):** `brew tap xgbtxy/ap https://github.com/xgbtxy/ap && brew install ap`
 - **Docker / GHCR MCP (`linux/amd64` + `linux/arm64`, 38 tools):** `docker run -i --rm ghcr.io/xgbtxy/ap:latest` (add `-v "$PWD:/workspace:ro"` to inspect a local repository).
-- **Cargo:** `cargo install --git https://github.com/xgbtxy/ap --tag v2.106.0 --locked`
-- **Release binary + checksum:** download from [v2.106.0](https://github.com/xgbtxy/ap/releases/tag/v2.106.0), then verify against `SHA256SUMS` (`sha256sum -c SHA256SUMS --ignore-missing`, or `Get-FileHash -Algorithm SHA256` on Windows).
+- **Cargo:** `cargo install --git https://github.com/xgbtxy/ap --tag v2.107.0 --locked`
+- **Release binary + checksum:** download from [v2.107.0](https://github.com/xgbtxy/ap/releases/tag/v2.107.0), then verify against `SHA256SUMS` (`sha256sum -c SHA256SUMS --ignore-missing`, or `Get-FileHash -Algorithm SHA256` on Windows).
 - **Antigravity:** copy the self-contained [`plugin/`](./plugin/plugin.json) bundle and run `plugin/install.ps1` / `plugin/install.sh`.
 
 **Quick one-liner (tracks `main`, unpinned):**
@@ -46,6 +46,8 @@ curl -fsSL https://raw.githubusercontent.com/xgbtxy/ap/main/install.sh | sh
 ```
 
 > **Prefer direct download?** Grab the standalone binary (**[Windows x64 `.zip`](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-pc-windows-msvc.zip)** · **[macOS Apple Silicon](https://github.com/xgbtxy/ap/releases/latest/download/ap-aarch64-apple-darwin.tar.gz)** · **[macOS Intel](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-apple-darwin.tar.gz)** · **[Linux x64](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-unknown-linux-musl.tar.gz)** · **[Linux ARM64](https://github.com/xgbtxy/ap/releases/latest/download/ap-aarch64-unknown-linux-gnu.tar.gz)**) and run `ap init`. Remove cleanly anytime via `ap uninstall`.
+
+> **v2.107.0 6-Tool Scoped MCP Profiles, Prompt-Cache Prefix Pinning & 100% Local Multi-Harness Usage Analytics (`ap mcp --profile scoped|audit --tools` & `ap usage`):** Empirically tuned **6-tool** MCP profiles (`--profile scoped` everyday coding & `--profile audit` Web3/security) plus custom `--tools <csv>` / `AP_MCP_TOOLS` allowlists sorted alphabetically for deterministic LLM prompt-cache prefixes (`ap mcp --list-tools --json` reports exact `schema_bytes`, `est_schema_tokens` & `prefix_sha256`, cutting full-catalog schema tax by ~79% (`-78.8%` `scoped` / `-78.9%` `audit` / `-82.8%` 4-tool `--tools`) with zero discovery roundtrips), paired with **`ap usage`** (`ap audit --usage`) — a zero-upload, strictly anonymized pure-Rust token spend, prompt-cache hit-rate & `<95%` cache-leak auditor across **7 harnesses** (`Claude Code`, `Codex CLI`, `Antigravity CLI + Desktop`, `Pi`, `Gemini CLI`, `Grok`) plus native root Homebrew Tap (`Formula/ap.rb`) and Scoop Bucket (`bucket/ap.json`).
 
 > **v2.106.0 Sub-Millisecond SQLite Co-Read Associative Memory Graph (`ap recall` & `ap_recall`):** Zero-dependency bundled-SQLite co-read transition graph (`recall_transitions` + `recall_session_reads`, `<1ms` WAL execution, seamless idempotent schema migration) with `--cue`/`--when` trigger hints indexed in FTS5, `[1.0, 0.5, 0.25]` 3-step session co-read decay accumulation, `< 0.05` automatic low-weight edge pruning, `ap recall query`/`get`/`link`/`unlink`, Top-3 `--related` cross-module associative rule expansion, and native `ap_audit` discovery in MCP `tools/list` (38 tools within `<36KB` inline budget).
 
@@ -100,7 +102,7 @@ When we audited **101,108 real tool calls** and raw `<thinking>` traces across c
 +-------------------------------------------------------------------+
 ```
 
-- **Universal Core First**: Keep durable physical primitives—reading/searching code, docs, binaries &amp; archives, Tree-sitter AST navigation &amp; safe patching, OS/shell quoting recovery, SQLite SQL, and browser/API verification—inside one dependency-free Rust core usable everywhere via CLI and `37` typed `ap mcp` tools.
+- **Universal Core First**: Keep durable physical primitives—reading/searching code, docs, binaries &amp; archives, Tree-sitter AST navigation &amp; safe patching, OS/shell quoting recovery, SQLite SQL, and browser/API verification—inside one dependency-free Rust core usable everywhere via CLI and `38` typed `ap mcp` tools.
 - **Driven by Multi-Harness &amp; Multi-Model Reality**: Prioritize work from empirical execution friction logs across real harnesses (`Claude Code`, `Codex`, `Pi`, `OpenCode`, `Cursor`, `Gemini CLI`, `Antigravity`, `Grok`, etc.) and model tiers via offline, zero-PII `ap audit --maintainer` rather than speculative prompting.
 - **Composed On Demand**: End users run **Universal `ap` + only the adapters for their chosen harness and model** (e.g., `ap init -a <harness>`, `ap pi patch`, or `--profile deferred`), incurring zero token or runtime tax for unused frameworks and allowing adapters to retire cleanly as upstream hosts or models evolve.
 - **Native CLI Layer for Minimal / Freehand-Style Harnesses (Windows &amp; Linux)**: Built for minimalist agent loops that deliberately avoid MCP tool-schema bloat—giving frontier models zero-prefix CLI observation &amp; editing primitives (`ap sieve` disk-filtering, `ap read --symbol`/`--hashline`, `ap splice`) alongside `ap-winjob` native Windows process-group timeout/kill and `--scrub-secrets` (`*KEY*`/`*SECRET*`/`*TOKEN*`) parity.
