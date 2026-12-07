@@ -286,7 +286,7 @@ fn mcp_tools_schema() -> Value {
     },
     {
         "name": "ap_trace",
-        "description": "Multi-hop AST call-chain, reachability, guard-asymmetry (`variants_sink`) & smart-contract cross-contract/storage/CEI (`cross_contract`) tracer across Py/TS/JS/Go/Rust/C/C++/Solidity/Vyper/Move/Anchor.",
+        "description": "Multi-hop AST call-chain, reachability, guard-asymmetry (`variants_sink`) & smart-contract cross-contract/storage/inter-procedural CEI (`cross_contract`) tracer across Py/TS/JS/Go/Rust/C/C++/Solidity/Vyper/Move/Anchor.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -299,7 +299,8 @@ fn mcp_tools_schema() -> Value {
                 "guard": { "type": "string" },
                 "tainted_only": { "type": "boolean" },
                 "cross_contract": { "type": "boolean" },
-                "contract": { "type": "string" }
+                "contract": { "type": "string" },
+                "unguarded_only": { "type": "boolean" }
             }
         }
     },
@@ -989,6 +990,13 @@ fn tool_annotations_for(name: &str) -> (&'static str, bool, bool, bool, bool) {
             false,
             false,
             false,
+            false,
+        ),
+        "ap_audit" => (
+            "Telemetry & Cross-Contract CEI Auditor",
+            true,
+            false,
+            true,
             false,
         ),
         _ => ("Agent Primitive Tool", false, false, false, false),
@@ -2297,6 +2305,10 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
                 .get("cross_contract")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let unguarded_only = args
+                .get("unguarded_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let contract = args
                 .get("contract")
                 .and_then(Value::as_str)
@@ -2325,13 +2337,26 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
                         "`cross_contract: true` cannot be combined with `variants_sink`, `to`, `sinks`, `guard`, or `tainted_only` in `ap_trace`.".to_string(),
                     );
                 }
-                let depth = args.get("depth").and_then(Value::as_u64).unwrap_or(3) as usize;
-                let rep = ap_atlas::cross_contract::analyze_cross_contract(
+                let depth = args.get("depth").and_then(Value::as_u64).unwrap_or(4) as usize;
+                let mut rep = ap_atlas::cross_contract::analyze_cross_contract(
                     root_p,
                     (!sym.is_empty()).then_some(sym),
                     contract,
                     depth,
                 );
+                if unguarded_only {
+                    rep.cei_hazards.retain(|h| !h.reentrancy_guarded);
+                    rep.summary.total_cei_hazards = rep.cei_hazards.len();
+                    rep.summary.unguarded_cei_hazards = rep.cei_hazards.len();
+                    rep.summary.guarded_cei_hazards = 0;
+                    let inter_cnt = rep
+                        .cei_hazards
+                        .iter()
+                        .filter(|h| h.inter_procedural)
+                        .count();
+                    rep.summary.inter_procedural_cei_hazards = inter_cnt;
+                    rep.summary.unguarded_inter_procedural_cei_hazards = inter_cnt;
+                }
                 let out = ap_atlas::cross_contract::render_cross_contract_md(&rep);
                 record_sub("trace", 0, out.len() as u64, 0, 1, "mcp-xcontract");
                 return (true, out);
@@ -4550,6 +4575,82 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
                 .unwrap_or_default(),
             )
         }
+        "ap_audit" => {
+            let cross_contract = args
+                .get("cross_contract")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let want_json = args.get("json").and_then(Value::as_bool).unwrap_or(false);
+            if cross_contract {
+                let path = args
+                    .get("path")
+                    .or_else(|| args.get("cwd"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(".");
+                let root_p = std::path::Path::new(path);
+                if !root_p.exists() {
+                    return (false, format!("[audit] path not found: {path}"));
+                }
+                let symbol = args
+                    .get("symbol")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let contract = args
+                    .get("contract")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let depth = args.get("depth").and_then(Value::as_u64).unwrap_or(4) as usize;
+                let unguarded_only = args
+                    .get("unguarded_only")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let rep = crate::audit::audit_cross_contract(
+                    root_p,
+                    symbol,
+                    contract,
+                    depth,
+                    unguarded_only,
+                );
+                let out = if want_json {
+                    serde_json::to_string_pretty(&rep).unwrap_or_default()
+                } else {
+                    crate::audit::render_cross_contract_audit_md(&rep)
+                };
+                record_sub("audit", 0, out.len() as u64, 0, 1, "mcp-xcontract-audit");
+                return (true, out);
+            }
+            let home_raw = args
+                .get("home")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let explicit_home = !home_raw.is_empty();
+            let home = if explicit_home {
+                std::path::PathBuf::from(home_raw)
+            } else {
+                crate::audit::default_home_dir()
+            };
+            let max_sessions = args
+                .get("max_sessions")
+                .and_then(Value::as_u64)
+                .unwrap_or(50)
+                .clamp(1, 500) as usize;
+            let compare = args
+                .get("compare")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let no_cache = args
+                .get("no_cache")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let rep =
+                crate::audit::audit_home_ex(&home, max_sessions, compare, no_cache, explicit_home);
+            (true, serde_json::to_string_pretty(&rep).unwrap_or_default())
+        }
         "ap_call" => {
             let target = args
                 .get("tool")
@@ -5130,5 +5231,70 @@ contract OtherPool {
             bad_out.contains("cannot be combined"),
             "unexpected conflict message: {bad_out}"
         );
+    }
+
+    #[test]
+    fn mcp_ap_trace_and_ap_audit_surface_inter_procedural_cei_witnesses() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("Vault.sol"),
+            r#"pragma solidity ^0.8.20;
+contract Vault {
+    mapping(address => uint256) public shares;
+    modifier nonReentrant() { _; }
+    function _payout(address to, uint256 a) internal {
+        (bool ok, ) = to.call{value: a}("");
+        require(ok);
+    }
+    function _burn(address u, uint256 a) internal {
+        shares[u] -= a;
+    }
+    function redeemUnsafe(uint256 a) external {
+        _payout(msg.sender, a);
+        _burn(msg.sender, a);
+    }
+    function redeemGuarded(uint256 a) external nonReentrant {
+        _payout(msg.sender, a);
+        _burn(msg.sender, a);
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        let (ok_tr, out_tr) = dispatch_tool_call(
+            "ap_trace",
+            &json!({
+                "path": tmp.path().to_string_lossy(),
+                "cross_contract": true,
+                "unguarded_only": true
+            }),
+        );
+        assert!(ok_tr, "ap_trace failed: {out_tr}");
+        assert!(out_tr.contains("[inter-proc]"));
+        assert!(out_tr.contains("redeemUnsafe -> _payout"));
+        assert!(
+            !out_tr.contains("redeemGuarded"),
+            "unguarded_only must filter guarded paths: {out_tr}"
+        );
+
+        let (ok_aud, out_aud) = dispatch_tool_call(
+            "ap_call",
+            &json!({
+                "tool": "ap_audit",
+                "arguments": {
+                    "cross_contract": true,
+                    "path": tmp.path().to_string_lossy(),
+                    "unguarded_only": true,
+                    "json": true
+                }
+            }),
+        );
+        assert!(ok_aud, "ap_audit via ap_call failed: {out_aud}");
+        let parsed: Value = serde_json::from_str(&out_aud).unwrap();
+        assert_eq!(parsed["mode"], "cross_contract");
+        assert_eq!(parsed["findings"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["findings"][0]["fn"], "redeemUnsafe");
+        assert_eq!(parsed["findings"][0]["inter_procedural"], true);
     }
 }

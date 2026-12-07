@@ -4,9 +4,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use tree_sitter::{Node, Parser};
+
+const MAX_INTERPROC_DEPTH: usize = 4;
+const MAX_EXPANDED_EVENTS: usize = 512;
+const MAX_EXPANSION_STEPS: usize = 256;
 
 const SKIP_DIRS: &[&str] = &[
     ".git",
@@ -117,11 +121,26 @@ pub struct CeiHazard {
     #[serde(rename = "fn")]
     pub fn_name: String,
     pub file: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub interaction_file: String,
     pub interaction_line: usize,
     pub interaction_expr: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub state_write_file: String,
     pub state_write_line: usize,
     pub state_var: String,
     pub has_reentrancy_guard: bool,
+    pub reentrancy_guarded: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guard_modifiers: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub inter_procedural: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interaction_chain: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub state_write_chain: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub witness_path: String,
     pub severity: String,
     pub ecosystem: String,
 }
@@ -147,6 +166,12 @@ pub struct CrossContractSummary {
     pub total_cross_calls: usize,
     pub total_cei_hazards: usize,
     pub unguarded_cei_hazards: usize,
+    #[serde(default)]
+    pub guarded_cei_hazards: usize,
+    #[serde(default)]
+    pub inter_procedural_cei_hazards: usize,
+    #[serde(default)]
+    pub unguarded_inter_procedural_cei_hazards: usize,
     pub total_callbacks: usize,
     pub total_shared_storage: usize,
 }
@@ -192,8 +217,51 @@ struct SolParsedContract {
     using_libs: Vec<String>,
     struct_enum_names: HashSet<String>,
     cast_targets: HashSet<String>,
-    raw_src: String,
+    fn_ro_sigs: Vec<(String, bool)>,
+    mutex_modifiers: HashSet<String>,
+    raw_src: Arc<str>,
     byte_range: (usize, usize),
+}
+
+#[derive(Debug, Clone)]
+struct SolFreeFnSource {
+    file: String,
+    raw_src: Arc<str>,
+    byte_range: (usize, usize),
+}
+
+#[derive(Debug, Clone)]
+enum VyperRawEventKind {
+    Interaction {
+        expr: String,
+    },
+    StateWrite {
+        var: String,
+    },
+    InternalCall {
+        target_module: Option<String>,
+        callee_fn: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct VyperRawEvent {
+    line: usize,
+    kind: VyperRawEventKind,
+}
+
+#[derive(Debug, Clone)]
+struct VyperFnSummary {
+    contract_name: String,
+    file: String,
+    fn_name: String,
+    visibility: String,
+    mutability: String,
+    is_deploy_or_init: bool,
+    has_reentrancy_guard: bool,
+    guard_modifiers: Vec<String>,
+    bases: Vec<String>,
+    events: Vec<VyperRawEvent>,
 }
 
 #[derive(Debug, Default)]
@@ -201,6 +269,8 @@ struct FileAnalysisOut {
     scanned: bool,
     ecosystem: Option<&'static str>,
     sol_contracts: Vec<SolParsedContract>,
+    sol_free_fns: Vec<SolFreeFnSource>,
+    vyper_fns: Vec<VyperFnSummary>,
     contracts: Vec<ContractNode>,
     cross_calls: Vec<CrossCallEdge>,
     cei_hazards: Vec<CeiHazard>,
@@ -266,14 +336,13 @@ fn is_reentrancy_modifier(m: &str) -> bool {
     let short = trimmed.rsplit('.').next().unwrap_or(trimmed);
     let low = short.to_ascii_lowercase();
     low.contains("reentran")
-        || low == "lock"
-        || low == "locked"
-        || low == "mutex"
-        || low == "nonreentrant"
-        || low == "noreentrant"
+        || matches!(
+            low.as_str(),
+            "lock" | "locked" | "mutex" | "withlock" | "islocked" | "nonreentrant" | "noreentrant"
+        )
 }
 
-fn is_vyper_readonly_view_method(m: &str) -> bool {
+fn is_standard_readonly_view_method(m: &str) -> bool {
     matches!(
         m,
         "balanceOf"
@@ -321,10 +390,42 @@ fn is_solidity_builtin_type(t: &str) -> bool {
             | "type"
             | "super"
             | "this"
-    ) || base.starts_with("uint") && base[4..].chars().all(|c| c.is_ascii_digit())
-        || base.starts_with("int") && base[3..].chars().all(|c| c.is_ascii_digit())
-        || base.starts_with("bytes") && base[5..].chars().all(|c| c.is_ascii_digit())
+    ) || base
+        .strip_prefix("uint")
+        .map(|s| s.chars().all(|c| c.is_ascii_digit()))
+        .unwrap_or(false)
+        || base
+            .strip_prefix("int")
+            .map(|s| s.chars().all(|c| c.is_ascii_digit()))
+            .unwrap_or(false)
+        || base
+            .strip_prefix("bytes")
+            .map(|s| s.chars().all(|c| c.is_ascii_digit()))
+            .unwrap_or(false)
         || base.starts_with("mapping")
+}
+
+fn is_solidity_builtin_fn(name: &str) -> bool {
+    matches!(
+        name,
+        "require"
+            | "assert"
+            | "revert"
+            | "keccak256"
+            | "sha256"
+            | "ripemd160"
+            | "ecrecover"
+            | "addmod"
+            | "mulmod"
+            | "selfdestruct"
+            | "suicide"
+            | "gasleft"
+            | "blockhash"
+            | "blobhash"
+            | "type"
+            | "abi"
+            | "payable"
+    )
 }
 
 fn is_external_transfer_method(m: &str) -> bool {
@@ -459,6 +560,138 @@ fn classify_ext(path: &Path) -> Option<EcoKind> {
 // SOLIDITY PASS 1 & PASS 2 (tree-sitter-solidity)
 // ============================================================================
 
+fn extract_sol_mutex_modifier(mod_node: Node, src: &[u8]) -> Option<String> {
+    let mname = mod_node
+        .child_by_field_name("name")
+        .or_else(|| {
+            let mut mc = mod_node.walk();
+            let found = mod_node
+                .children(&mut mc)
+                .find(|c| c.kind() == "identifier");
+            found
+        })
+        .map(|n| node_text(n, src).trim().to_string())?;
+    if mname.is_empty() {
+        return None;
+    }
+    let body = mod_node.child_by_field_name("body").or_else(|| {
+        let mut mc = mod_node.walk();
+        let found = mod_node
+            .children(&mut mc)
+            .find(|c| matches!(c.kind(), "function_body" | "block_statement"));
+        found
+    })?;
+
+    fn walk_mod_node(
+        node: Node,
+        src: &[u8],
+        saw_placeholder: &mut bool,
+        pre_writes: &mut HashSet<String>,
+        post_writes: &mut HashSet<String>,
+    ) {
+        let k = node.kind();
+        let txt = node_text(node, src).trim();
+        if k == "placeholder_statement" || txt == "_;" || (k == "_" && txt == "_") {
+            *saw_placeholder = true;
+            return;
+        }
+        if matches!(
+            k,
+            "assignment_expression" | "augmented_assignment_expression"
+        ) {
+            if let Some(lhs) = node
+                .child_by_field_name("left")
+                .or_else(|| node.named_child(0))
+            {
+                if let Some(id) = extract_root_ident(lhs, src) {
+                    if *saw_placeholder {
+                        post_writes.insert(id);
+                    } else {
+                        pre_writes.insert(id);
+                    }
+                }
+            }
+            return;
+        }
+        if k == "update_expression" {
+            if let Some(arg) = node
+                .child_by_field_name("argument")
+                .or_else(|| node.named_child(0))
+            {
+                if let Some(id) = extract_root_ident(arg, src) {
+                    if *saw_placeholder {
+                        post_writes.insert(id);
+                    } else {
+                        pre_writes.insert(id);
+                    }
+                }
+            }
+            return;
+        }
+        if k == "unary_expression" && (txt.starts_with("delete ") || txt.starts_with("delete(")) {
+            if let Some(arg) = node
+                .child_by_field_name("argument")
+                .or_else(|| node.named_child(0))
+            {
+                if let Some(id) = extract_root_ident(arg, src) {
+                    if *saw_placeholder {
+                        post_writes.insert(id);
+                    } else {
+                        pre_writes.insert(id);
+                    }
+                }
+            }
+            return;
+        }
+        let mut cur = node.walk();
+        for ch in node.children(&mut cur) {
+            walk_mod_node(ch, src, saw_placeholder, pre_writes, post_writes);
+        }
+    }
+
+    let mut saw_placeholder = false;
+    let mut pre_writes = HashSet::new();
+    let mut post_writes = HashSet::new();
+    walk_mod_node(
+        body,
+        src,
+        &mut saw_placeholder,
+        &mut pre_writes,
+        &mut post_writes,
+    );
+    if saw_placeholder && !pre_writes.is_disjoint(&post_writes) {
+        Some(mname)
+    } else {
+        None
+    }
+}
+
+fn extract_sol_fn_ro_sig(fn_node: Node, src: &[u8]) -> Option<(String, bool)> {
+    let fname = fn_node
+        .child_by_field_name("name")
+        .map(|n| node_text(n, src).trim().to_string())?;
+    if fname.is_empty() {
+        return None;
+    }
+    let mut is_ro = false;
+    let mut cur = fn_node.walk();
+    for ch in fn_node.children(&mut cur) {
+        if ch.kind() == "function_body" {
+            break;
+        }
+        if matches!(ch.kind(), "parameter" | "comment" | "modifier_invocation") {
+            continue;
+        }
+        if ch.kind() == "state_mutability" || ch.child_count() == 0 {
+            let txt = node_text(ch, src).trim();
+            if matches!(txt, "view" | "pure") {
+                is_ro = true;
+            }
+        }
+    }
+    Some((fname, is_ro))
+}
+
 fn parse_solidity_file_pass1(rel_path: &str, text: &str) -> FileAnalysisOut {
     let mut out = FileAnalysisOut {
         scanned: true,
@@ -475,11 +708,20 @@ fn parse_solidity_file_pass1(rel_path: &str, text: &str) -> FileAnalysisOut {
     let Some(tree) = parser.parse(text, None) else {
         return out;
     };
+    let shared_src: Arc<str> = Arc::from(text);
     let src = text.as_bytes();
     let root = tree.root_node();
     let mut cur = root.walk();
 
     for child in root.children(&mut cur) {
+        if child.kind() == "function_definition" {
+            out.sol_free_fns.push(SolFreeFnSource {
+                file: rel_path.to_string(),
+                raw_src: Arc::clone(&shared_src),
+                byte_range: (child.start_byte(), child.end_byte()),
+            });
+            continue;
+        }
         if !matches!(
             child.kind(),
             "contract_declaration"
@@ -545,6 +787,8 @@ fn parse_solidity_file_pass1(rel_path: &str, text: &str) -> FileAnalysisOut {
         let mut using_libs = Vec::new();
         let mut struct_enum_names = HashSet::new();
         let mut cast_targets = HashSet::new();
+        let mut fn_ro_sigs = Vec::new();
+        let mut mutex_modifiers = HashSet::new();
         if let Some(body) = child.child_by_field_name("body") {
             let mut bc = body.walk();
             for sub in body.children(&mut bc) {
@@ -555,28 +799,47 @@ fn parse_solidity_file_pass1(rel_path: &str, text: &str) -> FileAnalysisOut {
                         }
                     }
                     "using_directive" => {
-                        let lib_opt = {
-                            let mut uc = sub.walk();
-                            let found = sub
-                                .children(&mut uc)
-                                .find(|n| matches!(n.kind(), "user_defined_type" | "identifier"));
-                            found
-                        };
-                        if let Some(lib_n) = lib_opt {
-                            let lib_nm = node_text(lib_n, src)
-                                .trim()
-                                .rsplit('.')
-                                .next()
-                                .unwrap_or("")
-                                .to_string();
-                            if !lib_nm.is_empty() && !using_libs.contains(&lib_nm) {
-                                using_libs.push(lib_nm);
+                        let raw_using = node_text(sub, src).trim();
+                        let lhs = raw_using
+                            .strip_prefix("using")
+                            .unwrap_or(raw_using)
+                            .split(" for ")
+                            .next()
+                            .unwrap_or("")
+                            .trim();
+                        for part in lhs.split([',', '{', '}']) {
+                            let tok = part.split_whitespace().next().unwrap_or("").trim();
+                            if tok.is_empty() || tok == "as" {
+                                continue;
+                            }
+                            let lib_nm = if let Some((prefix, _)) = tok.split_once('.') {
+                                prefix.trim()
+                            } else {
+                                tok
+                            };
+                            if !lib_nm.is_empty()
+                                && lib_nm
+                                    .chars()
+                                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+                                && !using_libs.iter().any(|u| u == lib_nm)
+                            {
+                                using_libs.push(lib_nm.to_string());
                             }
                         }
                     }
                     "struct_declaration" | "enum_declaration" => {
                         if let Some(sn) = sub.child_by_field_name("name") {
                             struct_enum_names.insert(node_text(sn, src).trim().to_string());
+                        }
+                    }
+                    "function_definition" => {
+                        if let Some(sig) = extract_sol_fn_ro_sig(sub, src) {
+                            fn_ro_sigs.push(sig);
+                        }
+                    }
+                    "modifier_definition" => {
+                        if let Some(mm) = extract_sol_mutex_modifier(sub, src) {
+                            mutex_modifiers.insert(mm);
                         }
                     }
                     _ => {}
@@ -599,7 +862,9 @@ fn parse_solidity_file_pass1(rel_path: &str, text: &str) -> FileAnalysisOut {
             using_libs,
             struct_enum_names,
             cast_targets,
-            raw_src: text.to_string(),
+            fn_ro_sigs,
+            mutex_modifiers,
+            raw_src: Arc::clone(&shared_src),
             byte_range: (child.start_byte(), child.end_byte()),
         });
     }
@@ -763,28 +1028,70 @@ fn clean_sol_type_ident(raw: &str) -> Option<String> {
 }
 
 #[derive(Debug, Clone)]
+enum SolStorageArg {
+    None,
+    StateVar(String),
+    CallerParam(usize),
+}
+
+#[derive(Debug, Clone)]
+enum SolInternalCallKind {
+    Unqualified,
+    Super,
+    ExplicitBase(String),
+    Library(String),
+    UsingLibs,
+}
+
+#[derive(Debug, Clone)]
 enum SolBodyEventKind {
-    Interaction { expr: String },
-    StateWrite { var: String },
+    Interaction {
+        expr: String,
+    },
+    StateWrite {
+        var: String,
+    },
+    StorageParamWrite {
+        param_idx: usize,
+    },
+    InternalCall {
+        kind: SolInternalCallKind,
+        callee_fn: String,
+        args: Vec<SolStorageArg>,
+    },
 }
 
 #[derive(Debug, Clone)]
 struct SolBodyEvent {
     line: usize,
-    byte_pos: usize,
     branch_path: Vec<(usize, bool)>,
     kind: SolBodyEventKind,
 }
 
-fn branches_mutually_exclusive(a: &[(usize, bool)], b: &[(usize, bool)]) -> bool {
-    for &(if_id, branch_a) in a {
-        for &(other_id, branch_b) in b {
+fn branches_mutually_exclusive<T: PartialEq>(a: &[(T, bool)], b: &[(T, bool)]) -> bool {
+    for (if_id, branch_a) in a {
+        for (other_id, branch_b) in b {
             if if_id == other_id && branch_a != branch_b {
                 return true;
             }
         }
     }
     false
+}
+
+fn is_sol_external_call_readonly(
+    target_contract: &str,
+    method: &str,
+    all_contract_kinds: &HashMap<String, String>,
+    ro_methods: &HashMap<(String, String), bool>,
+) -> bool {
+    if all_contract_kinds.contains_key(target_contract) {
+        *ro_methods
+            .get(&(target_contract.to_string(), method.to_string()))
+            .unwrap_or(&false)
+    } else {
+        is_standard_readonly_view_method(method)
+    }
 }
 
 struct SolFnWalkCtx<'a> {
@@ -795,10 +1102,13 @@ struct SolFnWalkCtx<'a> {
     bases: &'a HashSet<String>,
     direct_bases: &'a [String],
     all_contract_kinds: &'a HashMap<String, String>,
+    ro_methods: &'a HashMap<(String, String), bool>,
     interface_impls: &'a BTreeMap<String, Vec<String>>,
     using_libs: &'a [String],
     struct_enum_names: &'a HashSet<String>,
     state_vars: &'a HashMap<String, String>,
+    storage_params: HashMap<String, usize>,
+    param_storage_aliases: HashMap<String, usize>,
     local_vars: HashSet<String>,
     local_var_types: HashMap<String, String>,
     local_raw_types: HashMap<String, String>,
@@ -814,7 +1124,7 @@ fn extract_root_ident<'a>(mut node: Node<'a>, src: &'a [u8]) -> Option<String> {
     loop {
         match node.kind() {
             "identifier" => return Some(node_text(node, src).trim().to_string()),
-            "expression" | "parenthesized_expression" => {
+            "expression" | "parenthesized_expression" | "call_argument" => {
                 node = node.named_child(0)?;
             }
             "array_access" | "subscript_expression" => {
@@ -845,6 +1155,48 @@ fn resolve_state_var_name(
         return Some(ident.to_string());
     }
     None
+}
+
+fn resolve_storage_param_idx(
+    ident: &str,
+    storage_params: &HashMap<String, usize>,
+    param_storage_aliases: &HashMap<String, usize>,
+) -> Option<usize> {
+    if let Some(&idx) = param_storage_aliases.get(ident) {
+        return Some(idx);
+    }
+    storage_params.get(ident).copied()
+}
+
+fn classify_sol_storage_arg(node: Node, ctx: &SolFnWalkCtx<'_>) -> SolStorageArg {
+    let Some(root_id) = extract_root_ident(node, ctx.src) else {
+        return SolStorageArg::None;
+    };
+    if let Some(sv) = resolve_state_var_name(
+        &root_id,
+        ctx.state_vars,
+        &ctx.local_vars,
+        &ctx.storage_aliases,
+    ) {
+        return SolStorageArg::StateVar(sv);
+    }
+    if let Some(pidx) =
+        resolve_storage_param_idx(&root_id, &ctx.storage_params, &ctx.param_storage_aliases)
+    {
+        return SolStorageArg::CallerParam(pidx);
+    }
+    SolStorageArg::None
+}
+
+fn extract_sol_call_storage_args(call_node: Node, ctx: &SolFnWalkCtx<'_>) -> Vec<SolStorageArg> {
+    let mut out = Vec::new();
+    let mut cur = call_node.walk();
+    for ch in call_node.children(&mut cur) {
+        if ch.kind() == "call_argument" {
+            out.push(classify_sol_storage_arg(ch, ctx));
+        }
+    }
+    out
 }
 
 fn collect_sol_reads_in_indices(node: Node, ctx: &mut SolFnWalkCtx<'_>) {
@@ -1031,6 +1383,12 @@ fn walk_sol_body(node: Node, ctx: &mut SolFnWalkCtx<'_>) {
                             &ctx.storage_aliases,
                         ) {
                             ctx.storage_aliases.insert(vname.clone(), sv);
+                        } else if let Some(pidx) = resolve_storage_param_idx(
+                            &root_id,
+                            &ctx.storage_params,
+                            &ctx.param_storage_aliases,
+                        ) {
+                            ctx.param_storage_aliases.insert(vname.clone(), pidx);
                         }
                     }
                 }
@@ -1075,9 +1433,18 @@ fn walk_sol_body(node: Node, ctx: &mut SolFnWalkCtx<'_>) {
                     ctx.writes.insert(sv.clone());
                     ctx.events.push(SolBodyEvent {
                         line: node.start_position().row + 1,
-                        byte_pos: node.start_byte(),
                         branch_path: ctx.branch_path.clone(),
                         kind: SolBodyEventKind::StateWrite { var: sv },
+                    });
+                } else if let Some(param_idx) = resolve_storage_param_idx(
+                    &root_id,
+                    &ctx.storage_params,
+                    &ctx.param_storage_aliases,
+                ) {
+                    ctx.events.push(SolBodyEvent {
+                        line: node.start_position().row + 1,
+                        branch_path: ctx.branch_path.clone(),
+                        kind: SolBodyEventKind::StorageParamWrite { param_idx },
                     });
                 }
             }
@@ -1103,9 +1470,18 @@ fn walk_sol_body(node: Node, ctx: &mut SolFnWalkCtx<'_>) {
                     ctx.writes.insert(sv.clone());
                     ctx.events.push(SolBodyEvent {
                         line: node.start_position().row + 1,
-                        byte_pos: node.start_byte(),
                         branch_path: ctx.branch_path.clone(),
                         kind: SolBodyEventKind::StateWrite { var: sv },
+                    });
+                } else if let Some(param_idx) = resolve_storage_param_idx(
+                    &root_id,
+                    &ctx.storage_params,
+                    &ctx.param_storage_aliases,
+                ) {
+                    ctx.events.push(SolBodyEvent {
+                        line: node.start_position().row + 1,
+                        branch_path: ctx.branch_path.clone(),
+                        kind: SolBodyEventKind::StorageParamWrite { param_idx },
                     });
                 }
             }
@@ -1132,9 +1508,18 @@ fn walk_sol_body(node: Node, ctx: &mut SolFnWalkCtx<'_>) {
                         ctx.writes.insert(sv.clone());
                         ctx.events.push(SolBodyEvent {
                             line: node.start_position().row + 1,
-                            byte_pos: node.start_byte(),
                             branch_path: ctx.branch_path.clone(),
                             kind: SolBodyEventKind::StateWrite { var: sv },
+                        });
+                    } else if let Some(param_idx) = resolve_storage_param_idx(
+                        &root_id,
+                        &ctx.storage_params,
+                        &ctx.param_storage_aliases,
+                    ) {
+                        ctx.events.push(SolBodyEvent {
+                            line: node.start_position().row + 1,
+                            branch_path: ctx.branch_path.clone(),
+                            kind: SolBodyEventKind::StorageParamWrite { param_idx },
                         });
                     }
                 }
@@ -1201,7 +1586,30 @@ fn walk_sol_body(node: Node, ctx: &mut SolFnWalkCtx<'_>) {
 }
 
 fn analyze_sol_call(call_node: Node, callee: Node, ctx: &mut SolFnWalkCtx<'_>) {
+    let line = call_node.start_position().row + 1;
+    let call_storage_args = extract_sol_call_storage_args(call_node, ctx);
+
     if callee.kind() != "member_expression" {
+        if callee.kind() == "identifier" {
+            let fn_ident = node_text(callee, ctx.src).trim();
+            if !fn_ident.is_empty()
+                && !is_solidity_builtin_fn(fn_ident)
+                && !is_solidity_builtin_type(fn_ident)
+                && !ctx.struct_enum_names.contains(fn_ident)
+                && !ctx.all_contract_kinds.contains_key(fn_ident)
+            {
+                ctx.events.push(SolBodyEvent {
+                    line,
+                    branch_path: ctx.branch_path.clone(),
+                    kind: SolBodyEventKind::InternalCall {
+                        kind: SolInternalCallKind::Unqualified,
+                        callee_fn: fn_ident.to_string(),
+                        args: call_storage_args,
+                    },
+                });
+                return;
+            }
+        }
         walk_sol_body(callee, ctx);
         return;
     }
@@ -1221,7 +1629,6 @@ fn analyze_sol_call(call_node: Node, callee: Node, ctx: &mut SolFnWalkCtx<'_>) {
     if method.is_empty() {
         return;
     }
-    let line = call_node.start_position().row + 1;
     let expr = truncate_expr(node_text(call_node, ctx.src), 96);
 
     // Array storage mutation: `arr.push(...)` / `arr.pop()`
@@ -1236,9 +1643,16 @@ fn analyze_sol_call(call_node: Node, callee: Node, ctx: &mut SolFnWalkCtx<'_>) {
                 ctx.writes.insert(sv.clone());
                 ctx.events.push(SolBodyEvent {
                     line,
-                    byte_pos: call_node.start_byte(),
                     branch_path: ctx.branch_path.clone(),
                     kind: SolBodyEventKind::StateWrite { var: sv },
+                });
+            } else if let Some(param_idx) =
+                resolve_storage_param_idx(&root_id, &ctx.storage_params, &ctx.param_storage_aliases)
+            {
+                ctx.events.push(SolBodyEvent {
+                    line,
+                    branch_path: ctx.branch_path.clone(),
+                    kind: SolBodyEventKind::StorageParamWrite { param_idx },
                 });
             }
         }
@@ -1270,7 +1684,6 @@ fn analyze_sol_call(call_node: Node, callee: Node, ctx: &mut SolFnWalkCtx<'_>) {
         if method != "staticcall" {
             ctx.events.push(SolBodyEvent {
                 line,
-                byte_pos: call_node.start_byte(),
                 branch_path: ctx.branch_path.clone(),
                 kind: SolBodyEventKind::Interaction { expr },
             });
@@ -1296,9 +1709,18 @@ fn analyze_sol_call(call_node: Node, callee: Node, ctx: &mut SolFnWalkCtx<'_>) {
             line,
             call_kind: "super_call".to_string(),
             target_contract: target,
-            target_fn: method,
+            target_fn: method.clone(),
             resolved_impls: resolved,
             expr,
+        });
+        ctx.events.push(SolBodyEvent {
+            line,
+            branch_path: ctx.branch_path.clone(),
+            kind: SolBodyEventKind::InternalCall {
+                kind: SolInternalCallKind::Super,
+                callee_fn: method,
+                args: call_storage_args,
+            },
         });
         return;
     }
@@ -1312,9 +1734,18 @@ fn analyze_sol_call(call_node: Node, callee: Node, ctx: &mut SolFnWalkCtx<'_>) {
             line,
             call_kind: "base_call".to_string(),
             target_contract: obj_txt.to_string(),
-            target_fn: method,
+            target_fn: method.clone(),
             resolved_impls: Vec::new(),
             expr,
+        });
+        ctx.events.push(SolBodyEvent {
+            line,
+            branch_path: ctx.branch_path.clone(),
+            kind: SolBodyEventKind::InternalCall {
+                kind: SolInternalCallKind::ExplicitBase(obj_txt.to_string()),
+                callee_fn: method,
+                args: call_storage_args,
+            },
         });
         return;
     }
@@ -1341,9 +1772,18 @@ fn analyze_sol_call(call_node: Node, callee: Node, ctx: &mut SolFnWalkCtx<'_>) {
         if is_external_transfer_method(&method) {
             ctx.events.push(SolBodyEvent {
                 line,
-                byte_pos: call_node.start_byte(),
                 branch_path: ctx.branch_path.clone(),
                 kind: SolBodyEventKind::Interaction { expr },
+            });
+        } else {
+            ctx.events.push(SolBodyEvent {
+                line,
+                branch_path: ctx.branch_path.clone(),
+                kind: SolBodyEventKind::InternalCall {
+                    kind: SolInternalCallKind::Library(obj_txt.to_string()),
+                    callee_fn: method,
+                    args: call_storage_args,
+                },
             });
         }
         return;
@@ -1380,7 +1820,6 @@ fn analyze_sol_call(call_node: Node, callee: Node, ctx: &mut SolFnWalkCtx<'_>) {
                 });
                 ctx.events.push(SolBodyEvent {
                     line,
-                    byte_pos: call_node.start_byte(),
                     branch_path: ctx.branch_path.clone(),
                     kind: SolBodyEventKind::Interaction { expr },
                 });
@@ -1421,10 +1860,32 @@ fn analyze_sol_call(call_node: Node, callee: Node, ctx: &mut SolFnWalkCtx<'_>) {
                     resolved_impls,
                     expr: expr.clone(),
                 });
-                if !is_lib || is_external_transfer_method(&method) {
+                if is_lib {
+                    if is_external_transfer_method(&method) {
+                        ctx.events.push(SolBodyEvent {
+                            line,
+                            branch_path: ctx.branch_path.clone(),
+                            kind: SolBodyEventKind::Interaction { expr },
+                        });
+                    } else {
+                        ctx.events.push(SolBodyEvent {
+                            line,
+                            branch_path: ctx.branch_path.clone(),
+                            kind: SolBodyEventKind::InternalCall {
+                                kind: SolInternalCallKind::Library(cast_name.to_string()),
+                                callee_fn: method,
+                                args: call_storage_args,
+                            },
+                        });
+                    }
+                } else if !is_sol_external_call_readonly(
+                    cast_name,
+                    &method,
+                    ctx.all_contract_kinds,
+                    ctx.ro_methods,
+                ) {
                     ctx.events.push(SolBodyEvent {
                         line,
-                        byte_pos: call_node.start_byte(),
                         branch_path: ctx.branch_path.clone(),
                         kind: SolBodyEventKind::Interaction { expr },
                     });
@@ -1436,6 +1897,12 @@ fn analyze_sol_call(call_node: Node, callee: Node, ctx: &mut SolFnWalkCtx<'_>) {
 
     // 6. `this.fn(...)` external self-call
     if obj_txt == "this" {
+        let is_ro = is_sol_external_call_readonly(
+            ctx.contract_name,
+            &method,
+            ctx.all_contract_kinds,
+            ctx.ro_methods,
+        );
         ctx.cross_calls.push(CrossCallEdge {
             from_contract: ctx.contract_name.to_string(),
             from_fn: ctx.fn_name.to_string(),
@@ -1447,12 +1914,13 @@ fn analyze_sol_call(call_node: Node, callee: Node, ctx: &mut SolFnWalkCtx<'_>) {
             resolved_impls: Vec::new(),
             expr: expr.clone(),
         });
-        ctx.events.push(SolBodyEvent {
-            line,
-            byte_pos: call_node.start_byte(),
-            branch_path: ctx.branch_path.clone(),
-            kind: SolBodyEventKind::Interaction { expr },
-        });
+        if !is_ro {
+            ctx.events.push(SolBodyEvent {
+                line,
+                branch_path: ctx.branch_path.clone(),
+                kind: SolBodyEventKind::Interaction { expr },
+            });
+        }
         return;
     }
 
@@ -1479,15 +1947,40 @@ fn analyze_sol_call(call_node: Node, callee: Node, ctx: &mut SolFnWalkCtx<'_>) {
                 } else {
                     "state_var_call".to_string()
                 },
-                target_contract: target_ty,
+                target_contract: target_ty.clone(),
                 target_fn: method.clone(),
                 resolved_impls,
                 expr: expr.clone(),
             });
-            if !is_known_lib || is_external_transfer_method(&method) {
+            if is_known_lib {
+                if is_external_transfer_method(&method) {
+                    ctx.events.push(SolBodyEvent {
+                        line,
+                        branch_path: ctx.branch_path.clone(),
+                        kind: SolBodyEventKind::Interaction { expr },
+                    });
+                } else {
+                    let mut lib_args = Vec::with_capacity(call_storage_args.len() + 1);
+                    lib_args.push(classify_sol_storage_arg(obj, ctx));
+                    lib_args.extend(call_storage_args);
+                    ctx.events.push(SolBodyEvent {
+                        line,
+                        branch_path: ctx.branch_path.clone(),
+                        kind: SolBodyEventKind::InternalCall {
+                            kind: SolInternalCallKind::Library(target_ty),
+                            callee_fn: method,
+                            args: lib_args,
+                        },
+                    });
+                }
+            } else if !is_sol_external_call_readonly(
+                &target_ty,
+                &method,
+                ctx.all_contract_kinds,
+                ctx.ro_methods,
+            ) {
                 ctx.events.push(SolBodyEvent {
                     line,
-                    byte_pos: call_node.start_byte(),
                     branch_path: ctx.branch_path.clone(),
                     kind: SolBodyEventKind::Interaction { expr },
                 });
@@ -1540,9 +2033,25 @@ fn analyze_sol_call(call_node: Node, callee: Node, ctx: &mut SolFnWalkCtx<'_>) {
         });
         ctx.events.push(SolBodyEvent {
             line,
-            byte_pos: call_node.start_byte(),
             branch_path: ctx.branch_path.clone(),
             kind: SolBodyEventKind::Interaction { expr },
+        });
+        return;
+    }
+
+    // 9. `using Lib for Type` extension call (`pos.update(...)` or `recipient.safeSendETH(...)`)
+    if !ctx.using_libs.is_empty() {
+        let mut using_args = Vec::with_capacity(call_storage_args.len() + 1);
+        using_args.push(classify_sol_storage_arg(obj, ctx));
+        using_args.extend(call_storage_args);
+        ctx.events.push(SolBodyEvent {
+            line,
+            branch_path: ctx.branch_path.clone(),
+            kind: SolBodyEventKind::InternalCall {
+                kind: SolInternalCallKind::UsingLibs,
+                callee_fn: method,
+                args: using_args,
+            },
         });
     }
 }
@@ -1579,18 +2088,643 @@ fn resolve_sol_receiver_type(obj: Node, ctx: &SolFnWalkCtx<'_>) -> Option<String
     None
 }
 
+#[derive(Debug, Clone)]
+struct SolFnSummary {
+    fn_id: usize,
+    contract_name: String,
+    contract_kind: String,
+    fn_name: String,
+    file: String,
+    visibility: String,
+    mutability: String,
+    param_count: usize,
+    has_reentrancy_guard: bool,
+    guard_modifiers: Vec<String>,
+    using_libs: Vec<String>,
+    events: Vec<SolBodyEvent>,
+}
+
+#[derive(Debug, Clone)]
+enum ExpandedEventKind {
+    Interaction { expr: String },
+    StateWrite { var: String },
+}
+
+#[derive(Debug, Clone)]
+struct ExpandedEvent {
+    kind: ExpandedEventKind,
+    file: String,
+    line: usize,
+    branch_path: Vec<((usize, usize), bool)>,
+    chain: Vec<String>,
+    chain_contracts: Vec<String>,
+    frame_instances: Vec<usize>,
+    frame_guards: Vec<(bool, Vec<String>)>,
+}
+
+fn compute_linearized_hierarchy(
+    direct_bases: &HashMap<String, Vec<String>>,
+) -> HashMap<String, Vec<String>> {
+    fn dfs_fallback(
+        cur: &str,
+        direct_bases: &HashMap<String, Vec<String>>,
+        visited: &mut HashSet<String>,
+        order: &mut Vec<String>,
+    ) {
+        if !visited.insert(cur.to_string()) {
+            return;
+        }
+        order.push(cur.to_string());
+        if let Some(bases) = direct_bases.get(cur) {
+            for b in bases.iter().rev() {
+                dfs_fallback(b, direct_bases, visited, order);
+            }
+        }
+    }
+
+    fn c3_linearize(
+        cur: &str,
+        direct_bases: &HashMap<String, Vec<String>>,
+        memo: &mut HashMap<String, Vec<String>>,
+        visiting: &mut HashSet<String>,
+    ) -> Option<Vec<String>> {
+        if let Some(cached) = memo.get(cur) {
+            return Some(cached.clone());
+        }
+        if !visiting.insert(cur.to_string()) {
+            return None; // inheritance cycle
+        }
+        let mut res = vec![cur.to_string()];
+        if let Some(bases) = direct_bases.get(cur) {
+            if !bases.is_empty() {
+                // Solidity C3 searches most-derived-first: `contract D is A, B` merges [L(B), L(A), [B, A]]
+                let rev_bases: Vec<String> = bases.iter().rev().cloned().collect();
+                let mut seqs: Vec<Vec<String>> = Vec::with_capacity(rev_bases.len() + 1);
+                for b in &rev_bases {
+                    let lin = c3_linearize(b, direct_bases, memo, visiting)?;
+                    seqs.push(lin);
+                }
+                seqs.push(rev_bases);
+
+                while seqs.iter().any(|s| !s.is_empty()) {
+                    let mut chosen: Option<String> = None;
+                    for s in &seqs {
+                        if let Some(head) = s.first() {
+                            let in_any_tail = seqs.iter().any(|other| {
+                                other.len() > 1 && other[1..].iter().any(|x| x == head)
+                            });
+                            if !in_any_tail {
+                                chosen = Some(head.clone());
+                                break;
+                            }
+                        }
+                    }
+                    let Some(head) = chosen else {
+                        visiting.remove(cur);
+                        return None;
+                    };
+                    if !res.contains(&head) {
+                        res.push(head.clone());
+                    }
+                    for s in &mut seqs {
+                        if s.first().map(String::as_str) == Some(head.as_str()) {
+                            s.remove(0);
+                        }
+                    }
+                }
+            }
+        }
+        visiting.remove(cur);
+        memo.insert(cur.to_string(), res.clone());
+        Some(res)
+    }
+
+    let mut memo: HashMap<String, Vec<String>> = HashMap::new();
+    let mut out = HashMap::new();
+    for name in direct_bases.keys() {
+        let mut visiting = HashSet::new();
+        let order =
+            c3_linearize(name, direct_bases, &mut memo, &mut visiting).unwrap_or_else(|| {
+                let mut order = Vec::new();
+                let mut visited = HashSet::new();
+                dfs_fallback(name, direct_bases, &mut visited, &mut order);
+                order
+            });
+        out.insert(name.clone(), order);
+    }
+    out
+}
+
+fn pick_best_overload(
+    candidates: &[usize],
+    fns: &[SolFnSummary],
+    arg_count: usize,
+    allow_private_in: Option<&str>,
+) -> Option<usize> {
+    let mut visible_count = 0usize;
+    let mut sole_visible = None;
+    for &fid in candidates {
+        let f = &fns[fid];
+        if f.visibility == "private" && allow_private_in != Some(f.contract_name.as_str()) {
+            continue;
+        }
+        if f.param_count == arg_count {
+            return Some(fid);
+        }
+        visible_count += 1;
+        sole_visible = Some(fid);
+    }
+    if visible_count == 1 {
+        sole_visible
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_sol_internal_callee(
+    self_contract: &str,
+    self_using_libs: &[String],
+    caller: &SolFnSummary,
+    kind: &SolInternalCallKind,
+    callee_fn: &str,
+    arg_count: usize,
+    fns: &[SolFnSummary],
+    fn_index: &HashMap<(String, String), Vec<usize>>,
+    free_fn_by_file: &HashMap<(String, String), Vec<usize>>,
+    free_fn_global: &HashMap<String, Vec<usize>>,
+    linearized: &HashMap<String, Vec<String>>,
+) -> Option<usize> {
+    match kind {
+        SolInternalCallKind::Unqualified => {
+            // 1. Private helper in caller's own defining contract takes lexical precedence
+            if let Some(cands) =
+                fn_index.get(&(caller.contract_name.clone(), callee_fn.to_string()))
+            {
+                let priv_only: Vec<usize> = cands
+                    .iter()
+                    .copied()
+                    .filter(|&id| fns[id].visibility == "private")
+                    .collect();
+                if let Some(id) = pick_best_overload(
+                    &priv_only,
+                    fns,
+                    arg_count,
+                    Some(caller.contract_name.as_str()),
+                ) {
+                    return Some(id);
+                }
+            }
+            // 2. Dynamic dispatch across `self_contract`'s linearized inheritance chain
+            if let Some(chain) = linearized.get(self_contract) {
+                for anc in chain {
+                    if let Some(cands) = fn_index.get(&(anc.clone(), callee_fn.to_string())) {
+                        if let Some(id) = pick_best_overload(
+                            cands,
+                            fns,
+                            arg_count,
+                            Some(caller.contract_name.as_str()),
+                        ) {
+                            return Some(id);
+                        }
+                    }
+                }
+            } else if let Some(cands) =
+                fn_index.get(&(self_contract.to_string(), callee_fn.to_string()))
+            {
+                if let Some(id) =
+                    pick_best_overload(cands, fns, arg_count, Some(caller.contract_name.as_str()))
+                {
+                    return Some(id);
+                }
+            }
+            // 3. Top-level Solidity free helper function (same file first, then workspace)
+            if let Some(cands) = free_fn_by_file.get(&(caller.file.clone(), callee_fn.to_string()))
+            {
+                if let Some(id) = pick_best_overload(cands, fns, arg_count, Some("<free>")) {
+                    return Some(id);
+                }
+            }
+            if let Some(cands) = free_fn_global.get(callee_fn) {
+                if let Some(id) = pick_best_overload(cands, fns, arg_count, Some("<free>")) {
+                    return Some(id);
+                }
+            }
+            None
+        }
+        SolInternalCallKind::Super => {
+            let chain = linearized.get(self_contract)?;
+            let pos = chain
+                .iter()
+                .position(|c| c == &caller.contract_name)
+                .unwrap_or(0);
+            for anc in chain.iter().skip(pos + 1) {
+                if let Some(cands) = fn_index.get(&(anc.clone(), callee_fn.to_string())) {
+                    if let Some(id) = pick_best_overload(cands, fns, arg_count, None) {
+                        return Some(id);
+                    }
+                }
+            }
+            None
+        }
+        SolInternalCallKind::ExplicitBase(base_name) => {
+            if let Some(chain) = linearized.get(base_name.as_str()) {
+                for anc in chain {
+                    if let Some(cands) = fn_index.get(&(anc.clone(), callee_fn.to_string())) {
+                        if let Some(id) = pick_best_overload(
+                            cands,
+                            fns,
+                            arg_count,
+                            Some(caller.contract_name.as_str()),
+                        ) {
+                            return Some(id);
+                        }
+                    }
+                }
+            } else if let Some(cands) = fn_index.get(&(base_name.clone(), callee_fn.to_string())) {
+                return pick_best_overload(
+                    cands,
+                    fns,
+                    arg_count,
+                    Some(caller.contract_name.as_str()),
+                );
+            }
+            None
+        }
+        SolInternalCallKind::Library(lib_name) => {
+            let cands = fn_index.get(&(lib_name.clone(), callee_fn.to_string()))?;
+            pick_best_overload(cands, fns, arg_count, Some(lib_name.as_str()))
+        }
+        SolInternalCallKind::UsingLibs => {
+            for lib in caller.using_libs.iter().chain(self_using_libs.iter()) {
+                if let Some(cands) = fn_index.get(&(lib.clone(), callee_fn.to_string())) {
+                    let lib_only: Vec<usize> = cands
+                        .iter()
+                        .copied()
+                        .filter(|&id| fns[id].contract_kind == "library")
+                        .collect();
+                    if let Some(id) =
+                        pick_best_overload(&lib_only, fns, arg_count, Some(lib.as_str()))
+                    {
+                        return Some(id);
+                    }
+                }
+            }
+            None
+        }
+    }
+}
+
+struct SolExpandCtx<'a> {
+    self_contract: &'a str,
+    self_using_libs: &'a [String],
+    fns: &'a [SolFnSummary],
+    fn_index: &'a HashMap<(String, String), Vec<usize>>,
+    free_fn_by_file: &'a HashMap<(String, String), Vec<usize>>,
+    free_fn_global: &'a HashMap<String, Vec<usize>>,
+    linearized: &'a HashMap<String, Vec<String>>,
+    next_instance_id: usize,
+    expansion_steps: usize,
+    out_events: Vec<ExpandedEvent>,
+    visited_callees: HashSet<usize>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_sol_fn_recursive(
+    ectx: &mut SolExpandCtx<'_>,
+    fn_id: usize,
+    depth: usize,
+    instance_id: usize,
+    param_bindings: &[Option<String>],
+    branch_prefix: &[((usize, usize), bool)],
+    call_stack_ids: &mut Vec<usize>,
+    chain: &mut Vec<String>,
+    chain_contracts: &mut Vec<String>,
+    frame_instances: &mut Vec<usize>,
+    frame_guards: &mut Vec<(bool, Vec<String>)>,
+) {
+    if ectx.out_events.len() >= MAX_EXPANDED_EVENTS || ectx.expansion_steps >= MAX_EXPANSION_STEPS {
+        return;
+    }
+    ectx.expansion_steps += 1;
+    let f = &ectx.fns[fn_id];
+    for ev in &f.events {
+        if ectx.out_events.len() >= MAX_EXPANDED_EVENTS
+            || ectx.expansion_steps >= MAX_EXPANSION_STEPS
+        {
+            break;
+        }
+        let mut full_branch = Vec::with_capacity(branch_prefix.len() + ev.branch_path.len());
+        full_branch.extend_from_slice(branch_prefix);
+        for &(local_if, is_else) in &ev.branch_path {
+            full_branch.push(((instance_id, local_if), is_else));
+        }
+
+        match &ev.kind {
+            SolBodyEventKind::Interaction { expr } => {
+                ectx.out_events.push(ExpandedEvent {
+                    kind: ExpandedEventKind::Interaction { expr: expr.clone() },
+                    file: f.file.clone(),
+                    line: ev.line,
+                    branch_path: full_branch,
+                    chain: chain.clone(),
+                    chain_contracts: chain_contracts.clone(),
+                    frame_instances: frame_instances.clone(),
+                    frame_guards: frame_guards.clone(),
+                });
+            }
+            SolBodyEventKind::StateWrite { var } => {
+                ectx.out_events.push(ExpandedEvent {
+                    kind: ExpandedEventKind::StateWrite { var: var.clone() },
+                    file: f.file.clone(),
+                    line: ev.line,
+                    branch_path: full_branch,
+                    chain: chain.clone(),
+                    chain_contracts: chain_contracts.clone(),
+                    frame_instances: frame_instances.clone(),
+                    frame_guards: frame_guards.clone(),
+                });
+            }
+            SolBodyEventKind::StorageParamWrite { param_idx } => {
+                if let Some(Some(sv)) = param_bindings.get(*param_idx) {
+                    ectx.out_events.push(ExpandedEvent {
+                        kind: ExpandedEventKind::StateWrite { var: sv.clone() },
+                        file: f.file.clone(),
+                        line: ev.line,
+                        branch_path: full_branch,
+                        chain: chain.clone(),
+                        chain_contracts: chain_contracts.clone(),
+                        frame_instances: frame_instances.clone(),
+                        frame_guards: frame_guards.clone(),
+                    });
+                }
+            }
+            SolBodyEventKind::InternalCall {
+                kind,
+                callee_fn,
+                args,
+            } => {
+                if depth >= MAX_INTERPROC_DEPTH {
+                    continue;
+                }
+                let Some(callee_id) = resolve_sol_internal_callee(
+                    ectx.self_contract,
+                    ectx.self_using_libs,
+                    f,
+                    kind,
+                    callee_fn,
+                    args.len(),
+                    ectx.fns,
+                    ectx.fn_index,
+                    ectx.free_fn_by_file,
+                    ectx.free_fn_global,
+                    ectx.linearized,
+                ) else {
+                    continue;
+                };
+                if call_stack_ids.contains(&callee_id) {
+                    continue;
+                }
+                let callee = &ectx.fns[callee_id];
+                ectx.visited_callees.insert(callee_id);
+                if matches!(callee.mutability.as_str(), "view" | "pure") || callee.events.is_empty()
+                {
+                    continue;
+                }
+
+                let mut callee_bindings = Vec::with_capacity(args.len());
+                for a in args {
+                    match a {
+                        SolStorageArg::None => callee_bindings.push(None),
+                        SolStorageArg::StateVar(sv) => callee_bindings.push(Some(sv.clone())),
+                        SolStorageArg::CallerParam(pidx) => {
+                            callee_bindings.push(param_bindings.get(*pidx).cloned().flatten());
+                        }
+                    }
+                }
+
+                let child_instance = ectx.next_instance_id;
+                ectx.next_instance_id += 1;
+                let hop_label = if callee.contract_name == ectx.self_contract
+                    || callee.contract_name == "<free>"
+                {
+                    callee.fn_name.clone()
+                } else {
+                    format!("{}.{}", callee.contract_name, callee.fn_name)
+                };
+
+                call_stack_ids.push(callee_id);
+                chain.push(hop_label);
+                chain_contracts.push(callee.contract_name.clone());
+                frame_instances.push(child_instance);
+                frame_guards.push((callee.has_reentrancy_guard, callee.guard_modifiers.clone()));
+
+                expand_sol_fn_recursive(
+                    ectx,
+                    callee_id,
+                    depth + 1,
+                    child_instance,
+                    &callee_bindings,
+                    &full_branch,
+                    call_stack_ids,
+                    chain,
+                    chain_contracts,
+                    frame_instances,
+                    frame_guards,
+                );
+
+                frame_guards.pop();
+                frame_instances.pop();
+                chain_contracts.pop();
+                chain.pop();
+                call_stack_ids.pop();
+            }
+        }
+    }
+}
+
+fn active_common_guards(a: &ExpandedEvent, b: &ExpandedEvent) -> (bool, Vec<String>) {
+    let mut guarded = false;
+    let mut mods = Vec::new();
+    let common_len = a
+        .frame_instances
+        .iter()
+        .zip(b.frame_instances.iter())
+        .take_while(|(ia, ib)| ia == ib)
+        .count();
+    for k in 0..common_len {
+        if let Some((fg, fm)) = a.frame_guards.get(k) {
+            if *fg {
+                guarded = true;
+                for m in fm {
+                    if !mods.contains(m) {
+                        mods.push(m.clone());
+                    }
+                }
+            }
+        }
+    }
+    (guarded, mods)
+}
+
+fn extract_cei_from_expanded(
+    report_contract: &str,
+    entry_fn_name: &str,
+    entry_file: &str,
+    ecosystem: &str,
+    events: &[ExpandedEvent],
+) -> Vec<(CeiHazard, Vec<String>)> {
+    if events.is_empty() {
+        return Vec::new();
+    }
+    // Preserve first-encounter order per `state_var`, upgrading guarded -> unguarded if a later unguarded path writes the same `state_var`
+    let mut ordered_vars: Vec<String> = Vec::new();
+    let mut per_var: HashMap<String, (CeiHazard, Vec<String>)> = HashMap::new();
+
+    for (wi, wev) in events.iter().enumerate() {
+        let ExpandedEventKind::StateWrite { var } = &wev.kind else {
+            continue;
+        };
+        if let Some((existing, _)) = per_var.get(var) {
+            if !existing.has_reentrancy_guard {
+                continue;
+            }
+        }
+
+        // Prefer an unguarded preceding non-mutually-exclusive interaction if one exists, else first preceding interaction
+        let mut chosen_int: Option<(&ExpandedEvent, bool, Vec<String>)> = None;
+        for iev in &events[..wi] {
+            if !matches!(iev.kind, ExpandedEventKind::Interaction { .. }) {
+                continue;
+            }
+            if branches_mutually_exclusive(&iev.branch_path, &wev.branch_path) {
+                continue;
+            }
+            let (is_guarded, gmods) = active_common_guards(iev, wev);
+            if !is_guarded {
+                chosen_int = Some((iev, false, gmods));
+                break;
+            }
+            if chosen_int.is_none() {
+                chosen_int = Some((iev, true, gmods));
+            }
+        }
+
+        let Some((iev, is_guarded, guard_modifiers)) = chosen_int else {
+            continue;
+        };
+        let ExpandedEventKind::Interaction { expr } = &iev.kind else {
+            continue;
+        };
+
+        if let Some((existing, _)) = per_var.get(var) {
+            if existing.has_reentrancy_guard && is_guarded {
+                continue;
+            }
+        }
+
+        let inter_procedural = iev.chain.len() > 1 || wev.chain.len() > 1;
+        let int_chain_str = iev.chain.join(" -> ");
+        let wr_chain_str = wev.chain.join(" -> ");
+        let witness_path = format!(
+            "{} [ext-call @ {}:L{}] ; {} [state-write {} @ {}:L{}]",
+            int_chain_str, iev.file, iev.line, wr_chain_str, var, wev.file, wev.line
+        );
+
+        let mut involved_contracts = iev.chain_contracts.clone();
+        for c in &wev.chain_contracts {
+            if !involved_contracts.contains(c) {
+                involved_contracts.push(c.clone());
+            }
+        }
+
+        let hazard = CeiHazard {
+            contract: report_contract.to_string(),
+            fn_name: entry_fn_name.to_string(),
+            file: entry_file.to_string(),
+            interaction_file: iev.file.clone(),
+            interaction_line: iev.line,
+            interaction_expr: expr.clone(),
+            state_write_file: wev.file.clone(),
+            state_write_line: wev.line,
+            state_var: var.clone(),
+            has_reentrancy_guard: is_guarded,
+            reentrancy_guarded: is_guarded,
+            guard_modifiers,
+            inter_procedural,
+            interaction_chain: iev.chain.clone(),
+            state_write_chain: wev.chain.clone(),
+            witness_path,
+            severity: if is_guarded {
+                "guarded".to_string()
+            } else {
+                "high".to_string()
+            },
+            ecosystem: ecosystem.to_string(),
+        };
+
+        if !per_var.contains_key(var) {
+            ordered_vars.push(var.clone());
+        }
+        per_var.insert(var.clone(), (hazard, involved_contracts));
+    }
+
+    ordered_vars
+        .into_iter()
+        .filter_map(|v| per_var.remove(&v))
+        .collect()
+}
+
 fn analyze_solidity_pass2(
     sol_contracts: &mut [SolParsedContract],
+    sol_free_fns: &[SolFreeFnSource],
     all_contract_kinds: &HashMap<String, String>,
+    direct_bases: &HashMap<String, Vec<String>>,
     transitive_bases: &HashMap<String, HashSet<String>>,
     interface_impls: &BTreeMap<String, Vec<String>>,
 ) -> (Vec<CrossCallEdge>, Vec<CeiHazard>, Vec<CallbackEntry>) {
-    // Build effective state vars (own + inherited) per contract
+    // Build effective state vars (own + inherited), readonly method signatures & custom mutex modifiers
     let mut own_sv_map: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    let mut own_mutex_mods: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut ro_methods: HashMap<(String, String), bool> = HashMap::new();
+    let mut contract_using_libs: HashMap<String, Vec<String>> = HashMap::new();
+    let mut contract_files: HashMap<String, String> = HashMap::new();
+
     for sc in sol_contracts.iter() {
+        contract_using_libs.insert(sc.node.name.clone(), sc.using_libs.clone());
+        contract_files.insert(sc.node.name.clone(), sc.node.file.clone());
         let entry = own_sv_map.entry(sc.node.name.clone()).or_default();
         for sv in &sc.node.state_vars {
             entry.push((sv.name.clone(), sv.var_type.clone()));
+        }
+        if !sc.mutex_modifiers.is_empty() {
+            own_mutex_mods
+                .entry(sc.node.name.clone())
+                .or_default()
+                .extend(sc.mutex_modifiers.iter().cloned());
+        }
+        for (fname, is_ro) in &sc.fn_ro_sigs {
+            let key = (sc.node.name.clone(), fname.clone());
+            ro_methods
+                .entry(key)
+                .and_modify(|prev| *prev = *prev && *is_ro)
+                .or_insert(*is_ro);
+        }
+    }
+
+    // Propagate interface/base readonly declarations down inheritance if not overridden as non-ro
+    for sc in sol_contracts.iter() {
+        if let Some(bases) = transitive_bases.get(&sc.node.name) {
+            for b in bases {
+                let inherited_ro: Vec<(String, bool)> = ro_methods
+                    .iter()
+                    .filter(|((c, _), _)| c == b)
+                    .map(|((_, f), &ro)| (f.clone(), ro))
+                    .collect();
+                for (f, ro) in inherited_ro {
+                    ro_methods.entry((sc.node.name.clone(), f)).or_insert(ro);
+                }
+            }
         }
     }
 
@@ -1606,8 +2740,156 @@ fn analyze_solidity_pass2(
         return (all_calls, all_cei, all_callbacks);
     }
 
+    let mut parsed_tree_cache: HashMap<String, tree_sitter::Tree> = HashMap::new();
+    let mut fn_summaries: Vec<SolFnSummary> = Vec::new();
+    let mut fn_index: HashMap<(String, String), Vec<usize>> = HashMap::new();
+    let mut free_fn_by_file: HashMap<(String, String), Vec<usize>> = HashMap::new();
+    let mut free_fn_global: HashMap<String, Vec<usize>> = HashMap::new();
+    let empty_set: HashSet<String> = HashSet::new();
+    let empty_map: HashMap<String, String> = HashMap::new();
+
+    // Parse top-level free helper functions
+    for ff in sol_free_fns {
+        if !parsed_tree_cache.contains_key(&ff.file) {
+            if let Some(t) = parser.parse(ff.raw_src.as_ref(), None) {
+                parsed_tree_cache.insert(ff.file.clone(), t);
+            }
+        }
+        let Some(tree) = parsed_tree_cache.get(&ff.file) else {
+            continue;
+        };
+        let src = ff.raw_src.as_bytes();
+        let root = tree.root_node();
+        let fn_node = {
+            let mut rcur = root.walk();
+            let found = root
+                .children(&mut rcur)
+                .find(|c| (c.start_byte(), c.end_byte()) == ff.byte_range);
+            found
+        };
+        let Some(member) = fn_node else {
+            continue;
+        };
+        let fn_name = member
+            .child_by_field_name("name")
+            .map(|n| node_text(n, src).trim().to_string())
+            .unwrap_or_default();
+        if fn_name.is_empty() {
+            continue;
+        }
+        let mut mutability = String::new();
+        let mut local_vars = HashSet::new();
+        let mut local_var_types = HashMap::new();
+        let mut local_raw_types = HashMap::new();
+        let mut storage_params = HashMap::new();
+        let mut param_count = 0usize;
+        let mut fn_body: Option<Node> = None;
+
+        let mut fcur = member.walk();
+        for sub in member.children(&mut fcur) {
+            match sub.kind() {
+                "state_mutability" => mutability = node_text(sub, src).trim().to_string(),
+                "parameter" => {
+                    let pidx = param_count;
+                    param_count += 1;
+                    let is_storage = node_text(sub, src)
+                        .split_whitespace()
+                        .any(|t| t == "storage");
+                    let pname = sub
+                        .child_by_field_name("name")
+                        .map(|n| node_text(n, src).trim().to_string())
+                        .unwrap_or_default();
+                    let raw_ty = sub.child_by_field_name("type").map(|n| {
+                        node_text(n, src)
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    });
+                    let ptype = raw_ty.as_deref().and_then(clean_sol_type_ident);
+                    if !pname.is_empty() {
+                        if is_storage {
+                            storage_params.insert(pname.clone(), pidx);
+                        }
+                        local_vars.insert(pname.clone());
+                        if let Some(rt) = raw_ty {
+                            local_raw_types.insert(pname.clone(), rt);
+                        }
+                        if let Some(pt) = ptype {
+                            local_var_types.insert(pname, pt);
+                        }
+                    }
+                }
+                "function_body" => fn_body = Some(sub),
+                _ => {
+                    let txt = node_text(sub, src).trim();
+                    if matches!(txt, "view" | "pure" | "payable") && mutability.is_empty() {
+                        mutability = txt.to_string();
+                    }
+                }
+            }
+        }
+        let Some(fb) = fn_body else {
+            continue;
+        };
+        if mutability.is_empty() {
+            mutability = "nonpayable".to_string();
+        }
+        let mut wctx = SolFnWalkCtx {
+            src,
+            contract_name: "<free>",
+            fn_name: &fn_name,
+            file: &ff.file,
+            bases: &empty_set,
+            direct_bases: &[],
+            all_contract_kinds,
+            ro_methods: &ro_methods,
+            interface_impls,
+            using_libs: &[],
+            struct_enum_names: &empty_set,
+            state_vars: &empty_map,
+            storage_params,
+            param_storage_aliases: HashMap::new(),
+            local_vars,
+            local_var_types,
+            local_raw_types,
+            storage_aliases: HashMap::new(),
+            reads: BTreeSet::new(),
+            writes: BTreeSet::new(),
+            cross_calls: Vec::new(),
+            events: Vec::new(),
+            branch_path: Vec::new(),
+        };
+        walk_sol_body(fb, &mut wctx);
+        all_calls.extend(wctx.cross_calls);
+        let fid = fn_summaries.len();
+        fn_summaries.push(SolFnSummary {
+            fn_id: fid,
+            contract_name: "<free>".to_string(),
+            contract_kind: "free".to_string(),
+            fn_name: fn_name.clone(),
+            file: ff.file.clone(),
+            visibility: "internal".to_string(),
+            mutability,
+            param_count,
+            has_reentrancy_guard: false,
+            guard_modifiers: Vec::new(),
+            using_libs: Vec::new(),
+            events: wctx.events,
+        });
+        free_fn_by_file
+            .entry((ff.file.clone(), fn_name.clone()))
+            .or_default()
+            .push(fid);
+        free_fn_global.entry(fn_name).or_default().push(fid);
+    }
+
     for sc in sol_contracts.iter_mut() {
-        let Some(tree) = parser.parse(&sc.raw_src, None) else {
+        if !parsed_tree_cache.contains_key(&sc.node.file) {
+            if let Some(t) = parser.parse(sc.raw_src.as_ref(), None) {
+                parsed_tree_cache.insert(sc.node.file.clone(), t);
+            }
+        }
+        let Some(tree) = parsed_tree_cache.get(&sc.node.file) else {
             continue;
         };
         let src = sc.raw_src.as_bytes();
@@ -1617,11 +2899,15 @@ fn analyze_solidity_pass2(
             .unwrap_or_default();
 
         let mut eff_sv: HashMap<String, String> = HashMap::new();
+        let mut eff_mutex_mods: HashSet<String> = sc.mutex_modifiers.clone();
         for b in &bases {
             if let Some(list) = own_sv_map.get(b) {
                 for (n, t) in list {
                     eff_sv.insert(n.clone(), t.clone());
                 }
+            }
+            if let Some(mm) = own_mutex_mods.get(b) {
+                eff_mutex_mods.extend(mm.iter().cloned());
             }
         }
         for sv in &sc.node.state_vars {
@@ -1694,6 +2980,8 @@ fn analyze_solidity_pass2(
             let mut local_vars = HashSet::new();
             let mut local_var_types = HashMap::new();
             let mut local_raw_types = HashMap::new();
+            let mut storage_params = HashMap::new();
+            let mut param_count = 0usize;
             let mut fn_body: Option<Node> = None;
 
             let mut fcur = member.walk();
@@ -1713,6 +3001,11 @@ fn analyze_solidity_pass2(
                         }
                     }
                     "parameter" => {
+                        let pidx = param_count;
+                        param_count += 1;
+                        let is_storage = node_text(sub, src)
+                            .split_whitespace()
+                            .any(|t| t == "storage");
                         let pname = sub
                             .child_by_field_name("name")
                             .map(|n| node_text(n, src).trim().to_string())
@@ -1725,6 +3018,9 @@ fn analyze_solidity_pass2(
                         });
                         let ptype = raw_ty.as_deref().and_then(clean_sol_type_ident);
                         if !pname.is_empty() {
+                            if is_storage {
+                                storage_params.insert(pname.clone(), pidx);
+                            }
                             local_vars.insert(pname.clone());
                             if let Some(rt) = raw_ty {
                                 local_raw_types.insert(pname.clone(), rt);
@@ -1752,7 +3048,15 @@ fn analyze_solidity_pass2(
             if mutability.is_empty() {
                 mutability = "nonpayable".to_string();
             }
-            let has_reentrancy_guard = modifiers.iter().any(|m| is_reentrancy_modifier(m));
+            let guard_modifiers: Vec<String> = modifiers
+                .iter()
+                .filter(|m| {
+                    let short = m.rsplit('.').next().unwrap_or(m.as_str()).trim();
+                    is_reentrancy_modifier(m) || eff_mutex_mods.contains(short)
+                })
+                .cloned()
+                .collect();
+            let has_reentrancy_guard = !guard_modifiers.is_empty();
 
             let mut wctx = SolFnWalkCtx {
                 src,
@@ -1762,10 +3066,13 @@ fn analyze_solidity_pass2(
                 bases: &bases,
                 direct_bases: &sc.node.bases,
                 all_contract_kinds,
+                ro_methods: &ro_methods,
                 interface_impls,
                 using_libs: &sc.using_libs,
                 struct_enum_names: &sc.struct_enum_names,
                 state_vars: &eff_sv,
+                storage_params,
+                param_storage_aliases: HashMap::new(),
                 local_vars,
                 local_var_types,
                 local_raw_types,
@@ -1795,43 +3102,26 @@ fn analyze_solidity_pass2(
                 }
             }
 
-            // CEI hazard detection (non-view, non-pure)
-            if !matches!(mutability.as_str(), "view" | "pure") && !wctx.events.is_empty() {
-                let mut reported_vars: HashSet<String> = HashSet::new();
-                for (wi, wev) in wctx.events.iter().enumerate() {
-                    let SolBodyEventKind::StateWrite { var } = &wev.kind else {
-                        continue;
-                    };
-                    if reported_vars.contains(var) {
-                        continue;
-                    }
-                    // Find earliest preceding non-mutually-exclusive external interaction
-                    if let Some(iev) = wctx.events[..wi].iter().find(|e| {
-                        matches!(e.kind, SolBodyEventKind::Interaction { .. })
-                            && e.byte_pos < wev.byte_pos
-                            && !branches_mutually_exclusive(&e.branch_path, &wev.branch_path)
-                    }) {
-                        if let SolBodyEventKind::Interaction { expr } = &iev.kind {
-                            reported_vars.insert(var.clone());
-                            all_cei.push(CeiHazard {
-                                contract: sc.node.name.clone(),
-                                fn_name: fn_name.clone(),
-                                file: sc.node.file.clone(),
-                                interaction_line: iev.line,
-                                interaction_expr: expr.clone(),
-                                state_write_line: wev.line,
-                                state_var: var.clone(),
-                                has_reentrancy_guard,
-                                severity: if has_reentrancy_guard {
-                                    "guarded".to_string()
-                                } else {
-                                    "high".to_string()
-                                },
-                                ecosystem: "solidity".to_string(),
-                            });
-                        }
-                    }
-                }
+            if fn_body.is_some() {
+                let fid = fn_summaries.len();
+                fn_summaries.push(SolFnSummary {
+                    fn_id: fid,
+                    contract_name: sc.node.name.clone(),
+                    contract_kind: sc.node.kind.clone(),
+                    fn_name: fn_name.clone(),
+                    file: sc.node.file.clone(),
+                    visibility: visibility.clone(),
+                    mutability: mutability.clone(),
+                    param_count,
+                    has_reentrancy_guard,
+                    guard_modifiers,
+                    using_libs: sc.using_libs.clone(),
+                    events: wctx.events,
+                });
+                fn_index
+                    .entry((sc.node.name.clone(), fn_name.clone()))
+                    .or_default()
+                    .push(fid);
             }
 
             all_calls.extend(wctx.cross_calls);
@@ -1851,6 +3141,256 @@ fn analyze_solidity_pass2(
         }
     }
 
+    // Inter-procedural bounded (`max_depth = 4`, cycle-safe) CEI analysis across Solidity contracts
+    let linearized = compute_linearized_hierarchy(direct_bases);
+    let mut visited_by_entrypoints: HashSet<usize> = HashSet::new();
+    let mut emitted_keys: HashSet<(String, String, String)> = HashSet::new();
+
+    // Pass A: Direct external/public/receive/fallback entrypoints on their defining contract
+    for f in &fn_summaries {
+        if matches!(f.contract_kind.as_str(), "interface" | "library" | "free")
+            || f.fn_name == "constructor"
+            || matches!(f.mutability.as_str(), "view" | "pure")
+        {
+            continue;
+        }
+        let is_ext_entry = matches!(f.visibility.as_str(), "external" | "public" | "");
+        if !is_ext_entry {
+            continue;
+        }
+        let self_libs = contract_using_libs
+            .get(&f.contract_name)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut ectx = SolExpandCtx {
+            self_contract: &f.contract_name,
+            self_using_libs: self_libs,
+            fns: &fn_summaries,
+            fn_index: &fn_index,
+            free_fn_by_file: &free_fn_by_file,
+            free_fn_global: &free_fn_global,
+            linearized: &linearized,
+            next_instance_id: 1,
+            expansion_steps: 0,
+            out_events: Vec::new(),
+            visited_callees: HashSet::new(),
+        };
+        let mut stack = vec![f.fn_id];
+        let mut chain = vec![f.fn_name.clone()];
+        let mut chain_contracts = vec![f.contract_name.clone()];
+        let mut frame_instances = vec![0usize];
+        let mut frame_guards = vec![(f.has_reentrancy_guard, f.guard_modifiers.clone())];
+        let empty_bindings = vec![None; f.param_count];
+
+        expand_sol_fn_recursive(
+            &mut ectx,
+            f.fn_id,
+            0,
+            0,
+            &empty_bindings,
+            &[],
+            &mut stack,
+            &mut chain,
+            &mut chain_contracts,
+            &mut frame_instances,
+            &mut frame_guards,
+        );
+        visited_by_entrypoints.extend(ectx.visited_callees);
+
+        for (h, _) in extract_cei_from_expanded(
+            &f.contract_name,
+            &f.fn_name,
+            &f.file,
+            "solidity",
+            &ectx.out_events,
+        ) {
+            emitted_keys.insert((h.contract.clone(), h.fn_name.clone(), h.state_var.clone()));
+            all_cei.push(h);
+        }
+    }
+
+    // Pass B: Polymorphic template-method dispatch — inherited non-overridden public/external entrypoints
+    // executed with `self_contract = DerivedContract` when virtual hooks dispatch into `DerivedContract`
+    for (derived_name, chain_bases) in &linearized {
+        if all_contract_kinds
+            .get(derived_name)
+            .map(|k| matches!(k.as_str(), "interface" | "library"))
+            .unwrap_or(true)
+            || chain_bases.len() <= 1
+        {
+            continue;
+        }
+        let derived_file = contract_files
+            .get(derived_name)
+            .cloned()
+            .unwrap_or_default();
+        let self_libs = contract_using_libs
+            .get(derived_name)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut seen_entry_sigs: HashSet<(String, usize)> = HashSet::new();
+        if let Some(own_list) = fn_index
+            .iter()
+            .filter(|((c, _), _)| c == derived_name)
+            .map(|((_, _), ids)| ids.clone())
+            .reduce(|mut a, b| {
+                a.extend(b);
+                a
+            })
+        {
+            for id in own_list {
+                seen_entry_sigs.insert((
+                    fn_summaries[id].fn_name.clone(),
+                    fn_summaries[id].param_count,
+                ));
+            }
+        }
+
+        for anc in chain_bases.iter().skip(1) {
+            for ((c, _), ids) in &fn_index {
+                if c != anc {
+                    continue;
+                }
+                for &fid in ids {
+                    let f = &fn_summaries[fid];
+                    if f.fn_name == "constructor"
+                        || matches!(f.mutability.as_str(), "view" | "pure")
+                        || !matches!(f.visibility.as_str(), "external" | "public" | "")
+                    {
+                        continue;
+                    }
+                    if !seen_entry_sigs.insert((f.fn_name.clone(), f.param_count)) {
+                        continue;
+                    }
+                    let mut ectx = SolExpandCtx {
+                        self_contract: derived_name,
+                        self_using_libs: self_libs,
+                        fns: &fn_summaries,
+                        fn_index: &fn_index,
+                        free_fn_by_file: &free_fn_by_file,
+                        free_fn_global: &free_fn_global,
+                        linearized: &linearized,
+                        next_instance_id: 1,
+                        expansion_steps: 0,
+                        out_events: Vec::new(),
+                        visited_callees: HashSet::new(),
+                    };
+                    let mut stack = vec![f.fn_id];
+                    let mut chain = vec![format!("{}.{}", f.contract_name, f.fn_name)];
+                    let mut chain_contracts = vec![f.contract_name.clone()];
+                    let mut frame_instances = vec![0usize];
+                    let mut frame_guards =
+                        vec![(f.has_reentrancy_guard, f.guard_modifiers.clone())];
+                    let empty_bindings = vec![None; f.param_count];
+
+                    expand_sol_fn_recursive(
+                        &mut ectx,
+                        f.fn_id,
+                        0,
+                        0,
+                        &empty_bindings,
+                        &[],
+                        &mut stack,
+                        &mut chain,
+                        &mut chain_contracts,
+                        &mut frame_instances,
+                        &mut frame_guards,
+                    );
+                    visited_by_entrypoints.extend(ectx.visited_callees);
+
+                    for (h, involved) in extract_cei_from_expanded(
+                        derived_name,
+                        &f.fn_name,
+                        if derived_file.is_empty() {
+                            &f.file
+                        } else {
+                            &derived_file
+                        },
+                        "solidity",
+                        &ectx.out_events,
+                    ) {
+                        // Emit on `DerivedContract` only if dispatch genuinely entered `DerivedContract`
+                        // and was not already reported identically on `anc`
+                        if involved.iter().any(|ic| ic == derived_name)
+                            && !emitted_keys.contains(&(
+                                anc.clone(),
+                                f.fn_name.clone(),
+                                h.state_var.clone(),
+                            ))
+                            && emitted_keys.insert((
+                                h.contract.clone(),
+                                h.fn_name.clone(),
+                                h.state_var.clone(),
+                            ))
+                        {
+                            all_cei.push(h);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass C: Standalone uncalled `internal` functions (e.g., abstract base contract audited without concrete wrappers)
+    for f in &fn_summaries {
+        if matches!(f.contract_kind.as_str(), "interface" | "library" | "free")
+            || f.fn_name == "constructor"
+            || matches!(f.mutability.as_str(), "view" | "pure")
+            || !matches!(f.visibility.as_str(), "internal" | "private")
+            || visited_by_entrypoints.contains(&f.fn_id)
+        {
+            continue;
+        }
+        let self_libs = contract_using_libs
+            .get(&f.contract_name)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut ectx = SolExpandCtx {
+            self_contract: &f.contract_name,
+            self_using_libs: self_libs,
+            fns: &fn_summaries,
+            fn_index: &fn_index,
+            free_fn_by_file: &free_fn_by_file,
+            free_fn_global: &free_fn_global,
+            linearized: &linearized,
+            next_instance_id: 1,
+            expansion_steps: 0,
+            out_events: Vec::new(),
+            visited_callees: HashSet::new(),
+        };
+        let mut stack = vec![f.fn_id];
+        let mut chain = vec![f.fn_name.clone()];
+        let mut chain_contracts = vec![f.contract_name.clone()];
+        let mut frame_instances = vec![0usize];
+        let mut frame_guards = vec![(f.has_reentrancy_guard, f.guard_modifiers.clone())];
+        let empty_bindings = vec![None; f.param_count];
+
+        expand_sol_fn_recursive(
+            &mut ectx,
+            f.fn_id,
+            0,
+            0,
+            &empty_bindings,
+            &[],
+            &mut stack,
+            &mut chain,
+            &mut chain_contracts,
+            &mut frame_instances,
+            &mut frame_guards,
+        );
+        for (h, _) in extract_cei_from_expanded(
+            &f.contract_name,
+            &f.fn_name,
+            &f.file,
+            "solidity",
+            &ectx.out_events,
+        ) {
+            if emitted_keys.insert((h.contract.clone(), h.fn_name.clone(), h.state_var.clone())) {
+                all_cei.push(h);
+            }
+        }
+    }
+
     (all_calls, all_cei, all_callbacks)
 }
 
@@ -1863,8 +3403,7 @@ fn strip_vyper_line_comment(line: &str, in_triple: &mut Option<&'static str>) ->
     let mut i = 0;
     let mut quote: Option<char> = None;
 
-    while i < line.len() {
-        let rest = &line[i..];
+    while let Some(rest) = line.get(i..) {
         let Some(ch) = rest.chars().next() else {
             break;
         };
@@ -1883,7 +3422,7 @@ fn strip_vyper_line_comment(line: &str, in_triple: &mut Option<&'static str>) ->
             if ch == '\\' {
                 out.push(' ');
                 i += ch.len_utf8();
-                if let Some(next_ch) = line[i..].chars().next() {
+                if let Some(next_ch) = line.get(i..).and_then(|s| s.chars().next()) {
                     out.push(' ');
                     i += next_ch.len_utf8();
                 }
@@ -1940,6 +3479,8 @@ fn analyze_vyper_file(rel_path: &str, text: &str) -> FileAnalysisOut {
     static CASTCALL_RE: OnceLock<Regex> = OnceLock::new();
     static SELF_WRITE_RE: OnceLock<Regex> = OnceLock::new();
     static SELF_READ_RE: OnceLock<Regex> = OnceLock::new();
+    static SELF_CALL_RE: OnceLock<Regex> = OnceLock::new();
+    static MOD_CALL_RE: OnceLock<Regex> = OnceLock::new();
 
     let state_re =
         STATE_RE.get_or_init(|| Regex::new(r"^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.+)$").unwrap());
@@ -1964,6 +3505,11 @@ fn analyze_vyper_file(rel_path: &str, text: &str) -> FileAnalysisOut {
     });
     let self_read_re =
         SELF_READ_RE.get_or_init(|| Regex::new(r"\bself\.([A-Za-z_][A-Za-z0-9_]*)").unwrap());
+    let self_call_re =
+        SELF_CALL_RE.get_or_init(|| Regex::new(r"\bself\.([A-Za-z_][A-Za-z0-9_]*)\s*\(").unwrap());
+    let mod_call_re = MOD_CALL_RE.get_or_init(|| {
+        Regex::new(r"\b([a-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s*\(").unwrap()
+    });
 
     let mut out = FileAnalysisOut {
         scanned: true,
@@ -2106,9 +3652,13 @@ fn analyze_vyper_file(rel_path: &str, text: &str) -> FileAnalysisOut {
 
             let mut visibility = "internal".to_string();
             let mut mutability = "nonpayable".to_string();
-            let mut has_reentrancy_guard = false;
+            let mut is_deploy_or_init = fn_name == "__init__";
+            let mut guard_modifiers = Vec::new();
             for dec in &decorators {
-                if dec.starts_with("@external") || dec.starts_with("@deploy") {
+                if dec.starts_with("@deploy") {
+                    visibility = "external".to_string();
+                    is_deploy_or_init = true;
+                } else if dec.starts_with("@external") {
                     visibility = "external".to_string();
                 } else if dec.starts_with("@view") {
                     mutability = "view".to_string();
@@ -2117,9 +3667,10 @@ fn analyze_vyper_file(rel_path: &str, text: &str) -> FileAnalysisOut {
                 } else if dec.starts_with("@payable") {
                     mutability = "payable".to_string();
                 } else if dec.starts_with("@nonreentrant") {
-                    has_reentrancy_guard = true;
+                    guard_modifiers.push(dec.clone());
                 }
             }
+            let has_reentrancy_guard = !guard_modifiers.is_empty();
 
             // Find function body end
             let mut end_idx = i;
@@ -2138,8 +3689,7 @@ fn analyze_vyper_file(rel_path: &str, text: &str) -> FileAnalysisOut {
 
             let mut reads = BTreeSet::new();
             let mut writes = BTreeSet::new();
-            let mut first_interaction: Option<(usize, String)> = None;
-            let mut reported_cei_vars: HashSet<String> = HashSet::new();
+            let mut raw_events: Vec<VyperRawEvent> = Vec::new();
 
             for (line_idx, body_line) in
                 clean_lines.iter().enumerate().take(end_idx + 1).skip(i + 1)
@@ -2216,7 +3766,7 @@ fn analyze_vyper_file(rel_path: &str, text: &str) -> FileAnalysisOut {
                         let target = c[1].to_string();
                         let meth = c[2].to_string();
                         if !matches!(target.as_str(), "HashMap" | "DynArray" | "Bytes" | "String") {
-                            let is_ro = is_vyper_readonly_view_method(&meth);
+                            let is_ro = is_standard_readonly_view_method(&meth);
                             out.cross_calls.push(CrossCallEdge {
                                 from_contract: contract_name.clone(),
                                 from_fn: fn_name.clone(),
@@ -2235,56 +3785,72 @@ fn analyze_vyper_file(rel_path: &str, text: &str) -> FileAnalysisOut {
                     }
                 }
 
-                if line_has_ext_interaction && first_interaction.is_none() {
-                    first_interaction = Some((line_no, expr.clone()));
+                if line_has_ext_interaction {
+                    raw_events.push(VyperRawEvent {
+                        line: line_no,
+                        kind: VyperRawEventKind::Interaction { expr: expr.clone() },
+                    });
                 }
 
-                // self.<state_var> writes
+                // Internal calls (`self._helper(...)` or `used_mod._helper(...)`)
+                if !bt.contains("extcall ") && !bt.contains("staticcall ") {
+                    for c in self_call_re.captures_iter(bt) {
+                        let callee = c[1].to_string();
+                        if !state_var_types.contains_key(&callee)
+                            && !const_imm_vars.contains(&callee)
+                        {
+                            raw_events.push(VyperRawEvent {
+                                line: line_no,
+                                kind: VyperRawEventKind::InternalCall {
+                                    target_module: None,
+                                    callee_fn: callee,
+                                },
+                            });
+                        }
+                    }
+                    for c in mod_call_re.captures_iter(bt) {
+                        let mod_nm = &c[1];
+                        let callee = c[2].to_string();
+                        if mod_nm != "self" && bases.iter().any(|b| b == mod_nm) {
+                            raw_events.push(VyperRawEvent {
+                                line: line_no,
+                                kind: VyperRawEventKind::InternalCall {
+                                    target_module: Some(mod_nm.to_string()),
+                                    callee_fn: callee,
+                                },
+                            });
+                        }
+                    }
+                }
+
+                // self.<state_var> writes (evaluated after RHS interactions/calls on the same line)
                 let mut written_on_line = HashSet::new();
                 for c in self_write_re.captures_iter(bt) {
                     let var = c[1].to_string();
                     if !const_imm_vars.contains(&var) {
                         writes.insert(var.clone());
                         written_on_line.insert(var.clone());
-                        if !matches!(mutability.as_str(), "view" | "pure") {
-                            if let Some((int_line, ref int_expr)) = first_interaction {
-                                if line_no > int_line && !reported_cei_vars.contains(&var) {
-                                    reported_cei_vars.insert(var.clone());
-                                    out.cei_hazards.push(CeiHazard {
-                                        contract: contract_name.clone(),
-                                        fn_name: fn_name.clone(),
-                                        file: rel_path.to_string(),
-                                        interaction_line: int_line,
-                                        interaction_expr: int_expr.clone(),
-                                        state_write_line: line_no,
-                                        state_var: var,
-                                        has_reentrancy_guard,
-                                        severity: if has_reentrancy_guard {
-                                            "guarded".to_string()
-                                        } else {
-                                            "high".to_string()
-                                        },
-                                        ecosystem: "vyper".to_string(),
-                                    });
-                                }
-                            }
-                        }
+                        raw_events.push(VyperRawEvent {
+                            line: line_no,
+                            kind: VyperRawEventKind::StateWrite { var },
+                        });
                     }
                 }
 
                 // self.<state_var> reads
                 for c in self_read_re.captures_iter(bt) {
                     let var = c[1].to_string();
-                    if !const_imm_vars.contains(&var)
-                        && (!written_on_line.contains(&var)
-                            || bt.contains("+=")
-                            || bt.contains("-=")
-                            || bt
-                                .split('=')
-                                .nth(1)
-                                .map(|r| r.contains(&format!("self.{var}")))
-                                .unwrap_or(false))
-                    {
+                    let is_read = (!written_on_line.contains(&var)
+                        && state_var_types.contains_key(&var))
+                        || (written_on_line.contains(&var)
+                            && (bt.contains("+=")
+                                || bt.contains("-=")
+                                || bt
+                                    .split('=')
+                                    .nth(1)
+                                    .map(|r| r.contains(&format!("self.{var}")))
+                                    .unwrap_or(false)));
+                    if !const_imm_vars.contains(&var) && is_read {
                         reads.insert(var);
                     }
                 }
@@ -2301,6 +3867,18 @@ fn analyze_vyper_file(rel_path: &str, text: &str) -> FileAnalysisOut {
                         has_reentrancy_guard,
                     });
                 }
+                out.vyper_fns.push(VyperFnSummary {
+                    contract_name: contract_name.clone(),
+                    file: rel_path.to_string(),
+                    fn_name: fn_name.clone(),
+                    visibility: visibility.clone(),
+                    mutability: mutability.clone(),
+                    is_deploy_or_init,
+                    has_reentrancy_guard,
+                    guard_modifiers,
+                    bases: bases.clone(),
+                    events: raw_events,
+                });
             }
 
             functions.push(ContractFnInfo {
@@ -2347,12 +3925,258 @@ fn resolve_vyper_target(recv: &str, state_var_types: &HashMap<String, String>) -
         return base.to_string();
     }
     if let Some(idx) = recv.find('(') {
-        let cast = recv[..idx].trim();
+        let cast = recv.get(..idx).unwrap_or(recv).trim();
         if !cast.is_empty() {
             return cast.to_string();
         }
     }
     recv.to_string()
+}
+
+fn analyze_vyper_interproc_cei(vyper_fns: &[VyperFnSummary]) -> Vec<CeiHazard> {
+    if vyper_fns.is_empty() {
+        return Vec::new();
+    }
+    let mut fn_map: HashMap<(String, String), usize> = HashMap::new();
+    let mut ci_contract_names: HashMap<String, String> = HashMap::new();
+    for (idx, vf) in vyper_fns.iter().enumerate() {
+        fn_map
+            .entry((vf.contract_name.clone(), vf.fn_name.clone()))
+            .or_insert(idx);
+        ci_contract_names
+            .entry(vf.contract_name.to_ascii_lowercase())
+            .or_insert_with(|| vf.contract_name.clone());
+    }
+
+    struct VyExpandCtx<'a> {
+        self_contract: &'a str,
+        fns: &'a [VyperFnSummary],
+        fn_map: &'a HashMap<(String, String), usize>,
+        ci_names: &'a HashMap<String, String>,
+        next_instance_id: usize,
+        expansion_steps: usize,
+        out_events: Vec<ExpandedEvent>,
+        visited_callees: HashSet<usize>,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn expand_vy_rec(
+        ctx: &mut VyExpandCtx<'_>,
+        fn_idx: usize,
+        depth: usize,
+        call_stack: &mut Vec<usize>,
+        chain: &mut Vec<String>,
+        chain_contracts: &mut Vec<String>,
+        frame_instances: &mut Vec<usize>,
+        frame_guards: &mut Vec<(bool, Vec<String>)>,
+    ) {
+        if ctx.out_events.len() >= MAX_EXPANDED_EVENTS || ctx.expansion_steps >= MAX_EXPANSION_STEPS
+        {
+            return;
+        }
+        ctx.expansion_steps += 1;
+        let vf = &ctx.fns[fn_idx];
+        for ev in &vf.events {
+            if ctx.out_events.len() >= MAX_EXPANDED_EVENTS
+                || ctx.expansion_steps >= MAX_EXPANSION_STEPS
+            {
+                break;
+            }
+            match &ev.kind {
+                VyperRawEventKind::Interaction { expr } => {
+                    ctx.out_events.push(ExpandedEvent {
+                        kind: ExpandedEventKind::Interaction { expr: expr.clone() },
+                        file: vf.file.clone(),
+                        line: ev.line,
+                        branch_path: Vec::new(),
+                        chain: chain.clone(),
+                        chain_contracts: chain_contracts.clone(),
+                        frame_instances: frame_instances.clone(),
+                        frame_guards: frame_guards.clone(),
+                    });
+                }
+                VyperRawEventKind::StateWrite { var } => {
+                    ctx.out_events.push(ExpandedEvent {
+                        kind: ExpandedEventKind::StateWrite { var: var.clone() },
+                        file: vf.file.clone(),
+                        line: ev.line,
+                        branch_path: Vec::new(),
+                        chain: chain.clone(),
+                        chain_contracts: chain_contracts.clone(),
+                        frame_instances: frame_instances.clone(),
+                        frame_guards: frame_guards.clone(),
+                    });
+                }
+                VyperRawEventKind::InternalCall {
+                    target_module,
+                    callee_fn,
+                } => {
+                    if depth >= MAX_INTERPROC_DEPTH {
+                        continue;
+                    }
+                    let resolved_idx = if let Some(mod_raw) = target_module {
+                        let canonical = ctx
+                            .ci_names
+                            .get(&mod_raw.to_ascii_lowercase())
+                            .cloned()
+                            .unwrap_or_else(|| mod_raw.clone());
+                        ctx.fn_map.get(&(canonical, callee_fn.clone())).copied()
+                    } else {
+                        ctx.fn_map
+                            .get(&(vf.contract_name.clone(), callee_fn.clone()))
+                            .copied()
+                            .or_else(|| {
+                                vf.bases.iter().find_map(|b| {
+                                    let canonical = ctx
+                                        .ci_names
+                                        .get(&b.to_ascii_lowercase())
+                                        .cloned()
+                                        .unwrap_or_else(|| b.clone());
+                                    ctx.fn_map.get(&(canonical, callee_fn.clone())).copied()
+                                })
+                            })
+                    };
+                    let Some(callee_idx) = resolved_idx else {
+                        continue;
+                    };
+                    if call_stack.contains(&callee_idx) {
+                        continue;
+                    }
+                    ctx.visited_callees.insert(callee_idx);
+                    let callee = &ctx.fns[callee_idx];
+                    if matches!(callee.mutability.as_str(), "view" | "pure")
+                        || callee.events.is_empty()
+                    {
+                        continue;
+                    }
+                    let child_inst = ctx.next_instance_id;
+                    ctx.next_instance_id += 1;
+                    let hop_label = if callee.contract_name == ctx.self_contract {
+                        callee.fn_name.clone()
+                    } else {
+                        format!("{}.{}", callee.contract_name, callee.fn_name)
+                    };
+                    call_stack.push(callee_idx);
+                    chain.push(hop_label);
+                    chain_contracts.push(callee.contract_name.clone());
+                    frame_instances.push(child_inst);
+                    frame_guards
+                        .push((callee.has_reentrancy_guard, callee.guard_modifiers.clone()));
+
+                    expand_vy_rec(
+                        ctx,
+                        callee_idx,
+                        depth + 1,
+                        call_stack,
+                        chain,
+                        chain_contracts,
+                        frame_instances,
+                        frame_guards,
+                    );
+
+                    frame_guards.pop();
+                    frame_instances.pop();
+                    chain_contracts.pop();
+                    chain.pop();
+                    call_stack.pop();
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut visited_by_ext: HashSet<usize> = HashSet::new();
+
+    for (idx, vf) in vyper_fns.iter().enumerate() {
+        if vf.is_deploy_or_init
+            || matches!(vf.mutability.as_str(), "view" | "pure")
+            || vf.visibility != "external"
+        {
+            continue;
+        }
+        let mut ectx = VyExpandCtx {
+            self_contract: &vf.contract_name,
+            fns: vyper_fns,
+            fn_map: &fn_map,
+            ci_names: &ci_contract_names,
+            next_instance_id: 1,
+            expansion_steps: 0,
+            out_events: Vec::new(),
+            visited_callees: HashSet::new(),
+        };
+        let mut stack = vec![idx];
+        let mut chain = vec![vf.fn_name.clone()];
+        let mut chain_contracts = vec![vf.contract_name.clone()];
+        let mut frame_instances = vec![0usize];
+        let mut frame_guards = vec![(vf.has_reentrancy_guard, vf.guard_modifiers.clone())];
+        expand_vy_rec(
+            &mut ectx,
+            idx,
+            0,
+            &mut stack,
+            &mut chain,
+            &mut chain_contracts,
+            &mut frame_instances,
+            &mut frame_guards,
+        );
+        visited_by_ext.extend(ectx.visited_callees);
+        for (h, _) in extract_cei_from_expanded(
+            &vf.contract_name,
+            &vf.fn_name,
+            &vf.file,
+            "vyper",
+            &ectx.out_events,
+        ) {
+            out.push(h);
+        }
+    }
+
+    // Standalone uncalled `@internal` functions
+    for (idx, vf) in vyper_fns.iter().enumerate() {
+        if vf.is_deploy_or_init
+            || matches!(vf.mutability.as_str(), "view" | "pure")
+            || vf.visibility == "external"
+            || visited_by_ext.contains(&idx)
+        {
+            continue;
+        }
+        let mut ectx = VyExpandCtx {
+            self_contract: &vf.contract_name,
+            fns: vyper_fns,
+            fn_map: &fn_map,
+            ci_names: &ci_contract_names,
+            next_instance_id: 1,
+            expansion_steps: 0,
+            out_events: Vec::new(),
+            visited_callees: HashSet::new(),
+        };
+        let mut stack = vec![idx];
+        let mut chain = vec![vf.fn_name.clone()];
+        let mut chain_contracts = vec![vf.contract_name.clone()];
+        let mut frame_instances = vec![0usize];
+        let mut frame_guards = vec![(vf.has_reentrancy_guard, vf.guard_modifiers.clone())];
+        expand_vy_rec(
+            &mut ectx,
+            idx,
+            0,
+            &mut stack,
+            &mut chain,
+            &mut chain_contracts,
+            &mut frame_instances,
+            &mut frame_guards,
+        );
+        for (h, _) in extract_cei_from_expanded(
+            &vf.contract_name,
+            &vf.fn_name,
+            &vf.file,
+            "vyper",
+            &ectx.out_events,
+        ) {
+            out.push(h);
+        }
+    }
+
+    out
 }
 
 // ============================================================================
@@ -2858,7 +4682,12 @@ fn is_anchor_rust_file(
                         saw_account_attr = true;
                     }
                     if let Some(d_idx) = compact.find("derive(") {
-                        let args = compact[d_idx + 7..].split(')').next().unwrap_or("");
+                        let args = compact
+                            .get(d_idx + 7..)
+                            .unwrap_or("")
+                            .split(')')
+                            .next()
+                            .unwrap_or("");
                         if args
                             .split(',')
                             .any(|t| t == "Accounts" || t.ends_with("::Accounts"))
@@ -3515,6 +5344,8 @@ pub fn analyze_cross_contract(
     let mut scanned_files = 0usize;
     let mut eco_set: BTreeSet<String> = BTreeSet::new();
     let mut sol_contracts: Vec<SolParsedContract> = Vec::new();
+    let mut sol_free_fns: Vec<SolFreeFnSource> = Vec::new();
+    let mut vyper_fns: Vec<VyperFnSummary> = Vec::new();
     let mut contracts: Vec<ContractNode> = Vec::new();
     let mut cross_calls: Vec<CrossCallEdge> = Vec::new();
     let mut cei_hazards: Vec<CeiHazard> = Vec::new();
@@ -3529,6 +5360,8 @@ pub fn analyze_cross_contract(
             }
         }
         sol_contracts.extend(f.sol_contracts);
+        sol_free_fns.extend(f.sol_free_fns);
+        vyper_fns.extend(f.vyper_fns);
         contracts.extend(f.contracts);
         cross_calls.extend(f.cross_calls);
         cei_hazards.extend(f.cei_hazards);
@@ -3536,6 +5369,10 @@ pub fn analyze_cross_contract(
         for (iface, imp) in f.explicit_impls {
             interface_impls_set.entry(iface).or_default().insert(imp);
         }
+    }
+
+    if !vyper_fns.is_empty() {
+        cei_hazards.extend(analyze_vyper_interproc_cei(&vyper_fns));
     }
 
     // Build global contract kind map, explicit cast targets & inheritance closure for Solidity
@@ -3578,11 +5415,13 @@ pub fn analyze_cross_contract(
         .map(|(k, v)| (k, v.into_iter().collect()))
         .collect();
 
-    // Solidity Pass 2 (now with complete interface_impls & inherited state variables)
+    // Solidity Pass 2 (now with complete interface_impls, inherited state variables & depth-4 inter-procedural CEI)
     if !sol_contracts.is_empty() {
         let (sol_calls, sol_cei, sol_cbs) = analyze_solidity_pass2(
             &mut sol_contracts,
+            &sol_free_fns,
             &all_contract_kinds,
+            &direct_bases,
             &transitive_bases,
             &interface_impls,
         );
@@ -3658,6 +5497,15 @@ pub fn analyze_cross_contract(
             .then(a.state_var.cmp(&b.state_var))
     });
 
+    let unguarded_cei = cei_hazards
+        .iter()
+        .filter(|h| !h.has_reentrancy_guard)
+        .count();
+    let inter_proc_cei = cei_hazards.iter().filter(|h| h.inter_procedural).count();
+    let unguarded_inter_proc_cei = cei_hazards
+        .iter()
+        .filter(|h| h.inter_procedural && !h.has_reentrancy_guard)
+        .count();
     let summary = CrossContractSummary {
         total_contracts: contracts
             .iter()
@@ -3672,10 +5520,10 @@ pub fn analyze_cross_contract(
         total_state_vars: contracts.iter().map(|c| c.state_vars.len()).sum(),
         total_cross_calls: cross_calls.len(),
         total_cei_hazards: cei_hazards.len(),
-        unguarded_cei_hazards: cei_hazards
-            .iter()
-            .filter(|h| !h.has_reentrancy_guard)
-            .count(),
+        unguarded_cei_hazards: unguarded_cei,
+        guarded_cei_hazards: cei_hazards.len().saturating_sub(unguarded_cei),
+        inter_procedural_cei_hazards: inter_proc_cei,
+        unguarded_inter_procedural_cei_hazards: unguarded_inter_proc_cei,
         total_callbacks: callbacks.len(),
         total_shared_storage: shared_storage.len(),
     };
@@ -3955,8 +5803,17 @@ fn apply_subgraph_filter(
         }
     });
     cei_hazards.retain(|h| {
-        if sym_fn_name.is_some() {
+        if let Some(ref sf) = sym_fn_name {
             reachable_fns.contains(&(h.contract.clone(), h.fn_name.clone()))
+                || h.interaction_chain
+                    .iter()
+                    .chain(h.state_write_chain.iter())
+                    .any(|hop| {
+                        hop.rsplit('.')
+                            .next()
+                            .unwrap_or(hop.as_str())
+                            .eq_ignore_ascii_case(sf)
+                    })
         } else {
             reachable_contracts.contains(&h.contract)
         }
@@ -4000,7 +5857,7 @@ pub fn render_cross_contract_md(rep: &CrossContractReport) -> String {
     }
     let s = &rep.summary;
     out.push_str(&format!(
-        "Summary: {} contracts, {} interfaces, {} libraries, {} functions, {} mutable state vars | {} cross-calls | {} CEI hazards ({} unguarded) | {} callbacks\n",
+        "Summary: {} contracts, {} interfaces, {} libraries, {} functions, {} mutable state vars | {} cross-calls | {} CEI hazards ({} unguarded, {} inter-procedural) | {} callbacks\n",
         s.total_contracts,
         s.total_interfaces,
         s.total_libraries,
@@ -4009,6 +5866,7 @@ pub fn render_cross_contract_md(rep: &CrossContractReport) -> String {
         s.total_cross_calls,
         s.total_cei_hazards,
         s.unguarded_cei_hazards,
+        s.inter_procedural_cei_hazards,
         s.total_callbacks
     ));
 
@@ -4020,13 +5878,36 @@ pub fn render_cross_contract_md(rep: &CrossContractReport) -> String {
             } else {
                 "HIGH/UNGUARDED"
             };
+            let scope = if h.inter_procedural {
+                " [inter-proc]"
+            } else {
+                ""
+            };
+            let int_loc = if !h.interaction_file.is_empty() && h.interaction_file != h.file {
+                format!("{}:L{}", h.interaction_file, h.interaction_line)
+            } else {
+                format!("{}:L{}", h.file, h.interaction_line)
+            };
+            let wr_loc =
+                if !h.state_write_file.is_empty() && h.state_write_file != h.interaction_file {
+                    format!("{}:L{}", h.state_write_file, h.state_write_line)
+                } else {
+                    format!("L{}", h.state_write_line)
+                };
+            let guard_note = if !h.guard_modifiers.is_empty() {
+                format!(" (guard: `{}`)", h.guard_modifiers.join(", "))
+            } else {
+                String::new()
+            };
+            let witness_note = if h.inter_procedural && !h.witness_path.is_empty() {
+                format!(" | witness: `{}`", h.witness_path)
+            } else {
+                String::new()
+            };
             out.push_str(&format!(
-                "- [{tag}] `{}.{}` ({}:L{} -> L{}) writes `{}` after `{}`\n",
+                "- [{tag}]{scope} `{}.{}` ({int_loc} -> {wr_loc}) writes `{}` after `{}`{guard_note}{witness_note}\n",
                 h.contract,
                 h.fn_name,
-                h.file,
-                h.interaction_line,
-                h.state_write_line,
                 h.state_var,
                 h.interaction_expr
             ));
@@ -4837,5 +6718,364 @@ contract Widget is Item {
             "--json".to_string(),
         ]);
         assert_eq!(rc, 1);
+    }
+
+    #[test]
+    fn solidity_inter_procedural_cei_across_internal_inherited_overloaded_and_library_storage() {
+        let dir = make_tmp_dir("sol_interproc_cei");
+        fs::write(
+            dir.join("DeFiVault.sol"),
+            r#"// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+interface IERC20View {
+    function balanceOf(address who) external view returns (uint256);
+    function transfer(address to, uint256 amt) external returns (bool);
+}
+
+library AccountLib {
+    struct Account {
+        uint256 shares;
+    }
+
+    function debit(Account storage self, uint256 s) internal {
+        self.shares -= s;
+    }
+}
+
+abstract contract BaseVault {
+    uint256 private _unlocked = 1;
+    mapping(address => uint256) public balances;
+    uint256 public totalAssets;
+
+    modifier nonReentrant() {
+        _;
+    }
+
+    modifier customMutex() {
+        require(_unlocked == 1, "LOCKED");
+        _unlocked = 0;
+        _;
+        _unlocked = 1;
+    }
+
+    function _payoutETH(address to, uint256 amt) internal virtual {
+        // 中文与 Emoji UTF-8 安全检查 🚀🔒
+        (bool ok, ) = to.call{value: amt}("");
+        require(ok, "eth_fail");
+    }
+
+    function _burnBalance(address user, uint256 amt) internal virtual {
+        balances[user] -= amt;
+    }
+}
+
+contract DeFiVault is BaseVault {
+    using AccountLib for AccountLib.Account;
+    mapping(address => AccountLib.Account) public accounts;
+    IERC20View public asset;
+    uint256 public lastSnapshot;
+
+    function _syncAccounting(uint256 amt) private {
+        totalAssets -= amt;
+    }
+
+    // 1. Helper ext-call -> helper state-write + parent state-write (UNGUARDED INTER-PROC)
+    function withdrawSplit(uint256 amt) external {
+        _payoutETH(msg.sender, amt);
+        _syncAccounting(amt);
+        balances[msg.sender] -= amt;
+    }
+
+    // 2. Arity-overloaded entrypoint -> parent ext-call -> super._burnBalance (UNGUARDED INTER-PROC)
+    function redeem(uint256 amt) external {
+        redeem(amt, msg.sender);
+    }
+
+    function redeem(uint256 amt, address receiver) public {
+        (bool ok, ) = receiver.call{value: amt}("");
+        require(ok);
+        super._burnBalance(msg.sender, amt);
+    }
+
+    // 3. Library `storage` parameter mutation after external call (UNGUARDED INTER-PROC)
+    function exitAccount(uint256 s) external {
+        asset.transfer(msg.sender, s);
+        accounts[msg.sender].debit(s);
+    }
+
+    // 4. Internal helper wrapped ONLY by `nonReentrant` external entrypoint -> MUST be GUARDED (0 unguarded FP on helper!)
+    function _internalCore(address to, uint256 amt) internal {
+        (bool ok, ) = to.call{value: amt}("");
+        require(ok);
+        balances[to] -= amt;
+    }
+
+    function guardedWithdraw(uint256 amt) external nonReentrant {
+        _internalCore(msg.sender, amt);
+    }
+
+    // 5. Custom AST mutex modifier (`write -> _; -> write`) -> MUST be recognized as GUARDED
+    function customGuardedWithdraw(uint256 amt) external customMutex {
+        _payoutETH(msg.sender, amt);
+        balances[msg.sender] -= amt;
+    }
+
+    // 6. Read-only `external view` STATICCALL (`balanceOf`) before state write -> ZERO false CEI
+    function syncSnapshot() external {
+        uint256 b = asset.balanceOf(address(this));
+        lastSnapshot = b;
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        let rep = analyze_cross_contract(&dir, None, None, 4);
+
+        // 1. `withdrawSplit` catches both `totalAssets` (via `_syncAccounting`) and `balances` (after `BaseVault._payoutETH`)
+        let split_tot = rep
+            .cei_hazards
+            .iter()
+            .find(|h| h.fn_name == "withdrawSplit" && h.state_var == "totalAssets")
+            .expect("missing inter-procedural CEI on totalAssets");
+        assert!(!split_tot.reentrancy_guarded);
+        assert!(split_tot.inter_procedural);
+        assert!(
+            split_tot.witness_path.contains("BaseVault._payoutETH")
+                && split_tot.witness_path.contains("_syncAccounting"),
+            "unexpected witness_path: {}",
+            split_tot.witness_path
+        );
+
+        // 2. Overloaded `redeem(uint256)` -> `redeem(uint256, address)` -> `BaseVault._burnBalance`
+        let redeem_1 = rep
+            .cei_hazards
+            .iter()
+            .find(|h| h.fn_name == "redeem" && h.inter_procedural && !h.reentrancy_guarded)
+            .expect("missing overloaded redeem inter-procedural CEI");
+        assert_eq!(redeem_1.state_var, "balances");
+        assert!(
+            redeem_1.witness_path.contains("BaseVault._burnBalance"),
+            "expected inherited helper in witness: {}",
+            redeem_1.witness_path
+        );
+
+        // 3. `exitAccount` library `storage` struct mutation
+        let lib_h = rep
+            .cei_hazards
+            .iter()
+            .find(|h| h.fn_name == "exitAccount" && h.state_var == "accounts")
+            .expect("missing library storage-param inter-procedural CEI");
+        assert!(lib_h.inter_procedural);
+        assert!(!lib_h.reentrancy_guarded);
+        assert!(lib_h.witness_path.contains("AccountLib.debit"));
+
+        // 4. `_internalCore` must NOT appear as a false unguarded standalone hazard, and `guardedWithdraw` must be guarded
+        assert!(
+            !rep.cei_hazards.iter().any(|h| h.fn_name == "_internalCore"),
+            "called internal helper must not emit duplicate false-unguarded CEI"
+        );
+        let gw = rep
+            .cei_hazards
+            .iter()
+            .find(|h| h.fn_name == "guardedWithdraw")
+            .expect("expected guarded entry on guardedWithdraw");
+        assert!(gw.reentrancy_guarded);
+        assert_eq!(gw.severity, "guarded");
+        assert!(gw.guard_modifiers.iter().any(|m| m == "nonReentrant"));
+
+        // 5. Custom AST mutex modifier recognized automatically
+        let cgw = rep
+            .cei_hazards
+            .iter()
+            .find(|h| h.fn_name == "customGuardedWithdraw")
+            .expect("expected guarded entry on customGuardedWithdraw");
+        assert!(cgw.reentrancy_guarded);
+        assert_eq!(cgw.severity, "guarded");
+        assert!(cgw.guard_modifiers.iter().any(|m| m == "customMutex"));
+
+        // 6. `syncSnapshot` (`external view` STATICCALL) must produce ZERO CEI hazards
+        assert!(
+            !rep.cei_hazards.iter().any(|h| h.fn_name == "syncSnapshot"),
+            "external view STATICCALL must not trigger CEI"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn solidity_and_vyper_interproc_cycle_safety_branch_exclusivity_and_vyper_internal() {
+        let dir = make_tmp_dir("interproc_cycle_vyper");
+        fs::write(
+            dir.join("CycleAndBranch.sol"),
+            r#"pragma solidity ^0.8.20;
+contract CycleAndBranch {
+    uint256 public counter;
+
+    function _ping(address a) internal {
+        _pong(a);
+    }
+    function _pong(address a) internal {
+        _ping(a);
+        (bool ok, ) = a.call("");
+        require(ok);
+    }
+
+    function _doCall(address a) internal {
+        (bool ok, ) = a.call("");
+        require(ok);
+    }
+    function _doWrite() internal {
+        counter += 1;
+    }
+
+    function exclusiveBranches(bool mode, address a) external {
+        if (mode) {
+            _doCall(a);
+        } else {
+            _doWrite();
+        }
+    }
+
+    function cyclicThenWrite(address a) external {
+        _ping(a);
+        _doWrite();
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            dir.join("VyPool.vy"),
+            r#"# @version ^0.4.0
+shares: public(HashMap[address, uint256])
+
+@internal
+def _push_eth(to: address, amt: uint256):
+    # UTF-8 注释测试 🚀
+    raw_call(to, b"", value=amt)
+
+@internal
+def _burn_shares(u: address, amt: uint256):
+    self.shares[u] -= amt
+
+@external
+def exit_unsafe(amt: uint256):
+    self._push_eth(msg.sender, amt)
+    self._burn_shares(msg.sender, amt)
+
+@external
+@nonreentrant
+def exit_safe(amt: uint256):
+    self._push_eth(msg.sender, amt)
+    self._burn_shares(msg.sender, amt)
+"#,
+        )
+        .unwrap();
+
+        let rep = analyze_cross_contract(&dir, None, None, 4);
+        assert!(
+            !rep.cei_hazards
+                .iter()
+                .any(|h| h.fn_name == "exclusiveBranches"),
+            "if/else mutually exclusive helpers must not emit false CEI"
+        );
+        let cyc = rep
+            .cei_hazards
+            .iter()
+            .find(|h| h.fn_name == "cyclicThenWrite")
+            .expect("cycle-safe helper should still trace reachable interaction -> write");
+        assert!(cyc.inter_procedural && !cyc.reentrancy_guarded);
+
+        let vy_unsafe = rep
+            .cei_hazards
+            .iter()
+            .find(|h| h.contract == "VyPool" && h.fn_name == "exit_unsafe")
+            .expect("missing Vyper inter-procedural CEI on exit_unsafe");
+        assert!(vy_unsafe.inter_procedural);
+        assert!(!vy_unsafe.reentrancy_guarded);
+        assert!(
+            vy_unsafe.witness_path.contains("_push_eth")
+                && vy_unsafe.witness_path.contains("_burn_shares"),
+            "unexpected Vyper witness: {}",
+            vy_unsafe.witness_path
+        );
+
+        let vy_safe = rep
+            .cei_hazards
+            .iter()
+            .find(|h| h.contract == "VyPool" && h.fn_name == "exit_safe")
+            .expect("missing Vyper guarded entry on exit_safe");
+        assert!(vy_safe.reentrancy_guarded);
+        assert_eq!(vy_safe.severity, "guarded");
+        assert!(
+            !rep.cei_hazards
+                .iter()
+                .any(|h| h.fn_name == "_push_eth" || h.fn_name == "_burn_shares"),
+            "called Vyper @internal helpers must not emit duplicate unguarded CEI"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_c3_diamond_linearization_and_overload_step_bound() {
+        // Diamond: contract D is B, C; B is A; C is A -> Solidity C3 order must be [D, C, B, A]
+        // (unlike naive rightmost DFS pre-order which yields [D, C, A, B]!)
+        let mut bases: HashMap<String, Vec<String>> = HashMap::new();
+        bases.insert("A".to_string(), vec![]);
+        bases.insert("B".to_string(), vec!["A".to_string()]);
+        bases.insert("C".to_string(), vec!["A".to_string()]);
+        bases.insert("D".to_string(), vec!["B".to_string(), "C".to_string()]);
+        let lin = compute_linearized_hierarchy(&bases);
+        assert_eq!(
+            lin.get("D").map(Vec::as_slice),
+            Some(
+                [
+                    "D".to_string(),
+                    "C".to_string(),
+                    "B".to_string(),
+                    "A".to_string()
+                ]
+                .as_slice()
+            )
+        );
+
+        // Multi-overload mismatch must return None instead of silently binding wrong arity
+        let fns = vec![
+            SolFnSummary {
+                fn_id: 0,
+                contract_name: "Lib".to_string(),
+                contract_kind: "library".to_string(),
+                fn_name: "update".to_string(),
+                file: "Lib.sol".to_string(),
+                visibility: "internal".to_string(),
+                mutability: String::new(),
+                param_count: 1,
+                has_reentrancy_guard: false,
+                guard_modifiers: vec![],
+                using_libs: vec![],
+                events: vec![],
+            },
+            SolFnSummary {
+                fn_id: 1,
+                contract_name: "Lib".to_string(),
+                contract_kind: "library".to_string(),
+                fn_name: "update".to_string(),
+                file: "Lib.sol".to_string(),
+                visibility: "internal".to_string(),
+                mutability: String::new(),
+                param_count: 3,
+                has_reentrancy_guard: false,
+                guard_modifiers: vec![],
+                using_libs: vec![],
+                events: vec![],
+            },
+        ];
+        assert_eq!(pick_best_overload(&[0, 1], &fns, 2, Some("Lib")), None);
+        assert_eq!(pick_best_overload(&[0, 1], &fns, 3, Some("Lib")), Some(1));
+        assert_eq!(pick_best_overload(&[0], &fns, 2, Some("Lib")), Some(0));
     }
 }

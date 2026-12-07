@@ -9,7 +9,8 @@ use std::time::Instant;
 use tree_sitter::{Node, Parser};
 
 pub use crate::cross_contract::{
-    analyze_cross_contract, render_cross_contract_md, CrossContractReport,
+    analyze_cross_contract, render_cross_contract_md, CeiHazard, CrossContractReport,
+    CrossContractSummary,
 };
 
 const SKIP_DIRS: &[&str] = &[

@@ -21,9 +21,15 @@ const MODEL_FAMILIES: [&str; 7] = [
 #[derive(Parser, Debug)]
 #[command(
     name = "audit",
-    about = "Local zero-cloud telemetry auditor across Codex, Pi, Antigravity, Claude, Grok & Gemini CLI (strictly anonymized process friction only)"
+    about = "Local zero-cloud telemetry auditor across Codex, Pi, Antigravity, Claude, Grok & Gemini CLI (strictly anonymized process friction only), plus optional --cross-contract DeFi callgraph & inter-procedural CEI audit"
 )]
 struct AuditCli {
+    /// Optional target directory or contract file when `--cross-contract` is set (default: `.`)
+    #[arg(default_value = "")]
+    target: String,
+    /// Optional explicit workspace path for `--cross-contract`
+    #[arg(long, default_value = "")]
+    path: String,
     #[arg(long, default_value = "")]
     home: String,
     #[arg(long, default_value_t = 50)]
@@ -36,6 +42,21 @@ struct AuditCli {
     /// Bypass the memoized transcript cursor cache (`audit-cache.json`) and force a full cold rescan
     #[arg(long)]
     no_cache: bool,
+    /// Run zero-dependency cross-contract callgraph & inter-procedural CEI reentrancy audit (Solidity/Vyper/Move/Anchor)
+    #[arg(long)]
+    cross_contract: bool,
+    /// Optional contract/module/program filter when `--cross-contract` is set
+    #[arg(long, default_value = "")]
+    contract: String,
+    /// Optional function/method symbol filter when `--cross-contract` is set
+    #[arg(long, default_value = "")]
+    symbol: String,
+    /// Subgraph traversal depth when `--cross-contract` is filtered by `--contract`/`--symbol` (default: 4)
+    #[arg(short = 'd', long, default_value_t = 4)]
+    depth: usize,
+    /// Only emit unguarded high-severity CEI findings in `--cross-contract` mode
+    #[arg(long)]
+    unguarded_only: bool,
     #[arg(long)]
     json: bool,
 }
@@ -1749,6 +1770,280 @@ pub fn audit_home_ex(
     out
 }
 
+pub fn audit_cross_contract(
+    root: &Path,
+    symbol_filter: Option<&str>,
+    contract_filter: Option<&str>,
+    depth: usize,
+    unguarded_only: bool,
+) -> Value {
+    let rep = ap_atlas::cross_contract::analyze_cross_contract(
+        root,
+        symbol_filter,
+        contract_filter,
+        depth,
+    );
+
+    let mut ranked_hazards: Vec<&ap_atlas::cross_contract::CeiHazard> = rep
+        .cei_hazards
+        .iter()
+        .filter(|h| !unguarded_only || !h.reentrancy_guarded)
+        .collect();
+
+    // Audit priority: (1) unguarded inter-procedural CEI, (2) unguarded intra-procedural CEI, (3) guarded CEI
+    ranked_hazards.sort_by(|a, b| {
+        a.reentrancy_guarded
+            .cmp(&b.reentrancy_guarded)
+            .then(b.inter_procedural.cmp(&a.inter_procedural))
+            .then(a.file.cmp(&b.file))
+            .then(a.interaction_line.cmp(&b.interaction_line))
+            .then(a.state_write_line.cmp(&b.state_write_line))
+            .then(a.contract.cmp(&b.contract))
+            .then(a.fn_name.cmp(&b.fn_name))
+            .then(a.state_var.cmp(&b.state_var))
+            .then(a.interaction_expr.cmp(&b.interaction_expr))
+    });
+
+    let findings: Vec<Value> = ranked_hazards
+        .iter()
+        .enumerate()
+        .map(|(idx, h)| {
+            let int_file = if h.interaction_file.is_empty() {
+                h.file.as_str()
+            } else {
+                h.interaction_file.as_str()
+            };
+            let wr_file = if h.state_write_file.is_empty() {
+                h.file.as_str()
+            } else {
+                h.state_write_file.as_str()
+            };
+            json!({
+                "id": format!("CEI-{:03}", idx + 1),
+                "rank": idx + 1,
+                "kind": if h.inter_procedural {
+                    "inter_procedural_cei"
+                } else {
+                    "intra_procedural_cei"
+                },
+                "severity": h.severity,
+                "reentrancy_guarded": h.reentrancy_guarded,
+                "guard_modifiers": h.guard_modifiers,
+                "inter_procedural": h.inter_procedural,
+                "ecosystem": h.ecosystem,
+                "contract": h.contract,
+                "fn": h.fn_name,
+                "file": h.file,
+                "interaction_file": int_file,
+                "interaction_line": h.interaction_line,
+                "interaction_expr": h.interaction_expr,
+                "state_write_file": wr_file,
+                "state_write_line": h.state_write_line,
+                "state_var": h.state_var,
+                "interaction_chain": h.interaction_chain,
+                "state_write_chain": h.state_write_chain,
+                "witness_path": h.witness_path,
+            })
+        })
+        .collect();
+
+    let unguarded_callbacks: Vec<Value> = rep
+        .callbacks
+        .iter()
+        .filter(|cb| !cb.has_reentrancy_guard)
+        .map(|cb| {
+            json!({
+                "contract": cb.contract,
+                "fn": cb.fn_name,
+                "kind": cb.kind,
+                "file": cb.file,
+                "line": cb.line,
+                "reentrancy_guarded": false,
+            })
+        })
+        .collect();
+
+    let top_shared_storage: Vec<Value> = rep
+        .shared_storage
+        .iter()
+        .filter(|s| !s.writers.is_empty() && (s.writers.len() + s.readers.len() >= 2))
+        .take(15)
+        .map(|s| {
+            json!({
+                "contract": s.contract,
+                "state_var": s.state_var,
+                "var_type": s.var_type,
+                "file": s.file,
+                "line": s.line,
+                "writers": s.writers,
+                "readers": s.readers,
+            })
+        })
+        .collect();
+
+    let s = &rep.summary;
+    json!({
+        "ok": true,
+        "mode": "cross_contract",
+        "root": rep.root,
+        "elapsed_ms": rep.elapsed_ms,
+        "scanned_files": rep.scanned_files,
+        "smart_contracts_detected": !rep.ecosystems.is_empty(),
+        "ecosystems": rep.ecosystems,
+        "filter_contract": rep.filter_contract,
+        "filter_symbol": rep.filter_symbol,
+        "depth": rep.depth,
+        "unguarded_only": unguarded_only,
+        "summary": {
+            "total_contracts": s.total_contracts,
+            "total_interfaces": s.total_interfaces,
+            "total_libraries": s.total_libraries,
+            "total_functions": s.total_functions,
+            "total_state_vars": s.total_state_vars,
+            "total_cross_calls": s.total_cross_calls,
+            "total_cei_hazards": s.total_cei_hazards,
+            "unguarded_cei_hazards": s.unguarded_cei_hazards,
+            "guarded_cei_hazards": s.guarded_cei_hazards,
+            "inter_procedural_cei_hazards": s.inter_procedural_cei_hazards,
+            "unguarded_inter_procedural_cei_hazards": s.unguarded_inter_procedural_cei_hazards,
+            "total_callbacks": s.total_callbacks,
+            "unguarded_callbacks": unguarded_callbacks.len(),
+            "total_shared_storage": s.total_shared_storage,
+            "emitted_findings": findings.len(),
+        },
+        "findings": findings,
+        "unguarded_callbacks": unguarded_callbacks,
+        "interface_impls": rep.interface_impls,
+        "top_shared_storage": top_shared_storage,
+    })
+}
+
+pub fn render_cross_contract_audit_md(report: &Value) -> String {
+    let mut out = String::new();
+    let root = report["root"].as_str().unwrap_or(".");
+    let ms = report["elapsed_ms"].as_f64().unwrap_or(0.0);
+    let scanned = report["scanned_files"].as_u64().unwrap_or(0);
+    let ecos: Vec<&str> = report["ecosystems"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let eco_str = if ecos.is_empty() {
+        "none".to_string()
+    } else {
+        ecos.join(", ")
+    };
+
+    out.push_str(&format!(
+        "# Cross-Contract & Inter-Procedural CEI Audit `{root}` ({eco_str} | {scanned} files | {ms:.1}ms)\n"
+    ));
+
+    if !report["smart_contracts_detected"]
+        .as_bool()
+        .unwrap_or(false)
+    {
+        out.push_str(
+            "No smart-contract modules detected (.sol / .vy / .move / Anchor .rs) — 0 CEI findings.\n",
+        );
+        return out;
+    }
+
+    let s = &report["summary"];
+    out.push_str(&format!(
+        "Summary: {} contracts, {} interfaces, {} libraries, {} functions, {} mutable state vars | {} cross-calls | {} CEI hazards ({} unguarded, {} inter-procedural, {} unguarded inter-procedural) | {} callbacks ({} unguarded)\n",
+        s["total_contracts"].as_u64().unwrap_or(0),
+        s["total_interfaces"].as_u64().unwrap_or(0),
+        s["total_libraries"].as_u64().unwrap_or(0),
+        s["total_functions"].as_u64().unwrap_or(0),
+        s["total_state_vars"].as_u64().unwrap_or(0),
+        s["total_cross_calls"].as_u64().unwrap_or(0),
+        s["total_cei_hazards"].as_u64().unwrap_or(0),
+        s["unguarded_cei_hazards"].as_u64().unwrap_or(0),
+        s["inter_procedural_cei_hazards"].as_u64().unwrap_or(0),
+        s["unguarded_inter_procedural_cei_hazards"]
+            .as_u64()
+            .unwrap_or(0),
+        s["total_callbacks"].as_u64().unwrap_or(0),
+        s["unguarded_callbacks"].as_u64().unwrap_or(0),
+    ));
+
+    if let Some(findings) = report["findings"].as_array() {
+        if findings.is_empty() {
+            out.push_str("\n## Prioritized CEI Reentrancy Findings\n- Zero matching CEI reentrancy findings.\n");
+        } else {
+            out.push_str("\n## Prioritized CEI Reentrancy Findings\n");
+            for f in findings.iter().take(50) {
+                let id = f["id"].as_str().unwrap_or("CEI");
+                let guarded = f["reentrancy_guarded"].as_bool().unwrap_or(false);
+                let inter = f["inter_procedural"].as_bool().unwrap_or(false);
+                let badge = match (guarded, inter) {
+                    (false, true) => "HIGH/UNGUARDED · INTER-PROC",
+                    (false, false) => "HIGH/UNGUARDED · INTRA-PROC",
+                    (true, true) => "GUARDED · INTER-PROC",
+                    (true, false) => "GUARDED · INTRA-PROC",
+                };
+                let guard_str = f["guard_modifiers"]
+                    .as_array()
+                    .filter(|a| !a.is_empty())
+                    .map(|a| {
+                        let mods: Vec<&str> = a.iter().filter_map(Value::as_str).collect();
+                        format!(" [guard: `{}`]", mods.join(", "))
+                    })
+                    .unwrap_or_default();
+                let base_file = f["file"].as_str().unwrap_or("");
+                let int_file = f["interaction_file"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(base_file);
+                let wr_file = f["state_write_file"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(base_file);
+                out.push_str(&format!(
+                    "- **[{id}] [{badge}]** `{}.{}` (`{}`){guard_str}\n  - Witness: `{}`\n  - External call (`{}:L{}`): `{}` -> Post-call write (`{}:L{}`): `{}`\n",
+                    f["contract"].as_str().unwrap_or(""),
+                    f["fn"].as_str().unwrap_or(""),
+                    base_file,
+                    f["witness_path"].as_str().unwrap_or(""),
+                    int_file,
+                    f["interaction_line"].as_u64().unwrap_or(0),
+                    f["interaction_expr"].as_str().unwrap_or(""),
+                    wr_file,
+                    f["state_write_line"].as_u64().unwrap_or(0),
+                    f["state_var"].as_str().unwrap_or(""),
+                ));
+            }
+            if findings.len() > 50 {
+                out.push_str(&format!(
+                    "... +{} more CEI findings (pass `--json` for full list)\n",
+                    findings.len() - 50
+                ));
+            }
+        }
+    }
+
+    if let Some(cbs) = report["unguarded_callbacks"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+    {
+        out.push_str("\n## Unguarded Callback & Hook Entrypoints\n");
+        for cb in cbs.iter().take(20) {
+            out.push_str(&format!(
+                "- `{}.{}` ({}) @ {}:{}\n",
+                cb["contract"].as_str().unwrap_or(""),
+                cb["fn"].as_str().unwrap_or(""),
+                cb["kind"].as_str().unwrap_or(""),
+                cb["file"].as_str().unwrap_or(""),
+                cb["line"].as_u64().unwrap_or(0),
+            ));
+        }
+        if cbs.len() > 20 {
+            out.push_str(&format!("... +{} more callbacks\n", cbs.len() - 20));
+        }
+    }
+
+    out
+}
+
 pub fn run_cli(args: &[String]) -> i32 {
     let cli = match AuditCli::try_parse_from(args) {
         Ok(c) => c,
@@ -1758,6 +2053,54 @@ pub fn run_cli(args: &[String]) -> i32 {
             return code;
         }
     };
+
+    if !cli.cross_contract && (!cli.target.trim().is_empty() || !cli.path.trim().is_empty()) {
+        let msg = "[audit] unexpected target path without `--cross-contract` (pass `--cross-contract <path>` for smart-contract CEI audit, or `--home <dir>` for session telemetry)";
+        if cli.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({ "ok": false, "error": msg }))
+                    .unwrap_or_default()
+            );
+        } else {
+            eprintln!("{msg}");
+        }
+        return 2;
+    }
+
+    if cli.cross_contract {
+        let root_str = if !cli.path.trim().is_empty() {
+            cli.path.trim()
+        } else if !cli.target.trim().is_empty() {
+            cli.target.trim()
+        } else {
+            "."
+        };
+        let root_p = Path::new(root_str);
+        if !root_p.exists() {
+            let msg = format!("[audit] path not found: {root_str}");
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "ok": false, "error": msg }))
+                        .unwrap_or_default()
+                );
+            } else {
+                eprintln!("{msg}");
+            }
+            return 1;
+        }
+        let sym_opt = (!cli.symbol.trim().is_empty()).then_some(cli.symbol.trim());
+        let con_opt = (!cli.contract.trim().is_empty()).then_some(cli.contract.trim());
+        let rep = audit_cross_contract(root_p, sym_opt, con_opt, cli.depth, cli.unguarded_only);
+        if cli.json {
+            println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+        } else {
+            print!("{}", render_cross_contract_audit_md(&rep));
+        }
+        return 0;
+    }
+
     let explicit_home = !cli.home.trim().is_empty();
     let home = if !explicit_home {
         default_home_dir()
@@ -2284,5 +2627,116 @@ mod tests {
         assert_eq!(warm_again["cache_misses"], 0);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn audit_cross_contract_prioritizes_inter_procedural_cei_and_zero_fp_on_plain_repos() {
+        let plain_dir = std::env::temp_dir().join(format!("ap_audit_plain_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&plain_dir);
+        fs::create_dir_all(&plain_dir).unwrap();
+        fs::write(
+            plain_dir.join("app.rs"),
+            "pub fn compute(x: u64) -> u64 { x + 1 }\n",
+        )
+        .unwrap();
+        let plain_rep = audit_cross_contract(&plain_dir, None, None, 4, false);
+        assert_eq!(plain_rep["smart_contracts_detected"], false);
+        assert_eq!(plain_rep["findings"].as_array().unwrap().len(), 0);
+        let _ = fs::remove_dir_all(&plain_dir);
+
+        let defi_dir =
+            std::env::temp_dir().join(format!("ap_audit_xcontract_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&defi_dir);
+        fs::create_dir_all(&defi_dir).unwrap();
+        fs::write(
+            defi_dir.join("Pool.sol"),
+            r#"pragma solidity ^0.8.20;
+contract Pool {
+    mapping(address => uint256) public shares;
+    uint256 public reserves;
+    modifier nonReentrant() { _; }
+
+    function _sendOut(address to, uint256 a) internal {
+        (bool ok, ) = to.call{value: a}("");
+        require(ok);
+    }
+    function _debit(address u, uint256 a) internal {
+        shares[u] -= a;
+    }
+
+    function intraUnsafe(uint256 a) external {
+        (bool ok, ) = msg.sender.call{value: a}("");
+        require(ok);
+        reserves -= a;
+    }
+
+    function interUnsafe(uint256 a) external {
+        _sendOut(msg.sender, a);
+        _debit(msg.sender, a);
+    }
+
+    function interGuarded(uint256 a) external nonReentrant {
+        _sendOut(msg.sender, a);
+        _debit(msg.sender, a);
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        let rep = audit_cross_contract(&defi_dir, None, None, 4, false);
+        assert_eq!(rep["smart_contracts_detected"], true);
+        let findings = rep["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 3);
+        // Priority 1: unguarded inter-procedural (`interUnsafe`)
+        assert_eq!(findings[0]["fn"], "interUnsafe");
+        assert_eq!(findings[0]["inter_procedural"], true);
+        assert_eq!(findings[0]["reentrancy_guarded"], false);
+        // Priority 2: unguarded intra-procedural (`intraUnsafe`)
+        assert_eq!(findings[1]["fn"], "intraUnsafe");
+        assert_eq!(findings[1]["inter_procedural"], false);
+        assert_eq!(findings[1]["reentrancy_guarded"], false);
+        // Priority 3: guarded (`interGuarded`)
+        assert_eq!(findings[2]["fn"], "interGuarded");
+        assert_eq!(findings[2]["reentrancy_guarded"], true);
+        assert_eq!(findings[2]["severity"], "guarded");
+
+        // `--unguarded-only` omits guarded findings
+        let unguarded_rep = audit_cross_contract(&defi_dir, None, None, 4, true);
+        assert_eq!(unguarded_rep["findings"].as_array().unwrap().len(), 2);
+
+        let md = render_cross_contract_audit_md(&rep);
+        assert!(md.contains("HIGH/UNGUARDED · INTER-PROC"));
+        assert!(md.contains("_sendOut"));
+        assert!(md.contains("_debit"));
+
+        // CLI integration checks
+        assert_eq!(
+            run_cli(&[
+                "audit".to_string(),
+                "--cross-contract".to_string(),
+                defi_dir.to_string_lossy().into_owned(),
+                "--unguarded-only".to_string(),
+                "--json".to_string(),
+            ]),
+            0
+        );
+        assert_eq!(
+            run_cli(&["audit".to_string(), defi_dir.to_string_lossy().into_owned(),]),
+            2
+        );
+        assert_eq!(
+            run_cli(&[
+                "audit".to_string(),
+                "--cross-contract".to_string(),
+                defi_dir
+                    .join("missing_subdir_xyz")
+                    .to_string_lossy()
+                    .into_owned(),
+            ]),
+            1
+        );
+
+        let _ = fs::remove_dir_all(&defi_dir);
     }
 }
