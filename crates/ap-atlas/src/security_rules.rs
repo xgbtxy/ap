@@ -290,7 +290,9 @@ fn builtin_spec(id: &str) -> &'static BuiltinSpec {
 }
 
 pub fn ensure_no_symlink_traversal(path: &Path) -> Result<(), String> {
+    let is_abs = path.is_absolute();
     let mut acc = std::path::PathBuf::new();
+    let mut normal_depth = 0usize;
     for comp in path.components() {
         acc.push(comp);
         if matches!(
@@ -298,6 +300,19 @@ pub fn ensure_no_symlink_traversal(path: &Path) -> Result<(), String> {
             std::path::Component::Prefix(_) | std::path::Component::RootDir
         ) {
             continue;
+        }
+        if matches!(comp, std::path::Component::Normal(_)) {
+            normal_depth += 1;
+            // Allow OS-managed top-level system mount symlinks on Unix/macOS (e.g. `/var -> /private/var`, `/tmp -> /private/tmp`).
+            if is_abs
+                && normal_depth == 1
+                && matches!(
+                    comp.as_os_str().to_str(),
+                    Some("var" | "tmp" | "etc" | "bin" | "sbin" | "lib" | "lib64")
+                )
+            {
+                continue;
+            }
         }
         if let Ok(sm) = fs::symlink_metadata(&acc) {
             if sm.file_type().is_symlink() {
