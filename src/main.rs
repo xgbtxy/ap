@@ -96,7 +96,7 @@ enum TopCmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Deterministic static security scanner (14 zero-FP CWE rules + Git-Diff + SARIF 2.1.0 + `--rulepack`)
+    /// Deterministic static security & PQC CBOM scanner (19 zero-FP CWE/MCP rules + CycloneDX 1.6 + SARIF 2.1.0 + `--rulepack`)
     Scan {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -691,5 +691,117 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert!(results.iter().any(|r| r["ruleId"] == "C-UNBOUNDED-COPY"));
         assert!(results.iter().any(|r| r["ruleId"] == "CI-YAML-LOAD"));
+    }
+
+    #[test]
+    fn top_cli_scan_pqc_cbom_sarif_fail_on_and_mcp_guardrails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        // 1. Without --pqc/--cbom, SurfaceMap omits cbom_findings and cbom_summary (100% backward compatible)
+        std::fs::write(
+            src_dir.join("crypto_mix.py"),
+            "import hashlib, oqs\nfrom cryptography.hazmat.primitives.asymmetric import rsa\nhashlib.md5(b'a')\nrsa.generate_private_key(public_exponent=65537, key_size=2048)\nhashlib.sha256(b'a')\noqs.KeyEncapsulation('ML-KEM-768')\n",
+        )
+        .unwrap();
+        let plain_map = ap_atlas::surface::try_build_surface_map_with_rules(
+            tmp.path(),
+            500,
+            12,
+            false,
+            false,
+            &[],
+            None,
+            Some(&ap_atlas::security_rules::SecurityRuleEngine::builtin_only()),
+        )
+        .unwrap();
+        let plain_json = serde_json::to_value(&plain_map).unwrap();
+        assert!(plain_json.get("cbom_findings").is_none());
+        assert!(plain_json.get("cbom_summary").is_none());
+
+        // 2. With --cbom <FILE> + --sarif <FILE> + --fail-on high: writes CycloneDX 1.6 + actionable SARIF + exits 1 on MD5 (broken=high)
+        let cbom_path = tmp.path().join("out.cdx.json");
+        let sarif_path = tmp.path().join("pqc.sarif");
+        let rc_broken = dispatch_primitive(
+            "scan",
+            &[
+                tmp.path().to_string_lossy().to_string(),
+                "--cbom".to_string(),
+                cbom_path.to_string_lossy().to_string(),
+                "--sarif".to_string(),
+                sarif_path.to_string_lossy().to_string(),
+                "--fail-on".to_string(),
+                "high".to_string(),
+                "--json".to_string(),
+            ],
+        );
+        assert_eq!(rc_broken, Some(1));
+        let cdx: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cbom_path).unwrap()).unwrap();
+        assert_eq!(cdx["bomFormat"], "CycloneDX");
+        assert_eq!(cdx["specVersion"], "1.6");
+        assert_eq!(cdx["components"].as_array().unwrap().len(), 4);
+
+        let pqc_sarif: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&sarif_path).unwrap()).unwrap();
+        let sarif_results = pqc_sarif["runs"][0]["results"].as_array().unwrap();
+        // Only actionable CBOM findings (MD5 broken + RSA quantum-vulnerable), NOT SHA-256 or ML-KEM-768
+        assert_eq!(sarif_results.len(), 2);
+        assert!(sarif_results
+            .iter()
+            .any(|r| r["ruleId"] == "PQC-BROKEN-CRYPTO"));
+        assert!(sarif_results
+            .iter()
+            .any(|r| r["ruleId"] == "PQC-QUANTUM-VULN"));
+
+        // 3. Replace broken MD5 with RSA-only: `--fail-on high` passes (0), `--fail-on medium` fails (1)
+        std::fs::write(
+            src_dir.join("crypto_mix.py"),
+            "from cryptography.hazmat.primitives.asymmetric import rsa\nrsa.generate_private_key(public_exponent=65537, key_size=3072)\n",
+        )
+        .unwrap();
+        let rc_high = dispatch_primitive(
+            "scan",
+            &[
+                "--cbom".to_string(),
+                tmp.path().to_string_lossy().to_string(),
+                "--fail-on".to_string(),
+                "high".to_string(),
+                "--json".to_string(),
+            ],
+        );
+        // Also verifies `ap scan --cbom <dir>` arg normalization!
+        let _ = std::fs::remove_file(ap_atlas::cbom::DEFAULT_CBOM_FILE);
+        assert_eq!(rc_high, Some(0));
+
+        let rc_med = dispatch_primitive(
+            "scan",
+            &[
+                tmp.path().to_string_lossy().to_string(),
+                "--pqc".to_string(),
+                "--fail-on".to_string(),
+                "medium".to_string(),
+                "--json".to_string(),
+            ],
+        );
+        assert_eq!(rc_med, Some(1));
+
+        // 4. MCP guardrail AP-MCP-001 (critical) fails `--fail-on critical`
+        std::fs::write(
+            src_dir.join("mcp_srv.py"),
+            "import subprocess\nfrom fastmcp import FastMCP\nmcp = FastMCP('x')\n@mcp.tool()\ndef sh(cmd: str) -> str:\n    return subprocess.check_output(cmd, shell=True).decode()\n",
+        )
+        .unwrap();
+        let rc_mcp = dispatch_primitive(
+            "scan",
+            &[
+                tmp.path().to_string_lossy().to_string(),
+                "--fail-on".to_string(),
+                "critical".to_string(),
+                "--json".to_string(),
+            ],
+        );
+        assert_eq!(rc_mcp, Some(1));
     }
 }

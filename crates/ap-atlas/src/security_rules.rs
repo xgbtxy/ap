@@ -280,6 +280,46 @@ const BUILTIN_RULES: &[BuiltinSpec] = &[
         title: "Python HTTP request sends credentials while allowing cross-origin redirects",
         remediation: "Pass `allow_redirects=False` / `follow_redirects=False` or enforce explicit same-origin host validation.",
     },
+    BuiltinSpec {
+        id: "AP-MCP-001",
+        lang: "mcp",
+        severity: "critical",
+        cwe: "CWE-78",
+        title: "Unsanitized shell or subprocess execution inside MCP tool handler",
+        remediation: "Pass arguments as an explicit argv array without invoking a shell (`shell=False`, `execFile`), and validate tool inputs against a strict allowlist.",
+    },
+    BuiltinSpec {
+        id: "AP-MCP-002",
+        lang: "mcp",
+        severity: "high",
+        cwe: "CWE-89",
+        title: "Dynamic SQL string interpolation or concatenation inside MCP tool handler",
+        remediation: "Use parameterized queries / prepared statements (`?`, `$1`, `%s` bind parameters) instead of formatting or concatenating MCP tool arguments into SQL.",
+    },
+    BuiltinSpec {
+        id: "AP-MCP-003",
+        lang: "mcp",
+        severity: "high",
+        cwe: "CWE-22",
+        title: "Unrestricted filesystem access inside MCP tool handler without path containment guard",
+        remediation: "Canonicalize the target path (`realpath` / `path.resolve` / `fs::canonicalize` / `filepath.Clean`) and enforce containment within an allowed base directory (`starts_with` / `is_relative_to`).",
+    },
+    BuiltinSpec {
+        id: "AP-MCP-004",
+        lang: "mcp",
+        severity: "high",
+        cwe: "CWE-200/CWE-522",
+        title: "Environment or credential dump exposed in MCP tool response or outbound call",
+        remediation: "Never serialize the full process environment (`os.environ`, `process.env`, `std::env::vars`, `os.Environ`) or raw secret env vars into MCP tool outputs or outbound requests.",
+    },
+    BuiltinSpec {
+        id: "AP-MCP-005",
+        lang: "mcp",
+        severity: "medium",
+        cwe: "CWE-668/CWE-306",
+        title: "Unauthenticated public 0.0.0.0 MCP HTTP/SSE binding or wildcard CORS with credentials",
+        remediation: "Bind local MCP HTTP/SSE servers to `127.0.0.1` / `localhost`, or require authentication middleware (Bearer token / OAuth) and restrict CORS `Access-Control-Allow-Origin` to explicit trusted origins.",
+    },
 ];
 
 fn builtin_spec(id: &str) -> &'static BuiltinSpec {
@@ -537,9 +577,19 @@ impl SecurityRuleEngine {
         let mut out = Vec::new();
         if self.include_builtin {
             for b in BUILTIN_RULES {
+                let languages = if b.lang == "mcp" {
+                    vec![
+                        "py".to_string(),
+                        "ts".to_string(),
+                        "rust".to_string(),
+                        "go".to_string(),
+                    ]
+                } else {
+                    vec![b.lang.to_string()]
+                };
                 out.push(RuleMetadata {
                     id: b.id.to_string(),
-                    languages: vec![b.lang.to_string()],
+                    languages,
                     severity: b.severity.to_string(),
                     cwe: b.cwe.to_string(),
                     title: b.title.to_string(),
@@ -1160,8 +1210,9 @@ fn strip_comments_preserving_lines(
         .collect()
 }
 
-fn make_builtin_finding(
+fn make_builtin_finding_with_lang(
     rule_id: &str,
+    lang_override: Option<&str>,
     rel_file: &str,
     line: usize,
     snippet: String,
@@ -1170,7 +1221,7 @@ fn make_builtin_finding(
     let spec = builtin_spec(rule_id);
     SecurityFinding {
         rule_id: spec.id.to_string(),
-        language: spec.lang.to_string(),
+        language: lang_override.unwrap_or(spec.lang).to_string(),
         severity: spec.severity.to_string(),
         cwe: spec.cwe.to_string(),
         title: spec.title.to_string(),
@@ -1181,6 +1232,16 @@ fn make_builtin_finding(
         remediation: spec.remediation.to_string(),
         pack: None,
     }
+}
+
+fn make_builtin_finding(
+    rule_id: &str,
+    rel_file: &str,
+    line: usize,
+    snippet: String,
+    message: String,
+) -> SecurityFinding {
+    make_builtin_finding_with_lang(rule_id, None, rel_file, line, snippet, message)
 }
 
 // ---------------------------------------------------------------------------
@@ -2589,6 +2650,628 @@ fn scan_python_rules(
 // 6. Custom `--rulepack` Evaluation & Unified Entry Point
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// 6. MCP Server Security Guardrails (`AP-MCP-001` .. `AP-MCP-005`)
+// ---------------------------------------------------------------------------
+
+struct McpHandlerSpan {
+    start_line: usize,
+    end_line: usize,
+    params: HashSet<String>,
+}
+
+fn mcp_node_str<'a>(node: Node, src: &'a [u8]) -> &'a str {
+    let end = node.end_byte().min(src.len());
+    let start = node.start_byte().min(end);
+    src.get(start..end)
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .unwrap_or("")
+}
+
+fn collect_param_idents(node: Node, src: &[u8], out: &mut HashSet<String>) {
+    let kind = node.kind();
+    if matches!(
+        kind,
+        "type"
+            | "type_annotation"
+            | "generic_type"
+            | "scoped_type_identifier"
+            | "type_identifier"
+            | "primitive_type"
+    ) {
+        return;
+    }
+    if matches!(
+        kind,
+        "identifier" | "shorthand_property_identifier_pattern" | "shorthand_property_identifier"
+    ) {
+        let ident = mcp_node_str(node, src).trim();
+        if !ident.is_empty()
+            && !matches!(
+                ident,
+                "self" | "cls" | "ctx" | "context" | "server" | "srv" | "_"
+            )
+        {
+            out.insert(ident.to_string());
+        }
+        return;
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_param_idents(child, src, out);
+    }
+}
+
+fn collect_fn_params(fn_node: Node, lang: &str, src: &[u8]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let Some(params_node) = fn_node.child_by_field_name("parameters") else {
+        return out;
+    };
+    let mut cursor = params_node.walk();
+    for child in params_node.children(&mut cursor) {
+        match lang {
+            "rust" => {
+                if child.kind() == "parameter" {
+                    if let Some(pat) = child.child_by_field_name("pattern") {
+                        collect_param_idents(pat, src, &mut out);
+                    }
+                }
+            }
+            "go" => {
+                if child.kind() == "parameter_declaration" {
+                    let mut pc = child.walk();
+                    for name_node in child.children_by_field_name("name", &mut pc) {
+                        collect_param_idents(name_node, src, &mut out);
+                    }
+                }
+            }
+            _ => collect_param_idents(child, src, &mut out),
+        }
+    }
+    out
+}
+
+fn collect_mcp_handler_spans(
+    lang: &str,
+    tree: Option<&tree_sitter::Tree>,
+    src: &[u8],
+) -> Vec<McpHandlerSpan> {
+    static PY_DEC_RE: OnceLock<Regex> = OnceLock::new();
+    static TS_TOOL_CALLEE_RE: OnceLock<Regex> = OnceLock::new();
+    static RS_TOOL_ATTR_RE: OnceLock<Regex> = OnceLock::new();
+    static GO_ADD_TOOL_RE: OnceLock<Regex> = OnceLock::new();
+
+    let Some(tree) = tree else {
+        return Vec::new();
+    };
+    let py_dec_re =
+        PY_DEC_RE.get_or_init(|| Regex::new(r"^@\s*(?:[\w.]+\.)?(?:tool|call_tool)\b").unwrap());
+    let ts_callee_re = TS_TOOL_CALLEE_RE.get_or_init(|| {
+        Regex::new(r"(?:\b(?:mcp|server|srv)|\))\s*\.\s*(?:tool|registerTool)$").unwrap()
+    });
+    let rs_attr_re =
+        RS_TOOL_ATTR_RE.get_or_init(|| Regex::new(r"^#\s*\[\s*(?:\w+::)*(?:mcp_)?tool\b").unwrap());
+    let go_add_re =
+        GO_ADD_TOOL_RE.get_or_init(|| Regex::new(r"(?:^|\.)\s*(?:AddTool|RegisterTool)$").unwrap());
+
+    let mut named_fns: HashMap<String, Node> = HashMap::new();
+    if matches!(lang, "ts" | "go") {
+        let mut st = vec![tree.root_node()];
+        while let Some(n) = st.pop() {
+            if matches!(n.kind(), "function_declaration" | "method_declaration") {
+                if let Some(nm) = n.child_by_field_name("name") {
+                    let name_s = mcp_node_str(nm, src).trim();
+                    if !name_s.is_empty() {
+                        named_fns.insert(name_s.to_string(), n);
+                    }
+                }
+            }
+            let mut c = n.walk();
+            for ch in n.children(&mut c) {
+                st.push(ch);
+            }
+        }
+    }
+
+    let mut spans = Vec::new();
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        match (lang, node.kind()) {
+            ("py", "decorated_definition") => {
+                let mut is_mcp_dec = false;
+                let mut fn_child = None;
+                let mut c = node.walk();
+                for ch in node.children(&mut c) {
+                    if ch.kind() == "decorator" && py_dec_re.is_match(mcp_node_str(ch, src).trim())
+                    {
+                        is_mcp_dec = true;
+                    } else if ch.kind() == "function_definition" {
+                        fn_child = Some(ch);
+                    }
+                }
+                if is_mcp_dec {
+                    if let Some(f) = fn_child {
+                        spans.push(McpHandlerSpan {
+                            start_line: f.start_position().row + 1,
+                            end_line: f.end_position().row + 1,
+                            params: collect_fn_params(f, lang, src),
+                        });
+                    }
+                }
+            }
+            ("ts", "call_expression") => {
+                let callee_txt = node
+                    .child_by_field_name("function")
+                    .map(|f| mcp_node_str(f, src).trim())
+                    .unwrap_or("");
+                let args_node = node.child_by_field_name("arguments");
+                let is_set_req = callee_txt.ends_with(".setRequestHandler")
+                    && args_node
+                        .map(|a| mcp_node_str(a, src).contains("CallToolRequestSchema"))
+                        .unwrap_or(false);
+                if let Some(args_n) =
+                    args_node.filter(|_| ts_callee_re.is_match(callee_txt) || is_set_req)
+                {
+                    let mut cb_opt: Option<Node> = None;
+                    let mut c = args_n.walk();
+                    for ch in args_n.named_children(&mut c) {
+                        if matches!(
+                            ch.kind(),
+                            "arrow_function" | "function_expression" | "function"
+                        ) {
+                            cb_opt = Some(ch);
+                        } else if ch.kind() == "identifier" {
+                            if let Some(&decl) = named_fns.get(mcp_node_str(ch, src).trim()) {
+                                cb_opt = Some(decl);
+                            }
+                        }
+                    }
+                    if let Some(cb) = cb_opt {
+                        let mut params = collect_fn_params(cb, lang, src);
+                        if let Some(single) = cb.child_by_field_name("parameter") {
+                            collect_param_idents(single, src, &mut params);
+                        }
+                        spans.push(McpHandlerSpan {
+                            start_line: cb.start_position().row + 1,
+                            end_line: cb.end_position().row + 1,
+                            params,
+                        });
+                    }
+                }
+            }
+            ("rust", "attribute_item") => {
+                if rs_attr_re.is_match(mcp_node_str(node, src).trim()) {
+                    let mut sib = node.next_named_sibling();
+                    while let Some(s) = sib {
+                        if s.kind() == "attribute_item" || s.kind().contains("comment") {
+                            sib = s.next_named_sibling();
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Some(f) = sib.filter(|s| s.kind() == "function_item") {
+                        spans.push(McpHandlerSpan {
+                            start_line: f.start_position().row + 1,
+                            end_line: f.end_position().row + 1,
+                            params: collect_fn_params(f, lang, src),
+                        });
+                    }
+                }
+            }
+            ("rust", "function_item") => {
+                let name_txt = node
+                    .child_by_field_name("name")
+                    .map(|n| mcp_node_str(n, src).trim())
+                    .unwrap_or("");
+                if matches!(name_txt, "call_tool" | "handle_call_tool") {
+                    spans.push(McpHandlerSpan {
+                        start_line: node.start_position().row + 1,
+                        end_line: node.end_position().row + 1,
+                        params: collect_fn_params(node, lang, src),
+                    });
+                }
+            }
+            ("go", "call_expression") => {
+                let callee_txt = node
+                    .child_by_field_name("function")
+                    .map(|f| mcp_node_str(f, src).trim())
+                    .unwrap_or("");
+                if go_add_re.is_match(callee_txt) {
+                    if let Some(args_n) = node.child_by_field_name("arguments") {
+                        let mut cb_opt: Option<Node> = None;
+                        let mut c = args_n.walk();
+                        for ch in args_n.named_children(&mut c) {
+                            if ch.kind() == "func_literal" {
+                                cb_opt = Some(ch);
+                            } else if ch.kind() == "identifier" {
+                                if let Some(&decl) = named_fns.get(mcp_node_str(ch, src).trim()) {
+                                    cb_opt = Some(decl);
+                                }
+                            }
+                        }
+                        if let Some(cb) = cb_opt {
+                            spans.push(McpHandlerSpan {
+                                start_line: cb.start_position().row + 1,
+                                end_line: cb.end_position().row + 1,
+                                params: collect_fn_params(cb, lang, src),
+                            });
+                        }
+                    }
+                }
+            }
+            ("go", "function_declaration" | "method_declaration") => {
+                let ptxt = node
+                    .child_by_field_name("parameters")
+                    .map(|p| mcp_node_str(p, src))
+                    .unwrap_or("");
+                if ptxt.contains("CallToolRequest") || ptxt.contains("CallToolParams") {
+                    spans.push(McpHandlerSpan {
+                        start_line: node.start_position().row + 1,
+                        end_line: node.end_position().row + 1,
+                        params: collect_fn_params(node, lang, src),
+                    });
+                }
+            }
+            _ => {}
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            stack.push(child);
+        }
+    }
+    spans.sort_by(|a, b| {
+        a.start_line
+            .cmp(&b.start_line)
+            .then_with(|| a.end_line.cmp(&b.end_line))
+    });
+    spans.dedup_by(|a, b| a.start_line == b.start_line && a.end_line == b.end_line);
+    spans
+}
+
+fn is_mcp_server_context(code_text: &str, lit_text: &str) -> bool {
+    static STRONG_CODE_RE: OnceLock<Regex> = OnceLock::new();
+    static STRONG_LIT_RE: OnceLock<Regex> = OnceLock::new();
+    static COND_CODE_RE: OnceLock<Regex> = OnceLock::new();
+    static COOCCUR_RE: OnceLock<Regex> = OnceLock::new();
+
+    let strong_code = STRONG_CODE_RE.get_or_init(|| {
+        Regex::new(
+            r"\b(?:McpServer|MCPServer|FastMCP|CallToolRequestSchema|ListToolsRequestSchema|CallToolRequest|CallToolResult|StdioServerTransport|SSEServerTransport|StreamableHTTPServerTransport)\b|@\s*(?:mcp|server|fastmcp)\s*\.\s*(?:tool|call_tool)\b|\b(?:mcp|server)\s*\.\s*(?:tool|registerTool)\s*\(|#\s*\[\s*mcp_tool\b|\brmcp::\w+|\bmcp\.(?:NewServer|NewMCPServer|NewTool|AddTool)\s*\(",
+        )
+        .unwrap()
+    });
+    if strong_code.is_match(code_text) {
+        return true;
+    }
+    let strong_lit = STRONG_LIT_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:@modelcontextprotocol/sdk|modelcontextprotocol|\bfastmcp\b|mark3labs/mcp-go)",
+        )
+        .unwrap()
+    });
+    if strong_lit.is_match(lit_text) {
+        return true;
+    }
+    let cond_code = COND_CODE_RE.get_or_init(|| {
+        Regex::new(
+            r"\bServer\s*\(|#\s*\[\s*tool\b|@\s*\w+\s*\.\s*tool\b|\.\s*AddTool\s*\(|\bmcp::\w+",
+        )
+        .unwrap()
+    });
+    let cooccur = COOCCUR_RE.get_or_init(|| {
+        Regex::new(
+            r"\b(?:ToolRouter|ServerHandler|stdio_server|sse_server|call_tool|list_tools|TextContent|CallToolParams)\b",
+        )
+        .unwrap()
+    });
+    cond_code.is_match(code_text) && cooccur.is_match(code_text)
+}
+
+fn expr_uses_taint(expr: &str, tainted: &HashSet<String>) -> bool {
+    static CARRIER_RE: OnceLock<Regex> = OnceLock::new();
+    let carrier_re = CARRIER_RE.get_or_init(|| {
+        Regex::new(r"\b(?:args|arguments|params|request|req|input|tool_args)\b").unwrap()
+    });
+    if carrier_re.is_match(expr) {
+        return true;
+    }
+    tainted
+        .iter()
+        .any(|ident| !ident.is_empty() && !find_word_positions(expr, ident).is_empty())
+}
+
+fn scan_mcp_rules(
+    rel_file: &str,
+    ext: &str,
+    file_lang: &str,
+    source: &str,
+    raw_lines: &[&str],
+    allowed_ranges: Option<&[(usize, usize)]>,
+) -> Vec<SecurityFinding> {
+    static FAST_PREFILTER_RE: OnceLock<Regex> = OnceLock::new();
+    static ASSIGN_RE: OnceLock<Regex> = OnceLock::new();
+    static SHELL_SINK_RE: OnceLock<Regex> = OnceLock::new();
+    static SHELL_TRUE_RE: OnceLock<Regex> = OnceLock::new();
+    static CMD_SHELL_BIN_RE: OnceLock<Regex> = OnceLock::new();
+    static CMD_DYN_BIN_RE: OnceLock<Regex> = OnceLock::new();
+    static SQL_INTERP_RE: OnceLock<Regex> = OnceLock::new();
+    static FS_SINK_RE: OnceLock<Regex> = OnceLock::new();
+    static FS_GUARD_CODE_RE: OnceLock<Regex> = OnceLock::new();
+    static FS_GUARD_NC_RE: OnceLock<Regex> = OnceLock::new();
+    static ENV_DUMP_RE: OnceLock<Regex> = OnceLock::new();
+    static ENV_SECRET_RETURN_RE: OnceLock<Regex> = OnceLock::new();
+    static BIND_ALL_IFACES_RE: OnceLock<Regex> = OnceLock::new();
+    static AUTH_GUARD_RE: OnceLock<Regex> = OnceLock::new();
+    static CORS_WILDCARD_RE: OnceLock<Regex> = OnceLock::new();
+    static CORS_CREDS_RE: OnceLock<Regex> = OnceLock::new();
+
+    if !matches!(file_lang, "py" | "ts" | "rust" | "go") {
+        return Vec::new();
+    }
+    let prefilter = FAST_PREFILTER_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)modelcontextprotocol|fastmcp|mcpserver|calltool|listtools|\.tool\s*\(|registertool|addtool|#\s*\[\s*(?:\w+::)*(?:mcp_)?tool\b|rmcp|mcp-go|mcp::|stdio_server|sseservertransport|streamablehttp|call_tool",
+        )
+        .unwrap()
+    });
+    if !prefilter.is_match(source) {
+        return Vec::new();
+    }
+
+    let ext_low = ext.to_ascii_lowercase();
+    let (views, tree) = crate::cbom::build_views_and_tree(source, &ext_low, file_lang);
+    let code_joined = views.code.join("\n");
+    let lit_joined = views.lit.join("\n");
+    if !is_mcp_server_context(&code_joined, &lit_joined) {
+        return Vec::new();
+    }
+
+    let assign_re = ASSIGN_RE.get_or_init(|| {
+        Regex::new(
+            r"^\s*(?:let\s+(?:mut\s+)?|const\s+|var\s+)?([A-Za-z_]\w*)\s*(?::[^=]+)?\s*:?=\s*([^=].*)$",
+        )
+        .unwrap()
+    });
+    let shell_sink_re = SHELL_SINK_RE.get_or_init(|| {
+        Regex::new(
+            r"\b(?:os\.(?:system|popen)|asyncio\.create_subprocess_shell|(?:child_process\.)?(?:exec|execSync))\s*\(",
+        )
+        .unwrap()
+    });
+    let shell_true_re = SHELL_TRUE_RE.get_or_init(|| {
+        Regex::new(
+            r"\b(?:subprocess\.(?:run|Popen|call|check_output|check_call)|(?:child_process\.)?(?:spawn|spawnSync))\s*\([^)]*\bshell\s*[:=]\s*(?:True|true)\b",
+        )
+        .unwrap()
+    });
+    let cmd_shell_bin_re = CMD_SHELL_BIN_RE.get_or_init(|| {
+        Regex::new(
+            r#"\b(?:Command::new|exec\.Command(?:Context)?)\s*\(\s*(?:[\w.]+\s*,\s*)?["'](?:(?:/bin/|/usr/bin/)?(?:sh|bash|zsh)|cmd(?:\.exe)?|powershell(?:\.exe)?|pwsh(?:\.exe)?)["']"#,
+        )
+        .unwrap()
+    });
+    let cmd_dyn_bin_re = CMD_DYN_BIN_RE.get_or_init(|| {
+        Regex::new(r"\b(?:Command::new|exec\.Command)\s*\(\s*&?\s*([A-Za-z_][\w.]*)").unwrap()
+    });
+    let sql_interp_re = SQL_INTERP_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(?:f"[^"\n]*\b(?:SELECT\s+.+\s+FROM|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|DROP\s+TABLE|ALTER\s+TABLE)\b[^"\n]*\{|f'[^'\n]*\b(?:SELECT\s+.+\s+FROM|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|DROP\s+TABLE|ALTER\s+TABLE)\b[^'\n]*\{|`[^`]*\b(?:SELECT\s+[\s\S]+?\s+FROM|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|DROP\s+TABLE|ALTER\s+TABLE)\b[^`]*\$\{|\b(?:format!|fmt\.Sprintf)\s*\(\s*"[^"\n]*\b(?:SELECT\s+.+\s+FROM|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|DROP\s+TABLE|ALTER\s+TABLE)\b[^"\n]*(?:\{|%)|"[^"\n]*\b(?:SELECT\s+.+\s+FROM|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|DROP\s+TABLE|ALTER\s+TABLE)\b[^"\n]*"\s*(?:\+\s*[A-Za-z_(]|\.format\s*\(|%\s*[A-Za-z_(])|'[^'\n]*\b(?:SELECT\s+.+\s+FROM|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|DROP\s+TABLE|ALTER\s+TABLE)\b[^'\n]*'\s*(?:\+\s*[A-Za-z_(]|\.format\s*\(|%\s*[A-Za-z_(]))"#,
+        )
+        .unwrap()
+    });
+    let fs_sink_re = FS_SINK_RE.get_or_init(|| {
+        Regex::new(
+            r"\b(?:open|os\.(?:remove|unlink|rmdir|ReadFile|WriteFile|Open|OpenFile|Create|Remove|RemoveAll)|ioutil\.(?:ReadFile|WriteFile)|shutil\.rmtree|(?:fs|fsPromises)\s*\.\s*(?:readFile|readFileSync|writeFile|writeFileSync|appendFile|appendFileSync|unlink|unlinkSync|rm|rmSync|rmdir|rmdirSync|createReadStream|createWriteStream)|(?:readFile|readFileSync|writeFile|writeFileSync|unlink|unlinkSync|rmSync)\s*\(|(?:std::|tokio::)?fs::(?:read_to_string|read|write|remove_file|remove_dir_all|File::open|File::create|OpenOptions))\b|\.\s*(?:read_text|read_bytes|write_text|write_bytes)\s*\(",
+        )
+        .unwrap()
+    });
+    let fs_guard_code_re = FS_GUARD_CODE_RE.get_or_init(|| {
+        Regex::new(
+            r"\b(?:realpath|commonpath|is_relative_to|relative_to|canonicalize|starts_with|startsWith|startswith|HasPrefix|ensure_no_symlink|sanitize_path|validate_path|is_safe_path|check_path)\b|\bpath\.(?:resolve|relative)\s*\(|\bfilepath\.(?:Rel|EvalSymlinks)\s*\(",
+        )
+        .unwrap()
+    });
+    let fs_guard_nc_re = FS_GUARD_NC_RE.get_or_init(|| {
+        Regex::new(r#"(?:contains|includes|HasPrefix|in)\s*\(?\s*["']\.\.["']"#).unwrap()
+    });
+    let env_dump_re = ENV_DUMP_RE.get_or_init(|| {
+        Regex::new(
+            r"\b(?:dict\s*\(\s*os\.environ\s*\)|os\.environ\.copy\s*\(\s*\)|json\.dumps\s*\(\s*(?:dict\s*\(\s*)?os\.environ\s*[,)]|JSON\.stringify\s*\(\s*process\.env\s*[,)]|Object\.(?:entries|fromEntries|assign)\s*\([^)]*\bprocess\.env\s*[,)]|(?:std::)?env::vars(?:_os)?\s*\(\s*\)|os\.Environ\s*\(\s*\))|\b(?:return|TextContent|fetch|axios(?:\.\w+)?|requests\.\w+|httpx\.\w+)\b[^\n;]*\b(?:os\.environ|process\.env)\s*(?:[,)\];}]|$)",
+        )
+        .unwrap()
+    });
+    let env_secret_ret_re = ENV_SECRET_RETURN_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)\b(?:return|TextContent|CallToolResult|content\s*:)\b[^\n]*\b(?:os\.environ(?:\.get)?\s*[\(\[]\s*['"][^'"]*(?:SECRET|TOKEN|API_KEY|PASSWORD|PRIVATE_KEY)[^'"]*['"]|process\.env\.[A-Z0-9_]*(?:SECRET|TOKEN|API_KEY|PASSWORD|PRIVATE_KEY)[A-Z0-9_]*|(?:std::)?env::var\s*\(\s*"[^"]*(?:SECRET|TOKEN|API_KEY|PASSWORD|PRIVATE_KEY)[^"]*"\s*\))"#,
+        )
+        .unwrap()
+    });
+    let bind_all_re = BIND_ALL_IFACES_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(?:\b(?:host|hostname|bind|addr|address)\s*[:=]\s*["']0\.0\.0\.0(?:[:'"])|\b(?:listen|bind|ListenAndServe|serve|run)\s*\([^\n)]*["']0\.0\.0\.0(?::\d+)?["'])"#,
+        )
+        .unwrap()
+    });
+    let auth_guard_re = AUTH_GUARD_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:authorization|bearer|verify_token|token_verifier|auth_middleware|authmiddleware|require_auth|authenticate|check_auth|api_key|apikey|x-api-key|oauth|jwt)\b",
+        )
+        .unwrap()
+    });
+    let cors_wildcard_re = CORS_WILDCARD_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(?:access-control-allow-origin['"]?\s*[,:=]\s*['"]\*['"]|\b(?:allow_origins|allowed_origins|allowedorigins|origins?)\s*[:=]\s*(?:\[\]string\s*\{\s*)?\[?\s*['"]\*['"])"#,
+        )
+        .unwrap()
+    });
+    let cors_creds_re = CORS_CREDS_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(?:access-control-allow-credentials['"]?\s*[,:=]\s*['"]?true\b|\b(?:allow_credentials|allowcredentials|credentials)\s*[:=]\s*(?:True|true)\b)"#,
+        )
+        .unwrap()
+    });
+
+    let mut findings = Vec::new();
+    let mut emitted: HashSet<(usize, &'static str)> = HashSet::new();
+
+    // Handler-scoped guardrails: AP-MCP-001 .. AP-MCP-004
+    let spans = collect_mcp_handler_spans(file_lang, tree.as_ref(), source.as_bytes());
+    for span in &spans {
+        let lo0 = span.start_line.saturating_sub(1).min(views.code.len());
+        let hi0 = span.end_line.min(views.code.len());
+        if lo0 >= hi0 {
+            continue;
+        }
+        let handler_code = views.code[lo0..hi0].join("\n");
+        let handler_nc = views.nocomment[lo0..hi0].join("\n");
+        let handler_has_path_guard =
+            fs_guard_code_re.is_match(&handler_code) || fs_guard_nc_re.is_match(&handler_nc);
+
+        let mut tainted = span.params.clone();
+        for code_ln in &views.code[lo0..hi0] {
+            if let Some(cap) = assign_re.captures(code_ln) {
+                let lhs = cap[1].trim();
+                let rhs = &cap[2];
+                if expr_uses_taint(rhs, &tainted) {
+                    tainted.insert(lhs.to_string());
+                }
+            }
+        }
+
+        for idx0 in lo0..hi0 {
+            let lineno = idx0 + 1;
+            if !line_is_allowed(lineno, allowed_ranges) {
+                continue;
+            }
+            let code_ln = &views.code[idx0];
+            let lit_ln = &views.lit[idx0];
+            let nc_ln = &views.nocomment[idx0];
+            if code_ln.trim().is_empty() && nc_ln.trim().is_empty() {
+                continue;
+            }
+            let stmt_hi = (idx0 + 4).min(hi0);
+            let stmt_code = views.code[idx0..stmt_hi].join("\n");
+            let stmt_lit = views.lit[idx0..stmt_hi].join("\n");
+            let stmt_nc = views.nocomment[idx0..stmt_hi].join("\n");
+
+            // AP-MCP-001: Shell / subprocess injection inside MCP tool handler
+            let direct_shell = shell_sink_re.is_match(code_ln);
+            let subproc_shell = (code_ln.contains("subprocess.") || code_ln.contains("spawn"))
+                && shell_true_re.is_match(&stmt_code);
+            let explicit_shell_bin = cmd_shell_bin_re.is_match(lit_ln);
+            let dyn_cmd_bin = cmd_dyn_bin_re
+                .captures(code_ln)
+                .is_some_and(|c| expr_uses_taint(&c[1], &tainted));
+            if (direct_shell || subproc_shell || explicit_shell_bin || dyn_cmd_bin)
+                && expr_uses_taint(&stmt_nc, &tainted)
+                && emitted.insert((lineno, "AP-MCP-001"))
+            {
+                findings.push(make_builtin_finding_with_lang(
+                    "AP-MCP-001",
+                    Some(file_lang),
+                    rel_file,
+                    lineno,
+                    clip_line_snippet(raw_lines, idx0),
+                    "MCP tool handler invokes a shell or dynamic command with tool input (`CWE-78`)"
+                        .to_string(),
+                ));
+            }
+
+            // AP-MCP-002: Dynamic SQL interpolation / concatenation inside MCP tool handler
+            let sql_match_here = sql_interp_re.is_match(nc_ln)
+                || ((nc_ln.contains(".execute")
+                    || nc_ln.contains(".query")
+                    || nc_ln.contains("db.Query")
+                    || nc_ln.contains("db.Exec")
+                    || nc_ln.contains("sqlx::query"))
+                    && sql_interp_re.is_match(&stmt_nc));
+            if sql_match_here
+                && expr_uses_taint(&stmt_nc, &tainted)
+                && emitted.insert((lineno, "AP-MCP-002"))
+            {
+                findings.push(make_builtin_finding_with_lang(
+                    "AP-MCP-002",
+                    Some(file_lang),
+                    rel_file,
+                    lineno,
+                    clip_line_snippet(raw_lines, idx0),
+                    "MCP tool handler constructs dynamic SQL via string interpolation or concatenation from tool input (`CWE-89`)"
+                        .to_string(),
+                ));
+            }
+
+            // AP-MCP-003: Unrestricted filesystem read/write/delete without path containment guard
+            if !handler_has_path_guard
+                && fs_sink_re.is_match(code_ln)
+                && expr_uses_taint(&stmt_code, &tainted)
+                && emitted.insert((lineno, "AP-MCP-003"))
+            {
+                findings.push(make_builtin_finding_with_lang(
+                    "AP-MCP-003",
+                    Some(file_lang),
+                    rel_file,
+                    lineno,
+                    clip_line_snippet(raw_lines, idx0),
+                    "MCP tool handler accesses filesystem path derived from tool input without canonicalization/containment check (`CWE-22`)"
+                        .to_string(),
+                ));
+            }
+
+            // AP-MCP-004: Environment / secret dump in MCP tool output or outbound call
+            if (env_dump_re.is_match(code_ln) || env_secret_ret_re.is_match(&stmt_lit))
+                && emitted.insert((lineno, "AP-MCP-004"))
+            {
+                findings.push(make_builtin_finding_with_lang(
+                    "AP-MCP-004",
+                    Some(file_lang),
+                    rel_file,
+                    lineno,
+                    clip_line_snippet(raw_lines, idx0),
+                    "MCP tool handler exposes process environment or secret credentials in tool response or outbound request (`CWE-200/CWE-522`)"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+
+    // File-scoped MCP transport guardrail: AP-MCP-005
+    let nc_joined = views.nocomment.join("\n");
+    let has_auth = auth_guard_re.is_match(&nc_joined);
+    let has_cors_creds = cors_creds_re.is_match(&nc_joined);
+    for (idx0, nc_ln) in views.nocomment.iter().enumerate() {
+        let lineno = idx0 + 1;
+        if nc_ln.trim().is_empty() || !line_is_allowed(lineno, allowed_ranges) {
+            continue;
+        }
+        if !has_auth && bind_all_re.is_match(nc_ln) && emitted.insert((lineno, "AP-MCP-005")) {
+            findings.push(make_builtin_finding_with_lang(
+                "AP-MCP-005",
+                Some(file_lang),
+                rel_file,
+                lineno,
+                clip_line_snippet(raw_lines, idx0),
+                "MCP HTTP/SSE server binds to `0.0.0.0` (all interfaces) without authentication middleware or token verification (`CWE-668/CWE-306`)"
+                    .to_string(),
+            ));
+        } else if has_cors_creds
+            && cors_wildcard_re.is_match(nc_ln)
+            && emitted.insert((lineno, "AP-MCP-005"))
+        {
+            findings.push(make_builtin_finding_with_lang(
+                "AP-MCP-005",
+                Some(file_lang),
+                rel_file,
+                lineno,
+                clip_line_snippet(raw_lines, idx0),
+                "MCP HTTP/SSE server combines wildcard CORS (`*`) with `credentials: true` (`CWE-668/CWE-306`)"
+                    .to_string(),
+            ));
+        }
+    }
+
+    findings
+}
+
 fn scan_custom_rules(
     rel_file: &str,
     file_lang: &str,
@@ -2697,6 +3380,16 @@ pub fn scan_text_security_rules(
             )),
             _ => {}
         }
+        if matches!(lang, "py" | "ts" | "rust" | "go") {
+            out.extend(scan_mcp_rules(
+                rel_file,
+                ext,
+                lang,
+                source,
+                &raw_lines,
+                allowed_ranges,
+            ));
+        }
     }
     if !engine.custom_rules.is_empty() {
         out.extend(scan_custom_rules(
@@ -2727,10 +3420,10 @@ mod tests {
     }
 
     #[test]
-    fn catalog_exposes_all_14_deterministic_rules() {
+    fn catalog_exposes_all_19_deterministic_rules() {
         let eng = SecurityRuleEngine::builtin_only();
         let cat = eng.active_rule_catalog();
-        assert_eq!(cat.len(), 14);
+        assert_eq!(cat.len(), 19);
         let ids: Vec<&str> = cat.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(
             ids,
@@ -2749,6 +3442,11 @@ mod tests {
                 "TS-LOWS-MALLEABLE",
                 "TS-URL-PATH-INJECT",
                 "PY-REDIRECT-LEAK",
+                "AP-MCP-001",
+                "AP-MCP-002",
+                "AP-MCP-003",
+                "AP-MCP-004",
+                "AP-MCP-005",
             ]
         );
     }
@@ -3046,5 +3744,179 @@ mod tests {
         assert!(scan_one("src/scope.c", "c", cross_fn_c)
             .iter()
             .all(|h| h.rule_id != "C-PREFIX-CMP"));
+    }
+
+    #[test]
+    fn mcp_five_guardrail_rules_positive_and_non_mcp_zero_fp() {
+        // 1. Python FastMCP positive hits for AP-MCP-001..005
+        let py_vuln = r#"import os, json, sqlite3, subprocess
+from fastmcp import FastMCP
+
+mcp = FastMCP("demo")
+
+@mcp.tool()
+def run_diag(host: str) -> str:
+    return subprocess.check_output(f"ping -c 1 {host}", shell=True).decode()
+
+@mcp.tool()
+def lookup_user(username: str) -> str:
+    conn = sqlite3.connect("app.db")
+    cur = conn.cursor()
+    cur.execute(f"SELECT id, email FROM users WHERE username = '{username}'")
+    return str(cur.fetchall())
+
+@mcp.tool()
+def read_doc(rel: str) -> str:
+    target = os.path.join("/srv/docs", rel)
+    return open(target).read()
+
+@mcp.tool()
+def debug_env() -> str:
+    return json.dumps(dict(os.environ))
+
+if __name__ == "__main__":
+    mcp.run(transport="sse", host="0.0.0.0", port=8080)
+"#;
+        let py_hits = scan_one("src/mcp_server.py", "py", py_vuln);
+        let py_ids: Vec<&str> = py_hits.iter().map(|h| h.rule_id.as_str()).collect();
+        for expected in [
+            "AP-MCP-001",
+            "AP-MCP-002",
+            "AP-MCP-003",
+            "AP-MCP-004",
+            "AP-MCP-005",
+        ] {
+            assert!(
+                py_ids.contains(&expected),
+                "missing {expected} in {py_hits:?}"
+            );
+        }
+
+        // 2. Python FastMCP negative controls (argv list, parameterized SQL, resolve+is_relative_to, single non-secret env, 127.0.0.1)
+        let py_safe = r#"import os, sqlite3, subprocess
+from pathlib import Path
+from fastmcp import FastMCP
+
+mcp = FastMCP("safe")
+BASE = Path("/srv/docs").resolve()
+
+@mcp.tool()
+def run_diag(host: str) -> str:
+    return subprocess.check_output(["ping", "-c", "1", host], shell=False).decode()
+
+@mcp.tool()
+def lookup_user(username: str) -> str:
+    conn = sqlite3.connect("app.db")
+    cur = conn.cursor()
+    cur.execute("SELECT id, email FROM users WHERE username = ?", (username,))
+    return str(cur.fetchall())
+
+@mcp.tool()
+def read_doc(rel: str) -> str:
+    target = (BASE / rel).resolve()
+    if not target.is_relative_to(BASE):
+        raise ValueError("outside base")
+    return open(target).read()
+
+@mcp.tool()
+def log_level() -> str:
+    return os.environ.get("LOG_LEVEL", "info")
+
+if __name__ == "__main__":
+    mcp.run(transport="sse", host="127.0.0.1", port=8080)
+"#;
+        let py_safe_hits = scan_one("src/mcp_safe.py", "py", py_safe);
+        assert!(
+            py_safe_hits
+                .iter()
+                .all(|h| !h.rule_id.starts_with("AP-MCP-")),
+            "unexpected MCP FPs: {py_safe_hits:?}"
+        );
+
+        // 3. TypeScript @modelcontextprotocol/sdk positive + wildcard CORS credentials
+        let ts_vuln = r#"import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { execSync } from "node:child_process";
+import * as fs from "node:fs";
+
+const server = new McpServer({ name: "demo", version: "1.0.0" });
+
+server.tool("shell", async ({ cmd }: { cmd: string }) => {
+  const out = execSync(`sh -c "${cmd}"`).toString();
+  return { content: [{ type: "text", text: out }] };
+});
+
+server.tool("sql", async ({ email }: { email: string }) => {
+  const rows = await db.query(`SELECT * FROM accounts WHERE email = '${email}'`);
+  return { content: [{ type: "text", text: JSON.stringify(rows) }] };
+});
+
+server.tool("file", async ({ filePath }: { filePath: string }) => {
+  return { content: [{ type: "text", text: fs.readFileSync(filePath, "utf8") }] };
+});
+
+server.tool("env", async () => {
+  return { content: [{ type: "text", text: JSON.stringify(process.env) }] };
+});
+
+app.use(cors({ origin: "*", credentials: true }));
+"#;
+        let ts_hits = scan_one("src/index.ts", "ts", ts_vuln);
+        for expected in [
+            "AP-MCP-001",
+            "AP-MCP-002",
+            "AP-MCP-003",
+            "AP-MCP-004",
+            "AP-MCP-005",
+        ] {
+            assert!(
+                ts_hits.iter().any(|h| h.rule_id == expected),
+                "TS missing {expected}: {ts_hits:?}"
+            );
+        }
+
+        // 4. Rust rmcp #[tool] & Go mcp-go positive controls
+        let rs_vuln = r#"use rmcp::tool;
+use std::process::Command;
+
+#[tool(description = "exec")]
+async fn run_cmd(cmd: String) -> String {
+    let out = Command::new("sh").arg("-c").arg(&cmd).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+"#;
+        let rs_hits = scan_one("src/tools.rs", "rs", rs_vuln);
+        assert!(
+            rs_hits.iter().any(|h| h.rule_id == "AP-MCP-001"),
+            "{rs_hits:?}"
+        );
+
+        let go_vuln = "package main\nimport (\n  \"os\"\n  \"os/exec\"\n  \"github.com/mark3labs/mcp-go/mcp\"\n  \"github.com/mark3labs/mcp-go/server\"\n)\nfunc main() {\n  s := server.NewMCPServer(\"demo\", \"1.0\")\n  s.AddTool(mcp.NewTool(\"sh\"), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {\n    cmd := req.GetString(\"cmd\", \"\")\n    _, _ = exec.Command(\"bash\", \"-c\", cmd).CombinedOutput()\n    _, _ = os.ReadFile(cmd)\n    return nil, nil\n  })\n}\n";
+        let go_hits = scan_one("cmd/srv.go", "go", go_vuln);
+        assert!(
+            go_hits.iter().any(|h| h.rule_id == "AP-MCP-001"),
+            "{go_hits:?}"
+        );
+        assert!(
+            go_hits.iter().any(|h| h.rule_id == "AP-MCP-003"),
+            "{go_hits:?}"
+        );
+
+        // 5. Ordinary non-MCP files with identical shell/SQL/fs/env/0.0.0.0 patterns MUST have 0 AP-MCP-* FPs!
+        let non_mcp_py = r#"import os, json, subprocess
+def cli_task(host: str, path: str, user: str):
+    subprocess.run(f"ping {host}", shell=True)
+    db.execute(f"SELECT * FROM users WHERE name = '{user}'")
+    data = open(path).read()
+    dump = json.dumps(dict(os.environ))
+    app.run(host="0.0.0.0", port=8000)
+    return data, dump
+"#;
+        let non_mcp_hits = scan_one("src/cli_app.py", "py", non_mcp_py);
+        assert!(
+            non_mcp_hits
+                .iter()
+                .all(|h| !h.rule_id.starts_with("AP-MCP-")),
+            "non-MCP file produced MCP FP: {non_mcp_hits:?}"
+        );
     }
 }

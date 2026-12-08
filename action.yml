@@ -1,5 +1,5 @@
 name: "ap Security Scanner"
-description: "Zero-token deterministic static security scanner (14 CWE rules + Guard-Regression + Git-Diff + SARIF 2.1.0 + custom rulepacks) powered by ap."
+description: "Zero-token deterministic static security & Post-Quantum CBOM scanner (19 CWE/MCP rules + Guard-Regression + CycloneDX 1.6 + SARIF 2.1.0) powered by ap."
 author: "xgbtxy"
 branding:
   icon: "shield"
@@ -22,6 +22,14 @@ inputs:
     description: "Output file path for the OASIS SARIF 2.1.0 report."
     required: false
     default: "ap-scan.sarif"
+  pqc:
+    description: "Set to 'true' to enable Post-Quantum Cryptography (PQC) discovery and actionable SARIF / fail-on findings."
+    required: false
+    default: "false"
+  cbom-file:
+    description: "Optional output file path for CycloneDX 1.6 Cryptographic Bill of Materials (CBOM) JSON (implicitly enables PQC discovery)."
+    required: false
+    default: ""
   rulepack:
     description: "Optional path to an external JSON rulepack (schema_version: 1, e.g. custom org baseline or Pro Rulepack)."
     required: false
@@ -41,11 +49,17 @@ inputs:
 
 outputs:
   findings_count:
-    description: "Total number of findings (security rules + guard regressions) recorded in the SARIF report."
+    description: "Total number of findings (security rules + guard regressions + actionable PQC findings) recorded in the SARIF report."
     value: ${{ steps.scan.outputs.findings_count }}
   sarif_file:
     description: "Path to the generated SARIF 2.1.0 report file."
     value: ${{ steps.scan.outputs.sarif_file }}
+  cbom_file:
+    description: "Path to the generated CycloneDX 1.6 CBOM JSON file (empty when cbom-file is not set)."
+    value: ${{ steps.scan.outputs.cbom_file }}
+  pqc_actionable_count:
+    description: "Number of actionable PQC findings (broken + quantum-vulnerable) recorded in the SARIF report."
+    value: ${{ steps.scan.outputs.pqc_actionable_count }}
 
 runs:
   using: "composite"
@@ -94,6 +108,8 @@ runs:
         INPUT_DIFF_REF: ${{ inputs.diff-ref }}
         INPUT_DIFF_DAYS: ${{ inputs.diff-days }}
         INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+        INPUT_PQC: ${{ inputs.pqc }}
+        INPUT_CBOM_FILE: ${{ inputs.cbom-file }}
         INPUT_RULEPACK: ${{ inputs.rulepack }}
         INPUT_FAIL_ON: ${{ inputs.fail-on }}
       run: |
@@ -102,12 +118,27 @@ runs:
           echo "::error::Invalid sarif-file path: must match ^[A-Za-z0-9._/-]+$ without '..' or newlines." >&2
           exit 2
         fi
+        if [ -n "${INPUT_CBOM_FILE}" ]; then
+          if [[ "${INPUT_CBOM_FILE}" == "-" ]] || [[ "${INPUT_CBOM_FILE}" == *$'\n'* ]] || [[ "${INPUT_CBOM_FILE}" == *$'\r'* ]] || [[ "${INPUT_CBOM_FILE}" == *".."* ]] || [[ ! "${INPUT_CBOM_FILE}" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error::Invalid cbom-file path: must match ^[A-Za-z0-9._/-]+$ without '..' or newlines." >&2
+            exit 2
+          fi
+          if [ "${INPUT_CBOM_FILE}" = "${INPUT_SARIF_FILE}" ]; then
+            echo "::error::cbom-file and sarif-file must not point to the same path ('${INPUT_CBOM_FILE}')." >&2
+            exit 2
+          fi
+        fi
         ARGS=("scan" "${INPUT_PATH}" "--sarif" "${INPUT_SARIF_FILE}" "--fail-on" "${INPUT_FAIL_ON}")
         if [ -n "${INPUT_DIFF_REF}" ]; then
           ARGS+=("--diff-ref" "${INPUT_DIFF_REF}")
         fi
         if [ -n "${INPUT_DIFF_DAYS}" ]; then
           ARGS+=("--diff-days" "${INPUT_DIFF_DAYS}")
+        fi
+        if [ -n "${INPUT_CBOM_FILE}" ]; then
+          ARGS+=("--cbom" "${INPUT_CBOM_FILE}")
+        elif [ "${INPUT_PQC}" = "true" ]; then
+          ARGS+=("--pqc")
         fi
         if [ -n "${INPUT_RULEPACK}" ]; then
           ARGS+=("--rulepack" "${INPUT_RULEPACK}")
@@ -120,9 +151,17 @@ runs:
           echo "::error::ap scan failed before producing SARIF output (exit=${SCAN_RC})" >&2
           exit "${SCAN_RC}"
         fi
-        COUNT="$(python3 -c 'import json, sys; d = json.load(open(sys.argv[1], encoding="utf-8")); print(len(d.get("runs", [{}])[0].get("results", [])))' "${INPUT_SARIF_FILE}")"
+        if [ -n "${INPUT_CBOM_FILE}" ] && [ ! -f "${INPUT_CBOM_FILE}" ]; then
+          echo "::error::ap scan failed before producing CBOM output (exit=${SCAN_RC})" >&2
+          exit "${SCAN_RC}"
+        fi
+        read -r COUNT PQC_COUNT < <(python3 -c 'import json, sys; r = json.load(open(sys.argv[1], encoding="utf-8")).get("runs", [{}])[0].get("results", []); print(len(r), sum(1 for x in r if str(x.get("ruleId", "")).startswith("PQC-")))' "${INPUT_SARIF_FILE}") || true
+        COUNT="${COUNT:-0}"
+        PQC_COUNT="${PQC_COUNT:-0}"
         echo "findings_count=${COUNT}" >> "${GITHUB_OUTPUT}"
         echo "sarif_file=${INPUT_SARIF_FILE}" >> "${GITHUB_OUTPUT}"
+        echo "cbom_file=${INPUT_CBOM_FILE}" >> "${GITHUB_OUTPUT}"
+        echo "pqc_actionable_count=${PQC_COUNT}" >> "${GITHUB_OUTPUT}"
         echo "AP_SCAN_EXIT_CODE=${SCAN_RC}" >> "${GITHUB_ENV}"
 
     - name: Upload SARIF to GitHub Code Scanning

@@ -123,8 +123,33 @@ pub fn build_sarif_document(map: &SurfaceMap, active_catalog: &[RuleMetadata]) -
         rules_vec.push(build_sarif_rule_entry(&gr_meta));
     }
 
-    let mut results: Vec<Value> =
-        Vec::with_capacity(map.security_findings.len() + map.guard_regressions.len());
+    let actionable_cbom: Vec<&crate::cbom::CbomFinding> = map
+        .cbom_findings
+        .iter()
+        .filter(|c| c.is_actionable())
+        .collect();
+    for c in &actionable_cbom {
+        if !rule_idx_map.contains_key(&c.rule_id) {
+            let idx = rules_vec.len();
+            let meta = crate::cbom::PqcStatus::parse(&c.status)
+                .map(crate::cbom::sarif_rule_meta)
+                .unwrap_or_else(|| RuleMetadata {
+                    id: c.rule_id.clone(),
+                    languages: vec![c.language.clone()],
+                    severity: c.severity.clone(),
+                    cwe: c.cwe.clone(),
+                    title: c.title.clone(),
+                    remediation: c.remediation.clone(),
+                    pack: Some("pqc-cbom".to_string()),
+                });
+            rule_idx_map.insert(c.rule_id.clone(), idx);
+            rules_vec.push(build_sarif_rule_entry(&meta));
+        }
+    }
+
+    let mut results: Vec<Value> = Vec::with_capacity(
+        map.security_findings.len() + map.guard_regressions.len() + actionable_cbom.len(),
+    );
 
     for f in &map.security_findings {
         let sev = SeverityLevel::parse(&f.severity).unwrap_or(SeverityLevel::High);
@@ -205,6 +230,55 @@ pub fn build_sarif_document(map: &SurfaceMap, active_catalog: &[RuleMetadata]) -
                             "startLine": start_line,
                             "snippet": {
                                 "text": gr.snippet
+                            }
+                        }
+                    }
+                }
+            ],
+            "partialFingerprints": {
+                "primaryLocationLineHash": fp
+            }
+        }));
+    }
+
+    for c in actionable_cbom {
+        let sev = SeverityLevel::parse(&c.severity).unwrap_or(SeverityLevel::Medium);
+        let uri = normalize_sarif_uri(&c.file);
+        let start_line = c.line.max(1);
+        let fp = fnv1a_64_hex(&format!(
+            "{}:{}:{}:{}:{}",
+            c.rule_id,
+            c.algorithm,
+            uri,
+            start_line,
+            c.snippet.trim()
+        ));
+        let Some(&rule_index) = rule_idx_map.get(&c.rule_id) else {
+            continue;
+        };
+        let msg = if c.cwe.is_empty() {
+            format!("{} Remediation: {}", c.message, c.remediation)
+        } else {
+            format!("[{}] {} Remediation: {}", c.cwe, c.message, c.remediation)
+        };
+        results.push(json!({
+            "ruleId": c.rule_id,
+            "ruleIndex": rule_index,
+            "level": sev.sarif_level(),
+            "message": {
+                "text": msg
+            },
+            "locations": [
+                {
+                    "physicalLocation": {
+                        "artifactLocation": {
+                            "uri": uri,
+                            "uriBaseId": "%SRCROOT%"
+                        },
+                        "region": {
+                            "startLine": start_line,
+                            "snippet": {
+                                "text": c.snippet
                             }
                         }
                     }
@@ -308,6 +382,8 @@ mod tests {
                 remediation: "Use snprintf or strlcpy.".to_string(),
                 pack: None,
             }],
+            cbom_findings: vec![],
+            cbom_summary: None,
         };
 
         let doc = build_sarif_document(&map, &catalog);
@@ -315,8 +391,8 @@ mod tests {
         assert_eq!(doc["version"], "2.1.0");
         let run = &doc["runs"][0];
         let rules = run["tool"]["driver"]["rules"].as_array().unwrap();
-        // 14 builtin + 1 GUARD-REGRESSION
-        assert_eq!(rules.len(), 15);
+        // 19 builtin + 1 GUARD-REGRESSION
+        assert_eq!(rules.len(), 20);
         assert!(rules.iter().any(|r| r["id"] == "GUARD-REGRESSION"));
 
         let results = run["results"].as_array().unwrap();
@@ -349,5 +425,45 @@ mod tests {
             r1["locations"][0]["physicalLocation"]["region"]["startLine"],
             42
         );
+    }
+
+    #[test]
+    fn sarif_includes_only_actionable_cbom_findings() {
+        let cbom_findings = crate::cbom::scan_text_cbom(
+            "src/crypto.py",
+            "py",
+            "import hashlib, oqs\nfrom cryptography.hazmat.primitives.asymmetric import rsa\nhashlib.md5(b'x')\nrsa.generate_private_key(public_exponent=65537, key_size=3072)\nhashlib.sha256(b'x')\noqs.KeyEncapsulation(\"ML-KEM-768\")\n",
+            None,
+        );
+        assert_eq!(cbom_findings.len(), 4);
+        let summary = crate::cbom::summarize(&cbom_findings);
+        let map = SurfaceMap {
+            root: ".".to_string(),
+            elapsed_ms: 1.0,
+            diff_scoped: false,
+            diff_ref: None,
+            scanned_files: 1,
+            scanned_archives: 0,
+            scanned_binaries: 0,
+            excluded_files: 0,
+            axes_present: vec![],
+            axes_absent: vec![],
+            axis_summaries: vec![],
+            items: vec![],
+            guard_regressions: vec![],
+            security_findings: vec![],
+            cbom_findings,
+            cbom_summary: Some(summary),
+        };
+        let doc = build_sarif_document(&map, &[]);
+        let run = &doc["runs"][0];
+        let results = run["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(results
+            .iter()
+            .any(|r| r["ruleId"] == "PQC-BROKEN-CRYPTO" && r["level"] == "error"));
+        assert!(results
+            .iter()
+            .any(|r| r["ruleId"] == "PQC-QUANTUM-VULN" && r["level"] == "warning"));
     }
 }

@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.112.0
+- feat(cbom,sarif,action): zero-dependency 10-language AST Post-Quantum Cryptography (PQC) CBOM scanner (`ap scan --pqc` / `--cbom <file|->`) classifying broken, quantum-vulnerable, grover-safe, and NIST PQC-ready (`ML-KEM FIPS 203`, `ML-DSA FIPS 204`, `SLH-DSA FIPS 205`, `Falcon`, `X25519MLKEM768`) cryptographic assets into CycloneDX 1.6 CBOM JSON, OASIS SARIF 2.1.0, `--fail-on` gates, MCP `ap_surface`, and `action.yml` (`pqc`, `cbom-file`, `pqc_actionable_count`).
+- feat(scan,mcp): add 5 zero-FP MCP Server security guardrail rules (`AP-MCP-001..005`: shell exec, dynamic SQL interpolation, unrestricted filesystem traversal, environment/credential dump, unauthenticated `0.0.0.0`/wildcard-CORS binding; 19 built-in rules total) strictly gated to MCP server context (`0` FPs on ordinary non-MCP repos).
+- feat(editors): ship ultra-thin zero-dependency VS Code / Cursor extension (`editors/vscode`, `ap-security-pqc`, `.vsix`) consuming local `ap scan --json --pqc|--cbom` with Workspace Trust restrictions, real-time CWE/MCP/PQC diagnostics, CycloneDX 1.6 CBOM export, and offline Pro Rulepack configuration.
+- fix(security): resolve all 8 RustSec dependency advisories (`zip 9.9.0`, `serde_json 1.0.157`) with `cargo audit` CI gate green (`0` vulnerabilities).
+
 ## v2.106.0
 - feat(recall,mcp): zero-dependency sub-millisecond SQLite co-read associative memory graph (`recall_transitions` + `recall_session_reads` with seamless idempotent WAL schema migration, `--cue`/`--when` trigger hints indexed in FTS5, `[1.0, 0.5, 0.25]` 3-step session co-read decay accumulation, `< 0.05` automatic low-weight edge pruning, `ap recall query`/`get`/`link`/`unlink`, Top-3 `--related` associative rule expansion, and MCP `ap_recall` actions `query`/`get`/`link`/`unlink` + `cue`/`related`).
 - fix(mcp,atlas): register `ap_audit` natively in `mcp_tools_schema()` (`tools/list`, 38-tool MCP catalog within `<36KB` / `<7k` inline budget), preserve accurate corpus `guarded`/`total` summary counts in `ap_trace(cross_contract=true, unguarded_only=true)` aligned with `ap_audit`, and enforce Solidity `using ... for Type` / `for *` / `{Lib.fn, freeFn}` receiver and 1st-parameter type validation in `cross_contract` inter-procedural CEI resolution.

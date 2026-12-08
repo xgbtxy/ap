@@ -1,6 +1,6 @@
 # `ap scan` — Zero-Token Deterministic Static Security Scanner
 
-`ap scan` (also accessible via `ap atlas surface --rules`) is a pure-Rust, zero-dependency, deterministic static security scanner built directly into the single `ap` binary. It runs in milliseconds at **0 LLM tokens** and **100% offline** (zero source-code upload), combining Tree-sitter AST scope analysis, comment/string/test masking, Git-diff line scoping, Guard-Regression detection, OASIS SARIF 2.1.0 export, and extensible JSON rulepacks.
+`ap scan` (also accessible via `ap atlas scan` and `ap atlas surface --rules`) is a pure-Rust, zero-dependency, deterministic static security and Post-Quantum Cryptography (PQC) CBOM scanner built directly into the single `ap` binary. It runs in milliseconds at **0 LLM tokens** and **100% offline** (zero source-code upload), combining Tree-sitter AST scope analysis, comment/string/test masking, 19 built-in CWE & MCP Server guardrail rules, 10-language CycloneDX 1.6 CBOM generation, Git-diff line scoping, Guard-Regression detection, OASIS SARIF 2.1.0 export, and extensible JSON rulepacks.
 
 ---
 
@@ -9,7 +9,8 @@
 | Capability | Open-Source Core (`MIT`, Free) | Pro Rulepack (`--rulepack`, Commercial) |
 | :--- | :--- | :--- |
 | **Execution Privacy** | **100% Local & Offline** (0 cloud upload) | **100% Local & Offline** (`ap scan . --rulepack ./pro-rules.json`) |
-| **Built-in High-Precision Rules** | **14 deterministic zero-FP CWE rules** across C/C++, Rust, Go, TS/JS & Python | **Extended deep-audit rulepacks** (Web3/DeFi, Cloud/IAM, FFI/Systems & API Auth) |
+| **Built-in High-Precision Rules** | **19 deterministic zero-FP rules** (14 CWE rules + 5 MCP Server guardrails) | **Extended deep-audit rulepacks** (Web3/DeFi, Cloud/IAM, FFI/Systems & API Auth) |
+| **Post-Quantum CBOM (`--pqc` / `--cbom`)** | **10-language AST PQC scanner + CycloneDX 1.6 CBOM + readiness grade (`A`–`F`)** | Extended PQC policy & compliance rulepacks |
 | **Guard-Regression Detector** | Included (`GUARD-REGRESSION` on removed auth/bounds/reentrancy guards) | Included |
 | **10-Language AST Attack Surface** | Included (`ap atlas surface`) | Included |
 | **Incremental Git-Diff Scoping** | `--diff-ref BASE..HEAD` & `--diff-days N` | `--diff-ref BASE..HEAD` & `--diff-days N` |
@@ -34,20 +35,26 @@ ap scan . --diff-days 7 --fail-on high
 # 4. Combine with an external custom or commercial Pro Rulepack
 ap scan . --rulepack ./examples/custom-rulepack.example.json --sarif ap.sarif --fail-on medium
 
-# 5. Structured JSON output (combines 10-language attack surface + guard_regressions + security_findings)
+# 5. Post-Quantum Cryptography (PQC) discovery + CycloneDX 1.6 CBOM export
+ap scan . --pqc
+ap scan . --cbom cbom.cdx.json --sarif ap-scan.sarif --fail-on high
+ap scan . --cbom - | jq .
+
+# 6. Structured JSON output (combines 10-language attack surface + guard_regressions + security_findings + optional cbom_findings/cbom_summary)
 ap scan . --json
-ap atlas surface . --rules --diff-days 14 --json
+ap scan . --pqc --json
+ap atlas surface . --rules --pqc --diff-days 14 --json
 ```
 
 ### Exit Codes
 
 - `0`: Scan completed and no findings reached `--fail-on` threshold (default `--fail-on none`).
-- `1`: One or more `security_findings` or `guard_regressions` met or exceeded `--fail-on` (`critical`, `high`, `medium`, or `low`), or target path was not found. Note: `--sarif` is always written before exiting `1`.
+- `1`: One or more `security_findings`, `guard_regressions`, or actionable `cbom_findings` (`broken` = `high`, `quantum-vulnerable` = `medium`) met or exceeded `--fail-on` (`critical`, `high`, `medium`, or `low`), or target path was not found. Note: `--sarif` and `--cbom` are always written before exiting `1`.
 - `2`: Invalid CLI flag, malformed `--rulepack` JSON, oversized regex (`> 1 MiB` compiled DFA), oversized target file (`> 2 MB`), or rejected symlink traversal.
 
 ---
 
-## Built-in 14 Deterministic Zero-FP Security Rules
+## Built-in 19 Deterministic Zero-FP Security Rules (14 CWE + 5 MCP Guardrails)
 
 Every built-in rule automatically skips test/fixture/benchmark paths, generated protobuf/bundle artifacts, comments, and Rust `#[cfg(test)]` / `#[test]` blocks, and verifies surrounding AST/scope guards before reporting:
 
@@ -67,8 +74,30 @@ Every built-in rule automatically skips test/fixture/benchmark paths, generated 
 | `TS-LOWS-MALLEABLE` | TS / JS | CWE-347 | `high` | ECDSA / secp256k1 signature verification allowing high-S malleable signatures (`lowS: false` / `allowMalleable: true`). |
 | `TS-URL-PATH-INJECT` | TS / JS | CWE-22 / CWE-88 | `high` | Unencoded `${param}` interpolation inside URL path segments without `encodeURIComponent(...)` or strict allowlist validation. |
 | `PY-REDIRECT-LEAK` | Python | CWE-522 / CWE-601 | `high` | Tree-sitter AST detection of `requests` / `session` / `httpx` calls sending `Authorization` / `Cookie` / `X-API-Key` credentials while allowing cross-origin redirects. |
+| `AP-MCP-001` | MCP (`py`/`ts`/`rust`/`go`) | CWE-78 | `critical` | Unsanitized shell or dynamic subprocess execution (`shell=True`, `os.system`, `exec`/`execSync`, `Command::new("sh"\|"bash"\|"cmd")`) inside an MCP tool handler using tool arguments. |
+| `AP-MCP-002` | MCP (`py`/`ts`/`rust`/`go`) | CWE-89 | `high` | Dynamic SQL string interpolation or concatenation inside an MCP tool handler (`f"SELECT ..."`, `` `SELECT ... ${...}` ``, `format!`, `fmt.Sprintf`, `+`) instead of bind parameters. |
+| `AP-MCP-003` | MCP (`py`/`ts`/`rust`/`go`) | CWE-22 | `high` | Unrestricted filesystem read/write/delete inside an MCP tool handler derived from tool inputs without path canonicalization and base-directory containment (`resolve`/`realpath`/`canonicalize` + `starts_with`/`is_relative_to`). |
+| `AP-MCP-004` | MCP (`py`/`ts`/`rust`/`go`) | CWE-200 / CWE-522 | `high` | Whole-environment or secret credential exposure (`os.environ`, `process.env`, `std::env::vars()`, `os.Environ()`) serialized into MCP tool responses or outbound requests. |
+| `AP-MCP-005` | MCP (`py`/`ts`/`rust`/`go`) | CWE-668 / CWE-306 | `medium` | MCP HTTP/SSE server binding to `0.0.0.0` (all interfaces) without authentication middleware/token verification, or combining wildcard CORS (`*`) with credentials enabled. |
+
+> **Zero-FP MCP Context Gate**: All `AP-MCP-001..005` rules are strictly gated to files establishing an MCP server context (`@modelcontextprotocol/sdk`, `McpServer`, `FastMCP`, `@mcp.tool`, `server.tool`, `CallToolRequestSchema`, `rmcp` `#[tool]`, `mark3labs/mcp-go` `AddTool`, etc.), guaranteeing **0 false positives** in ordinary non-MCP repositories.
 
 When `--diff-days` or `--diff-ref` is supplied, `ap scan` also emits **`GUARD-REGRESSION`** (`CWE-284/CWE-693`, `high`) in both CLI output and SARIF 2.1.0 whenever a commit deletes an existing security/bounds/reentrancy guard without restoring it in the same hunk.
+
+---
+
+## Post-Quantum Cryptography (PQC) & CycloneDX 1.6 CBOM (`--pqc` / `--cbom`)
+
+Pass `--pqc` or `--cbom [FILE]` (defaults to `cbom.cdx.json`; pass `-` for stdout) to discover cryptographic algorithms across all 10 native AST languages (`rust`, `python`, `typescript`/`javascript`, `go`, `java`, `c`, `cpp`, `solidity`, `vyper`, `move`) with comment, docstring, test-block, and prose-string masking:
+
+| Status | Rule ID | Severity | NIST Quantum Level | Representative Algorithms | SARIF / `--fail-on` |
+| :--- | :--- | :---: | :---: | :--- | :--- |
+| `broken` | `PQC-BROKEN-CRYPTO` | `high` | `0` | MD5, SHA-1, DES, 3DES, RC4, AES-ECB, RSA `< 2048`-bit | Actionable (`error`) |
+| `quantum-vulnerable` | `PQC-QUANTUM-VULN` | `medium` | `0` | RSA (`>= 2048`), ECDSA (P-256/P-384/secp256k1), Ed25519, ECDH, X25519, DH, DSA, ElGamal, BLS12-381 | Actionable (`warning`) |
+| `grover-safe` | `PQC-GROVER-SAFE` | `low` | `1` / `3` | AES-256-GCM, ChaCha20-Poly1305, SHA-256/384/512, SHA3, Keccak-256, BLAKE3, HKDF, Argon2 | Inventory only |
+| `pqc-ready` | `PQC-READY` | `low` | `1` / `2` / `3` / `5` | ML-KEM (FIPS 203 / Kyber), ML-DSA (FIPS 204 / Dilithium), SLH-DSA (FIPS 205 / SPHINCS+), Falcon / FN-DSA, hybrid `X25519MLKEM768` | Inventory only |
+
+`--cbom` emits a standards-compliant **CycloneDX 1.6** document (`bomFormat: "CycloneDX"`, `specVersion: "1.6"`, `components[].type = "cryptographic-asset"`, `cryptoProperties.algorithmProperties`, OIDs, and `evidence.occurrences[]` file/line locations) plus a repository readiness score (`0–100%`) and letter grade (`A`–`F`, capped at `D` whenever `broken` cryptography is present).
 
 ---
 
@@ -102,6 +131,8 @@ jobs:
           path: "."
           diff-ref: ${{ github.event_name == 'pull_request' && format('{0}...HEAD', github.event.pull_request.base.sha) || '' }}
           sarif-file: "ap-scan.sarif"
+          pqc: "true"
+          cbom-file: "cbom.cdx.json"
           fail-on: "high"
           upload-sarif: "true"
 ```

@@ -1,3 +1,4 @@
+pub use crate::cbom::{CbomFinding, CbomSummary};
 pub use crate::security_rules::{FailOnThreshold, SecurityFinding, SecurityRuleEngine};
 pub use crate::surface_diff::{GuardRegression, SurfaceDiffSpec};
 use ignore::WalkBuilder;
@@ -103,6 +104,10 @@ pub struct SurfaceMap {
     pub guard_regressions: Vec<GuardRegression>,
     #[serde(default)]
     pub security_findings: Vec<SecurityFinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cbom_findings: Vec<CbomFinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cbom_summary: Option<CbomSummary>,
 }
 
 fn is_zero(v: &usize) -> bool {
@@ -2781,11 +2786,36 @@ pub fn try_build_surface_map_with_rules(
     diff_spec: Option<&SurfaceDiffSpec>,
     rule_engine: Option<&SecurityRuleEngine>,
 ) -> Result<SurfaceMap, String> {
+    try_build_surface_map_with_rules_and_pqc(
+        root,
+        max_files,
+        max_per_axis,
+        include_vendor,
+        include_binaries,
+        excludes,
+        diff_spec,
+        rule_engine,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn try_build_surface_map_with_rules_and_pqc(
+    root: &Path,
+    max_files: usize,
+    max_per_axis: usize,
+    include_vendor: bool,
+    include_binaries: bool,
+    excludes: &[String],
+    diff_spec: Option<&SurfaceDiffSpec>,
+    rule_engine: Option<&SecurityRuleEngine>,
+    enable_pqc: bool,
+) -> Result<SurfaceMap, String> {
     let t0 = Instant::now();
     let rules_active = rule_engine
         .map(SecurityRuleEngine::is_active)
         .unwrap_or(false);
-    if rules_active {
+    if rules_active || enable_pqc {
         crate::security_rules::ensure_no_symlink_traversal(root)?;
     }
     let rules = axis_rules();
@@ -2799,6 +2829,7 @@ pub fn try_build_surface_map_with_rules(
     let mut diff_ref: Option<String> = None;
     let mut guard_regressions: Vec<GuardRegression> = Vec::new();
     let mut security_findings: Vec<SecurityFinding> = Vec::new();
+    let mut cbom_findings: Vec<CbomFinding> = Vec::new();
 
     let hard_skip = [
         ".git",
@@ -2992,6 +3023,19 @@ pub fn try_build_surface_map_with_rules(
                         ));
                     }
                 }
+                if enable_pqc {
+                    if plan.all_new {
+                        cbom_findings
+                            .extend(crate::cbom::scan_text_cbom(rel, &ext, post_text, None));
+                    } else if !plan.added_ranges.is_empty() {
+                        cbom_findings.extend(crate::cbom::scan_text_cbom(
+                            rel,
+                            &ext,
+                            post_text,
+                            Some(&plan.added_ranges),
+                        ));
+                    }
+                }
                 scanned_files += 1;
                 guard_regressions.extend(crate::surface_diff::detect_file_guard_regressions(
                     rel,
@@ -3059,17 +3103,24 @@ pub fn try_build_surface_map_with_rules(
                         let cap = raw.len().min(1_048_576);
                         let text = String::from_utf8_lossy(&raw[..cap]);
                         scan_text_into(&rel, &text, false, rules, &mut acc);
-                        if let Some(eng) = rule_engine.filter(|e| e.is_active()) {
+                        if rules_active || enable_pqc {
                             let full_text = String::from_utf8_lossy(&raw);
-                            security_findings.extend(
-                                crate::security_rules::scan_text_security_rules(
-                                    &rel, &ext, &full_text, None, eng,
-                                ),
-                            );
+                            if let Some(eng) = rule_engine.filter(|e| e.is_active()) {
+                                security_findings.extend(
+                                    crate::security_rules::scan_text_security_rules(
+                                        &rel, &ext, &full_text, None, eng,
+                                    ),
+                                );
+                            }
+                            if enable_pqc {
+                                cbom_findings.extend(crate::cbom::scan_text_cbom(
+                                    &rel, &ext, &full_text, None,
+                                ));
+                            }
                         }
                         scanned_files += 1;
                     }
-                } else if !rules_active {
+                } else if !(rules_active || enable_pqc) {
                     if let Ok(file) = fs::File::open(root) {
                         let mut raw = Vec::new();
                         if file.take(1_048_576).read_to_end(&mut raw).is_ok() {
@@ -3182,11 +3233,16 @@ pub fn try_build_surface_map_with_rules(
             let cap = raw.len().min(768_000);
             let text = String::from_utf8_lossy(&raw[..cap]);
             scan_text_into(&rel, &text, false, rules, &mut acc);
-            if let Some(eng) = rule_engine.filter(|e| e.is_active()) {
+            if rules_active || enable_pqc {
                 let full_text = String::from_utf8_lossy(&raw);
-                security_findings.extend(crate::security_rules::scan_text_security_rules(
-                    &rel, &ext, &full_text, None, eng,
-                ));
+                if let Some(eng) = rule_engine.filter(|e| e.is_active()) {
+                    security_findings.extend(crate::security_rules::scan_text_security_rules(
+                        &rel, &ext, &full_text, None, eng,
+                    ));
+                }
+                if enable_pqc {
+                    cbom_findings.extend(crate::cbom::scan_text_cbom(&rel, &ext, &full_text, None));
+                }
             }
             scanned_files += 1;
         }
@@ -3388,6 +3444,13 @@ pub fn try_build_surface_map_with_rules(
             .retain(|f| seen_findings.insert((f.file.clone(), f.line, f.rule_id.clone())));
     }
 
+    let cbom_summary = if enable_pqc {
+        crate::cbom::finalize_findings(&mut cbom_findings);
+        Some(crate::cbom::summarize(&cbom_findings))
+    } else {
+        None
+    };
+
     Ok(SurfaceMap {
         root: root.to_string_lossy().to_string(),
         elapsed_ms: (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0,
@@ -3403,6 +3466,8 @@ pub fn try_build_surface_map_with_rules(
         items: final_items,
         guard_regressions,
         security_findings,
+        cbom_findings,
+        cbom_summary,
     })
 }
 
@@ -3544,6 +3609,35 @@ pub fn render_scan_md(map: &SurfaceMap, active_rules_count: usize) -> String {
             out.push(format!(
                 "- [HIGH] `GUARD-REGRESSION` (CWE-284/CWE-693) `{}:{}` (`{}`) — removed `{}` (`- {}`)",
                 gr.file, gr.line, gr.enclosing_symbol, gr.removed_guard, gr.snippet
+            ));
+        }
+    }
+    if let Some(ref cbom) = map.cbom_summary {
+        out.push(format!(
+            "\n## Post-Quantum Cryptography Readiness — Grade `{}` ({:.1}%)",
+            cbom.readiness_grade, cbom.readiness_score_pct
+        ));
+        out.push(format!(
+            "- **Assets**: {} distinct ({} occurrences) — broken: {}, quantum-vulnerable: {}, grover-safe: {}, pqc-ready: {}",
+            cbom.total_assets,
+            cbom.total_occurrences,
+            cbom.broken_crypto,
+            cbom.quantum_vulnerable,
+            cbom.grover_safe,
+            cbom.pqc_ready
+        ));
+        for c in map.cbom_findings.iter().filter(|c| c.is_actionable()) {
+            out.push(format!(
+                "- [{}] `{}` `{}` ({}) `{}:{}` — {}\n  - Snippet: `{}`\n  - Remediation: {}",
+                c.severity.to_ascii_uppercase(),
+                c.rule_id,
+                c.algorithm,
+                c.status,
+                c.file,
+                c.line,
+                c.message,
+                c.snippet,
+                c.remediation
             ));
         }
     }

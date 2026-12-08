@@ -1,0 +1,125 @@
+{
+  "name": "ap-security-pqc",
+  "displayName": "ap — Zero-Token Security & Post-Quantum CBOM Scanner",
+  "description": "Zero-token deterministic SAST (14 CWE rules + 5 MCP guardrails + Guard-Regression) and Post-Quantum (PQC) CycloneDX 1.6 CBOM scanner powered by the local ap binary.",
+  "publisher": "xgbtxy",
+  "version": "0.1.0",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/xgbtxy/ap.git",
+    "directory": "editors/vscode"
+  },
+  "icon": "images/icon.png",
+  "badges": [
+    {
+      "url": "https://img.shields.io/badge/license-MIT-blue.svg",
+      "href": "https://github.com/xgbtxy/ap/blob/main/LICENSE",
+      "description": "MIT License"
+    }
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "The ap binary and rulepack paths are not honored from untrusted workspace settings.",
+      "restrictedConfigurations": [
+        "ap.binaryPath",
+        "ap.rulepackPath"
+      ]
+    }
+  },
+  "homepage": "https://xgbtxy.github.io/ap/",
+  "bugs": "https://github.com/xgbtxy/ap/issues",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Linters",
+    "Programming Languages",
+    "Other"
+  ],
+  "keywords": [
+    "security",
+    "sast",
+    "cbom",
+    "post-quantum",
+    "pqc",
+    "cyclonedx",
+    "sarif",
+    "cwe",
+    "mcp",
+    "rust",
+    "cursor"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "ap.scanWorkspace",
+        "title": "ap: Scan Workspace (Security + PQC CBOM)"
+      },
+      {
+        "command": "ap.scanCurrentFile",
+        "title": "ap: Scan Current File"
+      },
+      {
+        "command": "ap.exportCbom",
+        "title": "ap: Export CycloneDX 1.6 CBOM JSON"
+      },
+      {
+        "command": "ap.openProRulepack",
+        "title": "ap: Configure Pro Rulepack"
+      }
+    ],
+    "configuration": {
+      "title": "ap Security & PQC CBOM",
+      "properties": {
+        "ap.binaryPath": {
+          "type": "string",
+          "default": "ap",
+          "description": "Path to the local ap CLI binary (defaults to 'ap' on PATH)."
+        },
+        "ap.rulepackPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to an offline JSON rulepack (schema_version: 1) or Pro Rulepack from https://xgbtxy.github.io/ap/."
+        },
+        "ap.scanOnSave": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically scan the saved file on save with debouncing."
+        },
+        "ap.enableCbom": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable Post-Quantum Cryptography (PQC) CBOM asset discovery during scans."
+        },
+        "ap.failOn": {
+          "type": "string",
+          "enum": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "critical"
+          ],
+          "default": "none",
+          "description": "Severity threshold forwarded to ap scan --fail-on (diagnostics are still parsed on exit code 1)."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "test": "node --experimental-strip-types --test test/parser.test.mjs",
+    "package": "npm run compile && npx @vscode/vsce package --no-dependencies"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.6.0"
+  }
+}

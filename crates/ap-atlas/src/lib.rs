@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand};
 use ignore::WalkBuilder;
+pub mod cbom;
 pub mod changes;
 pub mod cross_contract;
 pub mod deps;
@@ -309,9 +310,15 @@ enum SubCmd {
         /// Scope surface scan & Guard-Regression detector to an explicit Git diff ref/range (e.g. `HEAD~10..HEAD` or `v1.0.0..HEAD`)
         #[arg(long = "diff-ref")]
         diff_ref: Option<String>,
-        /// Run deterministic zero-FP static security rules (14 CWE-mapped rules across C/C++, Rust, Go, TS/JS & Python)
+        /// Run deterministic zero-FP static security rules (19 built-in CWE + MCP guardrail rules)
         #[arg(long)]
         rules: bool,
+        /// Discover cryptographic assets and classify Post-Quantum Cryptography (PQC) readiness
+        #[arg(long)]
+        pqc: bool,
+        /// Discover cryptographic assets and write CycloneDX 1.6 CBOM JSON (`-` for stdout; defaults to `cbom.cdx.json`)
+        #[arg(long, value_name = "FILE")]
+        cbom: Option<String>,
         /// Optional path to a custom JSON rulepack (`schema_version: 1`)
         #[arg(long)]
         rulepack: Option<String>,
@@ -324,7 +331,7 @@ enum SubCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Deterministic static security scanner (14 built-in CWE rules + Guard-Regression + SARIF 2.1.0 + `--rulepack`)
+    /// Deterministic static security & Post-Quantum CBOM scanner (19 built-in CWE/MCP rules + Guard-Regression + CycloneDX 1.6 + SARIF 2.1.0)
     Scan {
         #[arg(default_value = ".")]
         root: String,
@@ -346,6 +353,12 @@ enum SubCmd {
         /// Scope scan strictly to an explicit Git diff ref/range (e.g. `HEAD~1..HEAD` or `origin/main...HEAD`)
         #[arg(long = "diff-ref")]
         diff_ref: Option<String>,
+        /// Discover cryptographic assets and classify Post-Quantum Cryptography (PQC) readiness
+        #[arg(long)]
+        pqc: bool,
+        /// Discover cryptographic assets and write CycloneDX 1.6 CBOM JSON (`-` for stdout; defaults to `cbom.cdx.json`)
+        #[arg(long, value_name = "FILE")]
+        cbom: Option<String>,
         /// Write OASIS SARIF 2.1.0 report to file
         #[arg(long)]
         sarif: Option<String>,
@@ -2508,6 +2521,8 @@ fn run_surface_or_scan_cmd(
     diff_days: Option<u32>,
     diff_ref: Option<String>,
     enable_rules: bool,
+    enable_pqc: bool,
+    cbom_out: Option<String>,
     rulepack: Option<String>,
     sarif_out: Option<String>,
     fail_on: String,
@@ -2572,7 +2587,10 @@ fn run_surface_or_scan_cmd(
         None
     };
 
-    let map = match surface::try_build_surface_map_with_rules(
+    let cbom_target = cbom_out.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let want_pqc = enable_pqc || cbom_target.is_some();
+
+    let map = match surface::try_build_surface_map_with_rules_and_pqc(
         &root_p,
         max_files,
         max_per_axis,
@@ -2581,6 +2599,7 @@ fn run_surface_or_scan_cmd(
         &merged_excludes,
         diff_spec.as_ref(),
         engine_opt.as_ref(),
+        want_pqc,
     ) {
         Ok(m) => m,
         Err(e) => {
@@ -2605,12 +2624,22 @@ fn run_surface_or_scan_cmd(
         }
     }
 
-    if json {
-        println!("{}", serde_json::to_string_pretty(&map).unwrap_or_default());
-    } else if scan_mode {
-        print!("{}", surface::render_scan_md(&map, active_catalog.len()));
-    } else {
-        print!("{}", surface::render_surface_md(&map));
+    if let Some(cbom_dest) = cbom_target {
+        let cdx = cbom::build_cyclonedx_cbom(&map.cbom_findings, &root);
+        if let Err(e) = cbom::write_cbom_output(cbom_dest, &cdx) {
+            emit_err(json, &format!("[atlas] {e}"));
+            return 2;
+        }
+    }
+
+    if cbom_target != Some("-") {
+        if json {
+            println!("{}", serde_json::to_string_pretty(&map).unwrap_or_default());
+        } else if scan_mode {
+            print!("{}", surface::render_scan_md(&map, active_catalog.len()));
+        } else {
+            print!("{}", surface::render_surface_md(&map));
+        }
     }
 
     let failed_by_rule = map
@@ -2619,16 +2648,69 @@ fn run_surface_or_scan_cmd(
         .any(|f| fail_threshold.triggers_on(&f.severity));
     let failed_by_guard_reg =
         !map.guard_regressions.is_empty() && fail_threshold.triggers_on("high");
+    let failed_by_pqc = map
+        .cbom_findings
+        .iter()
+        .filter(|c| c.is_actionable())
+        .any(|c| fail_threshold.triggers_on(&c.severity));
 
-    if failed_by_rule || failed_by_guard_reg {
+    if failed_by_rule || failed_by_guard_reg || failed_by_pqc {
         1
     } else {
         0
     }
 }
 
+fn normalize_cbom_argv(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len() + 1);
+    let mut i = 0usize;
+    while i < args.len() {
+        let cur = &args[i];
+        if cur == "--" {
+            out.extend_from_slice(&args[i..]);
+            break;
+        }
+        if cur == "--cbom=" {
+            out.push("--cbom".to_string());
+            out.push(cbom::DEFAULT_CBOM_FILE.to_string());
+            i += 1;
+            continue;
+        }
+        if cur == "--cbom" {
+            out.push(cur.clone());
+            match args.get(i + 1).map(String::as_str) {
+                None => {
+                    out.push(cbom::DEFAULT_CBOM_FILE.to_string());
+                }
+                Some("-") => {
+                    out.push("-".to_string());
+                    i += 1;
+                }
+                Some(next)
+                    if next.starts_with('-')
+                        || next == "."
+                        || next == ".."
+                        || Path::new(next).is_dir() =>
+                {
+                    out.push(cbom::DEFAULT_CBOM_FILE.to_string());
+                }
+                Some(next) => {
+                    out.push(next.to_string());
+                    i += 1;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        out.push(cur.clone());
+        i += 1;
+    }
+    out
+}
+
 pub fn run_cli(args: &[String]) -> i32 {
-    let cli = match Cli::try_parse_from(args) {
+    let norm_args = normalize_cbom_argv(args);
+    let cli = match Cli::try_parse_from(&norm_args) {
         Ok(c) => c,
         Err(e) => {
             let code = if e.use_stderr() { 2 } else { 0 };
@@ -2868,6 +2950,8 @@ pub fn run_cli(args: &[String]) -> i32 {
             diff_days,
             diff_ref,
             rules,
+            pqc,
+            cbom,
             rulepack,
             sarif,
             fail_on,
@@ -2884,6 +2968,8 @@ pub fn run_cli(args: &[String]) -> i32 {
                 diff_days,
                 diff_ref,
                 rules,
+                pqc,
+                cbom,
                 rulepack,
                 sarif,
                 fail_on,
@@ -2900,6 +2986,8 @@ pub fn run_cli(args: &[String]) -> i32 {
             exclude_file,
             diff_days,
             diff_ref,
+            pqc,
+            cbom,
             sarif,
             rulepack,
             fail_on,
@@ -2916,6 +3004,8 @@ pub fn run_cli(args: &[String]) -> i32 {
                 diff_days,
                 diff_ref,
                 true,
+                pqc,
+                cbom,
                 rulepack,
                 sarif,
                 fail_on,

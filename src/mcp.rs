@@ -709,19 +709,23 @@ fn mcp_tools_schema() -> Value {
         }),
         json!({
             "name": "ap_surface",
-            "description": "Multi-axis guard-aware entrypoint & sink surface mapper (<150ms in-process): scans source, manifests, minified bundles, archives (.asar/.vsix/.zip/.jar) & optional binaries across 9 axes with noise `--exclude` filtering.",
+            "description": "Multi-axis AST surface, 19-rule CWE/MCP scanner & PQC CBOM mapper (<150ms): scans source, archives & optional binaries.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Directory, file, archive (.asar/.vsix/.zip/.jar), or native binary to scan (default: '.')" },
-                    "max_files": { "type": "integer", "description": "Max files to scan (default: 1500)" },
-                    "max_per_axis": { "type": "integer", "description": "Max ranked diverse items per axis (default: 12)" },
-                    "include_vendor": { "type": "boolean", "description": "Also scan gitignored/vendor directories (default: false)" },
-                    "include_binaries": { "type": "boolean", "description": "Also scan native .exe/.dll/.so/.dylib binary strings/imports (default: false)" },
-                    "exclude": { "type": "array", "items": { "type": "string" }, "description": "Exclude globs/substrings/re: patterns" },
-                    "exclude_file": { "type": "string", "description": "File with one exclude pattern per line" },
-                    "diff_days": { "type": "integer", "description": "Optional Git diff window in days (e.g. 14): scans only changed files/lines/AST symbols since N days ago + uncommitted edits and runs deterministic Guard-Regression detection" },
-                    "diff_ref": { "type": "string", "description": "Optional explicit Git diff ref/range (e.g. 'HEAD~10..HEAD' or 'v1.0.0..HEAD') for diff-scoped surface + Guard-Regression scan" }
+                    "path": { "type": "string", "description": "Directory, file, archive, or binary (default: '.')" },
+                    "max_files": { "type": "integer", "description": "Max files (default: 1500)" },
+                    "max_per_axis": { "type": "integer", "description": "Max items/axis (default: 12)" },
+                    "include_vendor": { "type": "boolean", "description": "Include gitignored/vendor dirs" },
+                    "include_binaries": { "type": "boolean", "description": "Scan native binary strings/imports" },
+                    "exclude": { "type": "array", "items": { "type": "string" }, "description": "Exclude globs/substrings/re:" },
+                    "exclude_file": { "type": "string", "description": "File with exclude patterns" },
+                    "diff_days": { "type": "integer", "description": "Git diff window in days + Guard-Regression" },
+                    "diff_ref": { "type": "string", "description": "Git diff ref/range (e.g. 'HEAD~10..HEAD') + Guard-Regression" },
+                    "rules": { "type": "boolean", "description": "Run 19 CWE + MCP rules" },
+                    "rulepack": { "type": "string", "description": "External JSON rulepack path" },
+                    "pqc": { "type": "boolean", "description": "Run 10-lang PQC CBOM scan" },
+                    "cbom_file": { "type": "string", "description": "Write CycloneDX 1.6 CBOM JSON" }
                 }
             }
         }),
@@ -4437,7 +4441,32 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
                     diff_ref,
                 },
             );
-            let map = match ap_atlas::surface::try_build_surface_map_with_options(
+            let enable_rules = args.get("rules").and_then(Value::as_bool).unwrap_or(false);
+            let rulepack_p = args
+                .get("rulepack")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from);
+            let engine_opt = if enable_rules || rulepack_p.is_some() {
+                match ap_atlas::security_rules::SecurityRuleEngine::from_options(
+                    true,
+                    rulepack_p.as_deref(),
+                ) {
+                    Ok(eng) => Some(eng),
+                    Err(e) => return (false, format!("[atlas] {e}")),
+                }
+            } else {
+                None
+            };
+            let cbom_file = args
+                .get("cbom_file")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "-");
+            let enable_pqc =
+                args.get("pqc").and_then(Value::as_bool).unwrap_or(false) || cbom_file.is_some();
+            let map = match ap_atlas::surface::try_build_surface_map_with_rules_and_pqc(
                 root_p,
                 max_files,
                 max_per_axis,
@@ -4445,10 +4474,18 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
                 include_binaries,
                 &excludes,
                 diff_spec.as_ref(),
+                engine_opt.as_ref(),
+                enable_pqc,
             ) {
                 Ok(m) => m,
                 Err(e) => return (false, format!("[atlas] {e}")),
             };
+            if let Some(cf) = cbom_file {
+                let cdx = ap_atlas::cbom::build_cyclonedx_cbom(&map.cbom_findings, root);
+                if let Err(e) = ap_atlas::cbom::write_cbom_output(cf, &cdx) {
+                    return (false, format!("[atlas] {e}"));
+                }
+            }
             let js = serde_json::to_string_pretty(&map).unwrap_or_default();
             record_sub("surface", 0, js.len() as u64, 0, 1, "mcp-surface");
             (true, js)
