@@ -20,15 +20,21 @@ struct ReadCli {
     target: String,
     /// Optional extra file paths to read in the same batch call (up to 12 files)
     extra_targets: Vec<String>,
-    /// Optional Tree-sitter AST symbol name(s) to extract cleanly (comma-separated, e.g. `handle_rpc_request,Engine.commit`)
-    #[arg(long)]
-    symbol: Option<String>,
+    /// Optional Tree-sitter AST symbol name(s) to extract cleanly (repeatable or comma-separated, e.g. `--symbol foo --symbol bar` or `--symbol handle_rpc_request,Engine.commit`)
+    #[arg(long, action = clap::ArgAction::Append)]
+    symbol: Vec<String>,
     /// Emit ONLY the compact Tree-sitter symbol outline (for code) or heading outline (for Markdown)
     #[arg(long)]
     outline: bool,
     /// Optional line range or comma-separated batch ranges (e.g. `1-120` or `10-40,120-160,300-340`)
     #[arg(long)]
     lines: Option<String>,
+    /// Convenience 1-based start line (synthesizes `--lines start-end` when `--lines` is omitted)
+    #[arg(long)]
+    start: Option<usize>,
+    /// Convenience 1-based end line (inclusive; synthesizes `--lines start-end` when `--lines` is omitted)
+    #[arg(long)]
+    end: Option<usize>,
     /// Read only the first N lines (convenience alias for `--lines 1-N`)
     #[arg(long)]
     limit: Option<usize>,
@@ -670,10 +676,15 @@ fn parse_line_window(spec: &str, total: usize) -> Option<(usize, usize)> {
     let norm = spec.trim().replace(':', "-");
     let (a, b) = norm.split_once('-')?;
     let s = a.trim().parse::<usize>().ok()?.max(1);
-    let b_num = b.trim().parse::<usize>().ok()?;
+    let b_trim = b.trim();
     if total == 0 {
         return Some((1, 0));
     }
+    let b_num = if b_trim.is_empty() {
+        total
+    } else {
+        b_trim.parse::<usize>().ok()?
+    };
     let e = b_num.max(s).min(total);
     Some((s, e))
 }
@@ -882,15 +893,37 @@ fn split_virtual_archive_target(target: &str) -> Option<(String, String)> {
     None
 }
 
-pub fn run_cli(args: &[String]) -> i32 {
-    let mut cli = match ReadCli::try_parse_from(args) {
-        Ok(c) => c,
-        Err(e) => {
-            let code = if e.use_stderr() { 2 } else { 0 };
-            let _ = e.print();
-            return code;
+fn normalize_read_cli(cli: &mut ReadCli) -> Result<(), String> {
+    if cli.lines.is_none() && (cli.start.is_some() || cli.end.is_some()) {
+        if let Some(s) = cli.start {
+            if s < 1 {
+                return Err("[ap read] invalid --start 0 (must be >= 1)".to_string());
+            }
         }
-    };
+        if let Some(e) = cli.end {
+            if e < 1 {
+                return Err("[ap read] invalid --end 0 (must be >= 1)".to_string());
+            }
+        }
+        let s = cli.start.unwrap_or(1);
+        let e_opt = match cli.end {
+            Some(end_ln) => Some(end_ln),
+            None => cli
+                .limit
+                .filter(|&n| n > 0)
+                .map(|n| s.saturating_add(n - 1)),
+        };
+        if let Some(e) = e_opt {
+            if s > e {
+                return Err(format!(
+                    "[ap read] invalid line range: --start {s} must be <= --end {e}"
+                ));
+            }
+            cli.lines = Some(format!("{s}-{e}"));
+        } else {
+            cli.lines = Some(format!("{s}-"));
+        }
+    }
     if cli.lines.is_none() && cli.tail.is_none() {
         if let Some(n) = cli.limit.filter(|&n| n > 0) {
             cli.lines = Some(format!("1-{n}"));
@@ -900,6 +933,47 @@ pub fn run_cli(args: &[String]) -> i32 {
         if let Some(c) = cli.chars {
             cli.max_chars = c.max(200);
         }
+    }
+    Ok(())
+}
+
+fn merge_dedup_symbols(raw_symbols: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for raw in raw_symbols {
+        for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if seen.insert(tok.to_string()) {
+                out.push(tok.to_string());
+            }
+        }
+    }
+    out
+}
+
+pub fn run_cli(args: &[String]) -> i32 {
+    let mut cli = match ReadCli::try_parse_from(args) {
+        Ok(c) => c,
+        Err(e) => {
+            let code = if e.use_stderr() { 2 } else { 0 };
+            let _ = e.print();
+            return code;
+        }
+    };
+    if let Err(msg) = normalize_read_cli(&mut cli) {
+        if cli.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": false,
+                    "target": cli.target,
+                    "error": msg,
+                }))
+                .unwrap_or_default()
+            );
+        } else {
+            eprintln!("{msg}");
+        }
+        return 2;
     }
 
     if !cli.extra_targets.is_empty() {
@@ -2377,23 +2451,19 @@ fn read_single_target(
                 ));
             }
         }
-    } else if let Some(ref sym_spec) = cli.symbol {
+    } else if !cli.symbol.is_empty() {
         if ap_splice::ast::language_for_ext(&ext).is_none() {
             return Err((
                 2,
                 format!("[ap read] --symbol requires a supported AST code file (Py/TS/JS/Go/Rust/C/C++/Solidity/Vyper/Move), got `.{ext}`"),
             ));
         }
-        let wanted: Vec<&str> = sym_spec
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
+        let wanted = merge_dedup_symbols(&cli.symbol);
         if wanted.is_empty() {
             return Err((2, "[ap read] empty --symbol value".to_string()));
         }
         let mut blocks = Vec::new();
-        for sym in wanted.into_iter().take(12) {
+        for sym in wanted.iter().take(12) {
             let (kind, qual, s_ln, e_ln) =
                 if let Some(sp) = ap_splice::ast::find_symbol_span(&converted, &ext, sym) {
                     (sp.kind, sp.qual, sp.start_line, sp.end_line)
@@ -2768,4 +2838,105 @@ fn read_single_target(
         "content": rendered,
     });
     Ok((rendered, jv))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_cli_start_end_synthesis_validation_and_lines_compat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("sample.rs");
+        fs::write(
+            &file,
+            "fn alpha() -> i32 {\n    1\n}\n\nfn beta() -> i32 {\n    2\n}\n\nfn gamma() -> i32 {\n    3\n}\n",
+        )
+        .unwrap();
+        let path_s = file.to_string_lossy().to_string();
+
+        // --start + --end synthesizes start-end
+        let mut cli =
+            ReadCli::try_parse_from(["read", &path_s, "--start", "5", "--end", "7"]).unwrap();
+        normalize_read_cli(&mut cli).unwrap();
+        assert_eq!(cli.lines.as_deref(), Some("5-7"));
+        let (rendered, _) = read_single_target(&cli, &path_s).unwrap();
+        assert!(rendered.contains("fn beta()"));
+        assert!(!rendered.contains("fn alpha()"));
+        assert!(!rendered.contains("fn gamma()"));
+
+        // Explicit --lines takes precedence and stays 100% compatible
+        let mut cli_lines = ReadCli::try_parse_from([
+            "read", &path_s, "--lines", "1-3", "--start", "5", "--end", "7",
+        ])
+        .unwrap();
+        normalize_read_cli(&mut cli_lines).unwrap();
+        assert_eq!(cli_lines.lines.as_deref(), Some("1-3"));
+
+        // Validation: start == 0 and start > end fail cleanly with exit code 2
+        let mut cli_zero = ReadCli::try_parse_from(["read", &path_s, "--start", "0"]).unwrap();
+        assert!(normalize_read_cli(&mut cli_zero).is_err());
+        assert_eq!(
+            run_cli(&[
+                "read".to_string(),
+                path_s.clone(),
+                "--start".to_string(),
+                "0".to_string(),
+            ]),
+            2
+        );
+
+        let mut cli_inv =
+            ReadCli::try_parse_from(["read", &path_s, "--start", "8", "--end", "4"]).unwrap();
+        assert!(normalize_read_cli(&mut cli_inv).is_err());
+        assert_eq!(
+            run_cli(&[
+                "read".to_string(),
+                path_s,
+                "--start".to_string(),
+                "8".to_string(),
+                "--end".to_string(),
+                "4".to_string(),
+            ]),
+            2
+        );
+    }
+
+    #[test]
+    fn read_cli_repeatable_and_comma_separated_symbols_merge_and_dedup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("funcs.rs");
+        fs::write(
+            &file,
+            "pub fn first_fn() -> u32 { 10 }\npub fn second_fn() -> u32 { 20 }\npub fn third_fn() -> u32 { 30 }\n",
+        )
+        .unwrap();
+        let path_s = file.to_string_lossy().to_string();
+
+        let mut cli = ReadCli::try_parse_from([
+            "read",
+            &path_s,
+            "--symbol",
+            "first_fn,second_fn",
+            "--symbol",
+            "second_fn",
+            "--symbol",
+            "third_fn,first_fn",
+        ])
+        .unwrap();
+        normalize_read_cli(&mut cli).unwrap();
+        assert_eq!(
+            merge_dedup_symbols(&cli.symbol),
+            vec!["first_fn", "second_fn", "third_fn"]
+        );
+
+        let (rendered, _) = read_single_target(&cli, &path_s).unwrap();
+        assert!(
+            rendered.contains("[3 AST symbol(s)"),
+            "expected 3 deduplicated symbols, got:\n{rendered}"
+        );
+        assert_eq!(rendered.matches("## function first_fn").count(), 1);
+        assert_eq!(rendered.matches("## function second_fn").count(), 1);
+        assert_eq!(rendered.matches("## function third_fn").count(), 1);
+    }
 }

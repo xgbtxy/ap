@@ -90,6 +90,12 @@ enum TopCmd {
     },
     /// Universal .gitignore-aware regex search with enclosing AST symbol spans + .docx/.xlsx/GBK
     Search { pattern: Option<String> },
+    /// Sub-50ms Tree-sitter structural map, security surface, diff impact & call-chain tracer
+    #[command(alias = "orient")]
+    Atlas {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Run commands with UTF-8 lock, Bash-in-PowerShell auto-heal, port unlock & log compression
     Exec {
         #[arg(short = 'c', long = "cmd")]
@@ -162,11 +168,15 @@ fn dispatch_primitive(name: &str, tail_args: &[String]) -> Option<i32> {
         "read" => return Some(read::run_cli(&sub_argv)),
         "diff" => return Some(diff_bin::run_cli(&sub_argv)),
         "ls" | "files" => {
-            sub_argv[0] = "ls".to_string();
+            if let Some(first) = sub_argv.first_mut() {
+                *first = "ls".to_string();
+            }
             return Some(ls::run_cli(&sub_argv));
         }
         "rg" => {
-            sub_argv[0] = "search".to_string();
+            if let Some(first) = sub_argv.first_mut() {
+                *first = "search".to_string();
+            }
             return Some(search::run_cli(&sub_argv));
         }
         "bin_surface" | "objdump" | "re" => {
@@ -185,7 +195,9 @@ fn dispatch_primitive(name: &str, tail_args: &[String]) -> Option<i32> {
             return Some(read::run_cli(&surf_argv));
         }
         "bin" | "pe_info" | "pe" => {
-            sub_argv[0] = "read".to_string();
+            if let Some(first) = sub_argv.first_mut() {
+                *first = "read".to_string();
+            }
             return Some(read::run_cli(&sub_argv));
         }
         "strings" => {
@@ -323,7 +335,13 @@ fn dispatch_primitive(name: &str, tail_args: &[String]) -> Option<i32> {
         }
         "recall" => Some(ap_recall::run_cli(&sub_argv)),
         "guard" => Some(ap_guard::run_cli(&sub_argv)),
-        "atlas" => Some(ap_atlas::run_cli(&sub_argv)),
+        "atlas" | "orient" => {
+            if let Some(first) = sub_argv.first_mut() {
+                *first = "atlas".to_string();
+            }
+            stats_kind = "atlas";
+            Some(ap_atlas::run_cli(&sub_argv))
+        }
         "probe" => {
             if tail_args.first().map(String::as_str) == Some("archive-diff") {
                 let mut diff_argv = Vec::with_capacity(tail_args.len());
@@ -464,6 +482,12 @@ fn main() {
         TopCmd::Ls { .. } => ls::run_cli(&args[1..]),
         TopCmd::Query { .. } => query::run_cli(&args[1..]),
         TopCmd::Search { .. } => search::run_cli(&args[1..]),
+        TopCmd::Atlas { args: sub } => {
+            let mut sub_argv = Vec::with_capacity(sub.len() + 1);
+            sub_argv.push("atlas".to_string());
+            sub_argv.extend(sub);
+            ap_atlas::run_cli(&sub_argv)
+        }
         TopCmd::Exec { .. } => exec::run_cli(&args[1..]),
         TopCmd::Undo { .. } => undo::run_cli(&args[1..]),
         TopCmd::Status { dir, home } => install::cmd_status(dir.as_deref(), home.as_deref()),
@@ -509,4 +533,36 @@ fn main() {
         TopCmd::Bench { out } => bench::run_bench(std::path::Path::new(&out)),
     };
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn top_cli_and_dispatch_support_orient_alias_for_atlas() {
+        let parsed =
+            TopCli::try_parse_from(["ap", "orient", ".", "--json"]).expect("orient alias parses");
+        match parsed.cmd {
+            TopCmd::Atlas { args } => assert_eq!(args, vec![".", "--json"]),
+            other => panic!("expected TopCmd::Atlas, got {other:?}"),
+        }
+
+        let parsed_bare = TopCli::try_parse_from(["ap", "orient"]).expect("bare orient parses");
+        match parsed_bare.cmd {
+            TopCmd::Atlas { args } => assert!(args.is_empty()),
+            other => panic!("expected TopCmd::Atlas, got {other:?}"),
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("lib.rs"), "pub fn ping() -> u32 { 1 }\n").unwrap();
+        let rc = dispatch_primitive(
+            "orient",
+            &[
+                tmp.path().to_string_lossy().to_string(),
+                "--json".to_string(),
+            ],
+        );
+        assert_eq!(rc, Some(0));
+    }
 }

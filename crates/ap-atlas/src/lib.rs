@@ -8,6 +8,7 @@ pub mod impact;
 pub mod locate;
 pub mod product;
 pub mod surface;
+pub mod surface_diff;
 pub mod trace;
 pub mod variants;
 use regex::Regex;
@@ -156,6 +157,7 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum SubCmd {
     /// Generate structural map of codebase or personal vault
+    #[command(alias = "orient")]
     Map {
         #[arg(default_value = ".")]
         root: String,
@@ -299,6 +301,12 @@ enum SubCmd {
         /// Optional newline-delimited file of exclusion patterns (`#` comments & blank lines ignored)
         #[arg(long = "exclude-file")]
         exclude_file: Option<String>,
+        /// Scope surface scan & Guard-Regression detector to recent Git changes (`N` days ago + uncommitted)
+        #[arg(long = "diff-days")]
+        diff_days: Option<u32>,
+        /// Scope surface scan & Guard-Regression detector to an explicit Git diff ref/range (e.g. `HEAD~10..HEAD` or `v1.0.0..HEAD`)
+        #[arg(long = "diff-ref")]
+        diff_ref: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -2678,6 +2686,8 @@ pub fn run_cli(args: &[String]) -> i32 {
             include_binaries,
             exclude,
             exclude_file,
+            diff_days,
+            diff_ref,
             json,
         }) => {
             let root_p = PathBuf::from(&root);
@@ -2698,13 +2708,28 @@ pub fn run_cli(args: &[String]) -> i32 {
                     }
                 }
             }
-            let map = match surface::try_build_surface_map_with_excludes(
+            if matches!(diff_days, Some(0)) {
+                emit_err(json, "[atlas] --diff-days must be >= 1");
+                return 2;
+            }
+            let diff_spec = (diff_days.is_some()
+                || diff_ref
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some())
+            .then_some(surface::SurfaceDiffSpec {
+                diff_days,
+                diff_ref,
+            });
+            let map = match surface::try_build_surface_map_with_options(
                 &root_p,
                 max_files,
                 max_per_axis,
                 include_vendor,
                 include_binaries,
                 &merged_excludes,
+                diff_spec.as_ref(),
             ) {
                 Ok(m) => m,
                 Err(e) => {

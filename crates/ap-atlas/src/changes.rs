@@ -760,7 +760,7 @@ pub(crate) fn parse_with_parser(
     }
 }
 
-fn extract_node_name<'a>(node: Node<'a>, src: &'a [u8]) -> Option<&'a str> {
+pub(crate) fn extract_node_name<'a>(node: Node<'a>, src: &'a [u8]) -> Option<&'a str> {
     if node.kind() == "constructor_definition" {
         return Some("constructor");
     }

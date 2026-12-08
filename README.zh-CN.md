@@ -29,8 +29,8 @@
 - **Scoop（Windows 原生 Bucket）：** `scoop bucket add xgbtxy-ap https://github.com/xgbtxy/ap && scoop install xgbtxy-ap/ap` *（支持 `scoop update ap` 自动更新）*
 - **Homebrew（macOS/Linux 原生 Tap）：** `brew tap xgbtxy/ap https://github.com/xgbtxy/ap && brew install ap`
 - **Docker / GHCR MCP（`linux/amd64` + `linux/arm64`，38 个工具）：** `docker run -i --rm ghcr.io/xgbtxy/ap:latest`（挂载本地仓库可附加 `-v "$PWD:/workspace:ro"`）。
-- **Cargo：** `cargo install --git https://github.com/xgbtxy/ap --tag v2.108.0 --locked`
-- **发布二进制 + 校验和：** 从 [v2.108.0](https://github.com/xgbtxy/ap/releases/tag/v2.108.0) 下载，对照 `SHA256SUMS` 校验（`sha256sum -c SHA256SUMS --ignore-missing`，Windows 用 `Get-FileHash -Algorithm SHA256`）。
+- **Cargo：** `cargo install --git https://github.com/xgbtxy/ap --tag v2.109.0 --locked`
+- **发布二进制 + 校验和：** 从 [v2.109.0](https://github.com/xgbtxy/ap/releases/tag/v2.109.0) 下载，对照 `SHA256SUMS` 校验（`sha256sum -c SHA256SUMS --ignore-missing`，Windows 用 `Get-FileHash -Algorithm SHA256`）。
 - **Antigravity：** 复制自包含 [`plugin/`](./plugin/plugin.json) 包并运行 `plugin/install.ps1` / `plugin/install.sh`。
 
 **一行快装（跟随 `main`，未固定版本）：**
@@ -46,6 +46,8 @@ curl -fsSL https://raw.githubusercontent.com/xgbtxy/ap/main/install.sh | sh
 ```
 
 > **喜欢直接下载单文件？** 点击直链下载（**[Windows 64位 `ap.exe` (.zip)](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-pc-windows-msvc.zip)** · **[macOS M芯片](https://github.com/xgbtxy/ap/releases/latest/download/ap-aarch64-apple-darwin.tar.gz)** · **[macOS Intel](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-apple-darwin.tar.gz)** · **[Linux x64](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-unknown-linux-musl.tar.gz)** · **[Linux ARM64](https://github.com/xgbtxy/ap/releases/latest/download/ap-aarch64-unknown-linux-gnu.tar.gz)**），解压运行 `ap init` 即可。随时可用 `ap uninstall` 一键干净还原。
+
+> **v2.109.0 Git-Diff 10 语言 AST 增量安全面、守卫移除回归检测与零摩擦 CLI（`ap atlas surface --diff-days|--diff-ref`、`ap orient`、`ap read --start/--end`）：** 确定性 0-Token 增量安全攻击面扫描（CLI 与 MCP `ap_surface` 均支持 `--diff-days N` / `--diff-ref BASE..HEAD`），将 10 语言 Tree-sitter AST 命中严格收敛至近期改动行/符号，并自动捕获 hunk 内被移除且未恢复的鉴权/边界/来源/重入守卫（`guard_regressions`，内置测试块/注释/同 hunk 恢复防误报及严格 Git 参数注入与符号链接路径隔离防护）；同步新增 `ap orient` 原生别名、`ap read --start/--end` 与可重复 `--symbol`，以及 `ap-hook` Python 参数与正则 `$` 命令自愈强化。
 
 > **v2.108.0 纯 Rust 零回合钩子诊断与 PowerShell 单引号/复合链自愈（`ap-hook` `--diagnose-*` & `--heal-command`）：** 在 `ap-hook` 内置亚 4ms 零子进程诊断原语——**12 语言超限读取结构大纲**（`--diagnose-read-cap`）、**严格有界且禁止符号链接追踪的缺失路径拼写/迁址建议**（`--diagnose-path`）、**模糊滑窗编辑失配自愈**（`--diagnose-edit`），统一强制 `ActivePolicy` 隔离与跨平台 `file:///` URI 校验；配套 `quiet_frontier` 事实性诊断直通，以及 PowerShell 单引号（`'...'`/`''`）、复合 `;`、前置 `cd`/`$env:`、`ap sieve run --` 与管道尾部命令的 Base64 防转义修复（`ap-hook` `49` 项测试全过）。
 

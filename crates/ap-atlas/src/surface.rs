@@ -1,3 +1,4 @@
+pub use crate::surface_diff::{GuardRegression, SurfaceDiffSpec};
 use ignore::WalkBuilder;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -83,6 +84,10 @@ pub struct AxisSummary {
 pub struct SurfaceMap {
     pub root: String,
     pub elapsed_ms: f64,
+    #[serde(default)]
+    pub diff_scoped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_ref: Option<String>,
     pub scanned_files: usize,
     pub scanned_archives: usize,
     #[serde(default)]
@@ -93,6 +98,8 @@ pub struct SurfaceMap {
     pub axes_absent: Vec<String>,
     pub axis_summaries: Vec<AxisSummary>,
     pub items: Vec<SurfaceItem>,
+    #[serde(default)]
+    pub guard_regressions: Vec<GuardRegression>,
 }
 
 fn is_zero(v: &usize) -> bool {
@@ -1149,7 +1156,7 @@ fn clip_snippet(text: &str, byte_start: usize, byte_end: usize) -> (usize, Strin
     (line_no, slice.trim().to_string())
 }
 
-fn is_scannable_text_ext(ext: &str, file_name: &str) -> bool {
+pub(crate) fn is_scannable_text_ext(ext: &str, file_name: &str) -> bool {
     let low_name = file_name.to_ascii_lowercase();
     if matches!(
         low_name.as_str(),
@@ -1326,7 +1333,7 @@ fn cpp_literal_prefix_start(b: &[u8], quote_or_r_idx: usize) -> Option<usize> {
     None
 }
 
-fn collect_c_cpp_comment_and_string_ranges(text: &str) -> Vec<(usize, usize)> {
+pub(crate) fn collect_c_cpp_comment_and_string_ranges(text: &str) -> Vec<(usize, usize)> {
     let b = text.as_bytes();
     let n = b.len();
     let mut ranges = Vec::new();
@@ -1432,7 +1439,7 @@ fn collect_c_cpp_comment_and_string_ranges(text: &str) -> Vec<(usize, usize)> {
     ranges
 }
 
-fn collect_vyper_comment_and_string_ranges(text: &str) -> Vec<(usize, usize)> {
+pub(crate) fn collect_vyper_comment_and_string_ranges(text: &str) -> Vec<(usize, usize)> {
     let b = text.as_bytes();
     let n = b.len();
     let mut ranges = Vec::new();
@@ -1495,7 +1502,7 @@ fn merge_surface_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> 
     out
 }
 
-fn collect_move_comment_string_and_test_ranges(text: &str) -> Vec<(usize, usize)> {
+pub(crate) fn collect_move_comment_string_and_test_ranges(text: &str) -> Vec<(usize, usize)> {
     let b = text.as_bytes();
     let n = b.len();
     let mut ranges = Vec::new();
@@ -1721,7 +1728,7 @@ fn collect_move_comment_string_and_test_ranges(text: &str) -> Vec<(usize, usize)
     merge_surface_ranges(ranges)
 }
 
-fn collect_rust_comment_string_and_test_ranges(text: &str) -> Vec<(usize, usize)> {
+pub(crate) fn collect_rust_comment_string_and_test_ranges(text: &str) -> Vec<(usize, usize)> {
     let mut parser = tree_sitter::Parser::new();
     if parser
         .set_language(&tree_sitter_rust::LANGUAGE.into())
@@ -2140,6 +2147,17 @@ fn scan_text_into(
     rules: &[AxisRule],
     acc: &mut ScanAcc,
 ) {
+    scan_text_into_filtered(rel_target, text, is_binary_strings, None, rules, acc);
+}
+
+fn scan_text_into_filtered(
+    rel_target: &str,
+    text: &str,
+    is_binary_strings: bool,
+    allowed_lines: Option<&[(usize, usize)]>,
+    rules: &[AxisRule],
+    acc: &mut ScanAcc,
+) {
     let norm_target = normalize_surface_target(rel_target);
     let rel_target = norm_target.as_str();
     let module = derive_module(rel_target);
@@ -2237,6 +2255,11 @@ fn scan_text_into(
         for m in rule.re.find_iter(text) {
             // Skip obvious comment-only, bare/multiline ES import/export, and legal/docs URL prose lines
             let (line_no, snippet) = clip_snippet(text, m.start(), m.end());
+            if let Some(ranges) = allowed_lines {
+                if !ranges.iter().any(|&(s, e)| line_no >= s && line_no <= e) {
+                    continue;
+                }
+            }
             if !is_binary_strings {
                 let in_ml_import = multiline_import_ranges
                     .iter()
@@ -2709,6 +2732,26 @@ pub fn try_build_surface_map_with_excludes(
     include_binaries: bool,
     excludes: &[String],
 ) -> Result<SurfaceMap, String> {
+    try_build_surface_map_with_options(
+        root,
+        max_files,
+        max_per_axis,
+        include_vendor,
+        include_binaries,
+        excludes,
+        None,
+    )
+}
+
+pub fn try_build_surface_map_with_options(
+    root: &Path,
+    max_files: usize,
+    max_per_axis: usize,
+    include_vendor: bool,
+    include_binaries: bool,
+    excludes: &[String],
+    diff_spec: Option<&SurfaceDiffSpec>,
+) -> Result<SurfaceMap, String> {
     let t0 = Instant::now();
     let rules = axis_rules();
     let matcher = ExcludeMatcher::compile(excludes)?;
@@ -2717,6 +2760,9 @@ pub fn try_build_surface_map_with_excludes(
     let mut scanned_archives = 0usize;
     let mut scanned_binaries = 0usize;
     let mut excluded_files = 0usize;
+    let mut diff_scoped = false;
+    let mut diff_ref: Option<String> = None;
+    let mut guard_regressions: Vec<GuardRegression> = Vec::new();
 
     let hard_skip = [
         ".git",
@@ -2735,7 +2781,173 @@ pub fn try_build_surface_map_with_excludes(
         "coverage",
     ];
 
-    if root.is_file() {
+    let active_diff_spec = diff_spec.filter(|sp| {
+        sp.diff_days.is_some()
+            || sp
+                .diff_ref
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some()
+    });
+
+    if let Some(spec) = active_diff_spec {
+        let ctx = crate::surface_diff::resolve_git_diff_context(root, spec)?;
+        diff_scoped = true;
+        diff_ref = Some(ctx.diff_ref_label.clone());
+        let apply_builtin_noise = !root.is_file();
+        let canonical_base = fs::canonicalize(&ctx.git_cwd)
+            .map_err(|e| format!("cannot canonicalize diff root: {e}"))?;
+
+        let is_safe_rel_path = |rel: &str| -> bool {
+            !rel.is_empty()
+                && !rel.starts_with('/')
+                && !rel.starts_with('\\')
+                && !rel.contains(':')
+                && Path::new(rel)
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+        };
+        let resolve_contained_regular_file = |rel: &str| -> Option<std::path::PathBuf> {
+            if !is_safe_rel_path(rel) {
+                return None;
+            }
+            let mut cur = ctx.git_cwd.clone();
+            for seg in rel.split('/') {
+                if seg.is_empty() || seg == "." || seg == ".." {
+                    return None;
+                }
+                cur.push(seg);
+                let sm = fs::symlink_metadata(&cur).ok()?;
+                if sm.file_type().is_symlink() {
+                    return None;
+                }
+            }
+            let final_sm = fs::symlink_metadata(&cur).ok()?;
+            if final_sm.file_type().is_symlink() || !final_sm.is_file() {
+                return None;
+            }
+            let canon = fs::canonicalize(&cur).ok()?;
+            canon.starts_with(&canonical_base).then_some(cur)
+        };
+
+        for (rel, plan) in &ctx.files {
+            if scanned_files >= max_files {
+                break;
+            }
+            if !is_safe_rel_path(rel) {
+                continue;
+            }
+            if rel.split('/').any(|seg| {
+                hard_skip.contains(&seg)
+                    || (!include_vendor
+                        && matches!(
+                            seg.to_ascii_lowercase().as_str(),
+                            "node_modules" | "vendor" | "_vendored" | "locales"
+                        ))
+            }) {
+                continue;
+            }
+            if matcher.is_excluded_with_vendor(rel, apply_builtin_noise, include_vendor) {
+                excluded_files += 1;
+                continue;
+            }
+
+            let ext = Path::new(rel)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let file_name = Path::new(rel)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+
+            if plan.new_rel.is_none() {
+                guard_regressions.extend(crate::surface_diff::detect_file_guard_regressions(
+                    rel,
+                    &ext,
+                    plan,
+                    None,
+                    &[],
+                    &ctx,
+                    &matcher,
+                    include_vendor,
+                ));
+                continue;
+            }
+
+            if ctx.rhs_rev.is_none()
+                && include_binaries
+                && is_native_binary_ext(&ext)
+                && scanned_binaries < 40
+            {
+                if let Some(disk_p) = resolve_contained_regular_file(rel) {
+                    if let Ok(meta) = fs::symlink_metadata(&disk_p) {
+                        if meta.len() > 0 && meta.len() <= 32 * 1024 * 1024 {
+                            if let Ok(raw) = fs::read(&disk_p) {
+                                let text = extract_binary_strings(&raw);
+                                scan_text_into(rel, &text, true, rules, &mut acc);
+                                scanned_binaries += 1;
+                                scanned_files += 1;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if !is_scannable_text_ext(&ext, file_name) {
+                continue;
+            }
+
+            let post_text_opt = if let Some(ref rhs) = ctx.rhs_rev {
+                crate::surface_diff::read_git_blob_text(&ctx.git_cwd, &ctx.sub_prefix, rhs, rel)
+            } else {
+                resolve_contained_regular_file(rel).and_then(|disk_p| {
+                    fs::symlink_metadata(&disk_p)
+                        .ok()
+                        .filter(|m| {
+                            !m.file_type().is_symlink()
+                                && m.is_file()
+                                && m.len() > 0
+                                && m.len() <= 2 * 1024 * 1024
+                        })
+                        .and_then(|_| fs::read(&disk_p).ok())
+                        .map(|raw| {
+                            let cap = raw.len().min(768_000);
+                            String::from_utf8_lossy(&raw[..cap]).into_owned()
+                        })
+                })
+            };
+
+            if let Some(ref post_text) = post_text_opt {
+                let (allowed_ranges, post_scopes) =
+                    crate::surface_diff::compute_allowed_diff_lines(&ext, post_text, plan);
+                if !allowed_ranges.is_empty() {
+                    scan_text_into_filtered(
+                        rel,
+                        post_text,
+                        false,
+                        Some(&allowed_ranges),
+                        rules,
+                        &mut acc,
+                    );
+                }
+                scanned_files += 1;
+                guard_regressions.extend(crate::surface_diff::detect_file_guard_regressions(
+                    rel,
+                    &ext,
+                    plan,
+                    Some(post_text.as_str()),
+                    &post_scopes,
+                    &ctx,
+                    &matcher,
+                    include_vendor,
+                ));
+            }
+        }
+    } else if root.is_file() {
         let rel = root
             .file_name()
             .and_then(|s| s.to_str())
@@ -3065,9 +3277,18 @@ pub fn try_build_surface_map_with_excludes(
         }
     }
 
+    if !guard_regressions.is_empty() {
+        let mut seen_guard_regs: HashSet<(String, usize, String)> = HashSet::new();
+        guard_regressions.retain(|gr| {
+            seen_guard_regs.insert((gr.file.clone(), gr.old_line, gr.removed_guard.clone()))
+        });
+    }
+
     Ok(SurfaceMap {
         root: root.to_string_lossy().to_string(),
         elapsed_ms: (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0,
+        diff_scoped,
+        diff_ref,
         scanned_files,
         scanned_archives,
         scanned_binaries,
@@ -3076,6 +3297,7 @@ pub fn try_build_surface_map_with_excludes(
         axes_absent,
         axis_summaries,
         items: final_items,
+        guard_regressions,
     })
 }
 
@@ -3086,6 +3308,12 @@ pub fn render_surface_md(map: &SurfaceMap) -> String {
         map.scanned_files, map.scanned_archives, map.scanned_binaries, map.elapsed_ms
     ));
     out.push(format!("**Root**: `{}`", map.root));
+    if map.diff_scoped {
+        out.push(format!(
+            "**Diff Scope**: `diff_scoped: true` (`diff_ref`: `{}`)",
+            map.diff_ref.as_deref().unwrap_or("HEAD")
+        ));
+    }
     let total_axes = (map.axes_present.len() + map.axes_absent.len()).max(ALL_AXES.len());
     out.push(format!(
         "**Axes Present ({}/{})**: {}",
@@ -3129,6 +3357,18 @@ pub fn render_surface_md(map: &SurfaceMap) -> String {
                 it.line,
                 it.symbol,
                 it.snippet.chars().take(100).collect::<String>()
+            ));
+        }
+    }
+    if !map.guard_regressions.is_empty() {
+        out.push(format!(
+            "\n## Guard Regressions ({})",
+            map.guard_regressions.len()
+        ));
+        for gr in &map.guard_regressions {
+            out.push(format!(
+                "- [GUARD_REGRESSION] `{}:{}` (`{}`) removed `{}` — `- {}`",
+                gr.file, gr.line, gr.enclosing_symbol, gr.removed_guard, gr.snippet
             ));
         }
     }

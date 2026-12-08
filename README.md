@@ -29,8 +29,8 @@ No `Python`, no `Node`, no `Playwright`, no `Docker`, and **zero new commands to
 - **Scoop (Windows native bucket):** `scoop bucket add xgbtxy-ap https://github.com/xgbtxy/ap && scoop install xgbtxy-ap/ap` *(auto-updates via `scoop update ap`)*
 - **Homebrew (macOS/Linux native tap):** `brew tap xgbtxy/ap https://github.com/xgbtxy/ap && brew install ap`
 - **Docker / GHCR MCP (`linux/amd64` + `linux/arm64`, 38 tools):** `docker run -i --rm ghcr.io/xgbtxy/ap:latest` (add `-v "$PWD:/workspace:ro"` to inspect a local repository).
-- **Cargo:** `cargo install --git https://github.com/xgbtxy/ap --tag v2.108.0 --locked`
-- **Release binary + checksum:** download from [v2.108.0](https://github.com/xgbtxy/ap/releases/tag/v2.108.0), then verify against `SHA256SUMS` (`sha256sum -c SHA256SUMS --ignore-missing`, or `Get-FileHash -Algorithm SHA256` on Windows).
+- **Cargo:** `cargo install --git https://github.com/xgbtxy/ap --tag v2.109.0 --locked`
+- **Release binary + checksum:** download from [v2.109.0](https://github.com/xgbtxy/ap/releases/tag/v2.109.0), then verify against `SHA256SUMS` (`sha256sum -c SHA256SUMS --ignore-missing`, or `Get-FileHash -Algorithm SHA256` on Windows).
 - **Antigravity:** copy the self-contained [`plugin/`](./plugin/plugin.json) bundle and run `plugin/install.ps1` / `plugin/install.sh`.
 
 **Quick one-liner (tracks `main`, unpinned):**
@@ -46,6 +46,8 @@ curl -fsSL https://raw.githubusercontent.com/xgbtxy/ap/main/install.sh | sh
 ```
 
 > **Prefer direct download?** Grab the standalone binary (**[Windows x64 `.zip`](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-pc-windows-msvc.zip)** · **[macOS Apple Silicon](https://github.com/xgbtxy/ap/releases/latest/download/ap-aarch64-apple-darwin.tar.gz)** · **[macOS Intel](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-apple-darwin.tar.gz)** · **[Linux x64](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-unknown-linux-musl.tar.gz)** · **[Linux ARM64](https://github.com/xgbtxy/ap/releases/latest/download/ap-aarch64-unknown-linux-gnu.tar.gz)**) and run `ap init`. Remove cleanly anytime via `ap uninstall`.
+
+> **v2.109.0 Git-Diff AST Security Surface, Guard-Regression Detector & Zero-Friction CLI (`ap atlas surface --diff-days|--diff-ref`, `ap orient`, `ap read --start/--end`):** Deterministic 0-LLM-token incremental security surface scanning (`--diff-days N` / `--diff-ref BASE..HEAD` across CLI & MCP `ap_surface`) scoping 10-language Tree-sitter AST hits strictly to recently changed lines/symbols while detecting removed auth/bounds/origin/reentrancy guards (`guard_regressions`, skipping test blocks, comments, and in-hunk restorations with strict git argument-injection & symlink/path-containment hardening), plus first-class `ap orient` alias, `ap read --start/--end` & repeatable `--symbol`, and upgraded `ap-hook` Python flag/regex-`$` command healing.
 
 > **v2.108.0 Pure-Rust Zero-Turn Hook Diagnostics & PowerShell Quoting Healer (`ap-hook` `--diagnose-*` & `--heal-command`):** Sub-4ms zero-subprocess diagnostics directly inside `ap-hook` — **12-language read-cap AST outlines** (`--diagnose-read-cap`), **bounded no-symlink missing-path typo/move healing** (`--diagnose-path`), and **fuzzy sliding-window edit-mismatch recovery** (`--diagnose-edit`) enforcing `ActivePolicy` isolation and cross-platform `file:///` URI guards — paired with `quiet_frontier` factual passthrough (`[ap-hook read-cap outline|path-heal|edit-heal]`) and upgraded PowerShell single-quote (`'...'`/`''`), compound `;`, prefix-chain (`cd`/`$env:`), `ap sieve run --`, and pipe-tail base64 command healing (`49` `ap-hook` tests).
 

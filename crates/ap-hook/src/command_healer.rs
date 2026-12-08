@@ -404,12 +404,12 @@ fn heal_pwsh_python_c_b64_single(cmd: &str) -> Option<String> {
     let mut rest = after_exe.trim_start();
     let mut extra_flags: Vec<&str> = Vec::new();
     let mut found_c = false;
-    for _ in 0..6 {
+    for _ in 0..10 {
         let rlo = rest.to_ascii_lowercase();
-        if rlo.starts_with("-c ")
-            || rlo.starts_with("-c\t")
-            || rlo.starts_with("-c\"")
-            || rlo.starts_with("-c'")
+        if rest.starts_with("-c ")
+            || rest.starts_with("-c\t")
+            || rest.starts_with("-c\"")
+            || rest.starts_with("-c'")
         {
             rest = rest[2..].trim_start();
             found_c = true;
@@ -418,23 +418,17 @@ fn heal_pwsh_python_c_b64_single(cmd: &str) -> Option<String> {
             rest = rest[7..].trim_start();
         } else if rlo.starts_with("-xutf8 ") || rlo.starts_with("-xutf8\t") {
             rest = rest[6..].trim_start();
-        } else if rlo.starts_with("-u ") || rlo.starts_with("-u\t") {
-            extra_flags.push("-u");
-            rest = rest[2..].trim_start();
-        } else if rlo.starts_with("-b ") || rlo.starts_with("-b\t") {
-            extra_flags.push("-B");
-            rest = rest[2..].trim_start();
-        } else if rlo.starts_with("-e ") || rlo.starts_with("-e\t") {
-            extra_flags.push("-E");
-            rest = rest[2..].trim_start();
-        } else if rlo.starts_with("-s ") || rlo.starts_with("-s\t") {
-            extra_flags.push("-s");
-            rest = rest[2..].trim_start();
-        } else if rlo.starts_with("-o ") || rlo.starts_with("-o\t") {
-            extra_flags.push("-O");
-            rest = rest[2..].trim_start();
         } else {
-            return None;
+            let flag_tok = rest.find([' ', '\t']).map(|idx| &rest[..idx]).unwrap_or("");
+            if matches!(
+                flag_tok,
+                "-u" | "-B" | "-E" | "-s" | "-S" | "-O" | "-OO" | "-I" | "-b"
+            ) {
+                extra_flags.push(flag_tok);
+                rest = rest[flag_tok.len()..].trim_start();
+            } else {
+                return None;
+            }
         }
     }
     if !found_c || (!rest.starts_with('"') && !rest.starts_with('\'')) {
@@ -766,5 +760,67 @@ mod tests {
             heal_pwsh_python_c_b64(pwsh_quoted).expect("pwsh escaped quotes must heal tail only");
         assert!(healed_pq
             .starts_with(r#"Write-Host "a`"b; c""d|e"; python -X utf8 -c "import base64;"#));
+    }
+
+    #[test]
+    fn heals_python_pre_c_flags_and_regex_dollars_while_skipping_real_pwsh_expansions() {
+        // (a) Preserves exact case of -B, -E, -s, -S, -O, -I flags before -c (including alongside -X utf8)
+        let all_flags =
+            r#"python -B -E -s -S -O -I -X utf8 -c "import json; print(json.dumps({\"ok\": 1}))""#;
+        let healed_flags =
+            heal_pwsh_python_c_b64(all_flags).expect("all pre -c flags must be accepted");
+        assert!(
+            healed_flags.starts_with(
+                "python -X utf8 -B -E -s -S -O -I -c \"import base64;exec(base64.b64decode('"
+            ),
+            "unexpected healed output: {healed_flags}"
+        );
+
+        for flag in ["-B", "-E", "-s", "-S", "-O", "-I"] {
+            let cmd = format!(r#"python {flag} -c "print(\"flag_ok\")""#);
+            let h = heal_pwsh_python_c_b64(&cmd)
+                .unwrap_or_else(|| panic!("flag {flag} before -c must heal"));
+            let expected_prefix = format!("python -X utf8 {flag} -c \"import base64;");
+            assert!(
+                h.starts_with(&expected_prefix),
+                "flag {flag} case/order mismatch: {h}"
+            );
+        }
+
+        // (b) Double-quoted Python regexes containing `\$`, `$'`, `$"`, `$)` must NOT be skipped
+        let regex_cases = [
+            r#"python -c "import re; print(bool(re.search(r\"\\$\", \"price$\")))""#,
+            r#"python -c "import re; print(bool(re.search(r\"end\$\", \"end$\")))""#,
+            r#"python -c "import re; print(bool(re.search(r'end$', \"line_end\")))""#,
+            r#"python -c "import re; print(bool(re.search(r\"end$\", \"line_end\")))""#,
+            r#"python -c "import re; print(bool(re.search(r\"(foo|bar$)\", \"bar\")))""#,
+            r#"python -c "import re; print(bool(re.search(r\"\\$\\d+\", \"$42\")))""#,
+        ];
+        for rc in regex_cases {
+            assert!(
+                heal_pwsh_python_c_b64(rc).is_some(),
+                "regex dollar pattern should heal without false skip: {rc}"
+            );
+        }
+
+        // Real PowerShell variable / subexpression expansions in double quotes must still be skipped
+        let pwsh_vars = [
+            r#"python -c "print(\"$foo\")""#,
+            r#"python -c "print(\"$Bar\")""#,
+            r#"python -c "print(\"$_item\")""#,
+            r#"python -c "print(\"$_\")""#,
+            r#"python -c "print(\"${env:TEMP}\")""#,
+            r#"python -c "print(\"$(Get-Date)\")""#,
+            r#"python -c "print(\"$?\")""#,
+            r#"python -c "print(\"$^\")""#,
+            r#"python -c "print(\"$$\")""#,
+        ];
+        for pv in pwsh_vars {
+            assert_eq!(
+                heal_pwsh_python_c_b64(pv),
+                None,
+                "real PowerShell variable/subexpression must skip healing: {pv}"
+            );
+        }
     }
 }

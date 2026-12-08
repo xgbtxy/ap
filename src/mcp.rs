@@ -719,7 +719,9 @@ fn mcp_tools_schema() -> Value {
                     "include_vendor": { "type": "boolean", "description": "Also scan gitignored/vendor directories (default: false)" },
                     "include_binaries": { "type": "boolean", "description": "Also scan native .exe/.dll/.so/.dylib binary strings/imports (default: false)" },
                     "exclude": { "type": "array", "items": { "type": "string" }, "description": "Exclude globs/substrings/re: patterns" },
-                    "exclude_file": { "type": "string", "description": "File with one exclude pattern per line" }
+                    "exclude_file": { "type": "string", "description": "File with one exclude pattern per line" },
+                    "diff_days": { "type": "integer", "description": "Optional Git diff window in days (e.g. 14): scans only changed files/lines/AST symbols since N days ago + uncommitted edits and runs deterministic Guard-Regression detection" },
+                    "diff_ref": { "type": "string", "description": "Optional explicit Git diff ref/range (e.g. 'HEAD~10..HEAD' or 'v1.0.0..HEAD') for diff-scoped surface + Guard-Regression scan" }
                 }
             }
         }),
@@ -4408,13 +4410,41 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
                     }
                 }
             }
-            let map = match ap_atlas::surface::try_build_surface_map_with_excludes(
+            let diff_days = match args.get("diff_days") {
+                Some(v) if !v.is_null() => {
+                    let Some(n) = v.as_u64() else {
+                        return (
+                            false,
+                            "[atlas] diff_days must be an integer >= 1".to_string(),
+                        );
+                    };
+                    if n == 0 {
+                        return (false, "[atlas] diff_days must be >= 1".to_string());
+                    }
+                    Some(n.min(u32::MAX as u64) as u32)
+                }
+                _ => None,
+            };
+            let diff_ref = args
+                .get("diff_ref")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let diff_spec = (diff_days.is_some() || diff_ref.is_some()).then_some(
+                ap_atlas::surface::SurfaceDiffSpec {
+                    diff_days,
+                    diff_ref,
+                },
+            );
+            let map = match ap_atlas::surface::try_build_surface_map_with_options(
                 root_p,
                 max_files,
                 max_per_axis,
                 include_vendor,
                 include_binaries,
                 &excludes,
+                diff_spec.as_ref(),
             ) {
                 Ok(m) => m,
                 Err(e) => return (false, format!("[atlas] {e}")),
@@ -6102,5 +6132,107 @@ contract Vault {
         )
         .unwrap();
         assert_eq!(empty_inner["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn mcp_ap_surface_supports_diff_days_diff_ref_and_guard_regressions() {
+        let tools = mcp_tools_schema();
+        let surf_tool = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "ap_surface")
+            .expect("ap_surface tool schema exists");
+        let props = surf_tool["inputSchema"]["properties"].as_object().unwrap();
+        assert!(props.contains_key("diff_days"));
+        assert!(props.contains_key("diff_ref"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for args in [
+            &["init"][..],
+            &["config", "user.email", "mcp@example.com"][..],
+            &["config", "user.name", "MCP Test"][..],
+            &["config", "core.autocrlf", "false"][..],
+        ] {
+            let st = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/old.py"),
+            "import subprocess\ndef untouched(c):\n    subprocess.Popen(c, shell=True)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/gate.sol"),
+            "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.20;\ncontract Gate {\n    function execOp(address target, bytes calldata d) external onlyOwner {\n        require(target != address(0));\n    }\n}\n",
+        )
+        .unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["add", "."])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("git")
+            .args(["commit", "-m", "base"])
+            .env("GIT_AUTHOR_DATE", "2020-01-01T00:00:00Z")
+            .env("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z")
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+
+        std::fs::write(
+            root.join("src/gate.sol"),
+            "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.20;\ncontract Gate {\n    function execOp(address target, bytes calldata d) external {\n        target.delegatecall(d);\n    }\n}\n",
+        )
+        .unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["add", "."])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("git")
+            .args(["commit", "-m", "drop guards and add delegatecall"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+
+        let (ok, out) = dispatch_tool_call(
+            "ap_surface",
+            &json!({
+                "path": root.to_string_lossy(),
+                "diff_days": 14
+            }),
+        );
+        assert!(ok, "ap_surface diff_days failed: {out}");
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["diff_scoped"], json!(true));
+        assert!(parsed["diff_ref"]
+            .as_str()
+            .unwrap_or("")
+            .contains("diff_days=14"));
+        let items = parsed["items"].as_array().unwrap();
+        assert!(!items.iter().any(|it| it["target"] == "src/old.py"));
+        assert!(items.iter().any(|it| it["target"] == "src/gate.sol"));
+        let regs = parsed["guard_regressions"].as_array().unwrap();
+        assert!(regs.iter().any(|r| r["enclosing_symbol"] == "Gate.execOp"
+            && r["removed_guard"]
+                .as_str()
+                .unwrap_or("")
+                .contains("onlyOwner")));
+        assert!(regs.iter().any(|r| r["enclosing_symbol"] == "Gate.execOp"
+            && r["removed_guard"]
+                .as_str()
+                .unwrap_or("")
+                .contains("require(")));
     }
 }
