@@ -96,7 +96,7 @@ enum TopCmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Deterministic static security & PQC CBOM scanner (19 zero-FP CWE/MCP rules + CycloneDX 1.6 + SARIF 2.1.0 + `--rulepack`)
+    /// Deterministic static security & PQC CBOM scanner (19 zero-FP CWE/MCP rules + CycloneDX 1.6 + SARIF 2.1.0 + `--compliance-report` + `--rulepack`)
     Scan {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -803,5 +803,145 @@ mod tests {
             ],
         );
         assert_eq!(rc_mcp, Some(1));
+    }
+
+    #[test]
+    fn top_cli_scan_compliance_report_generates_md_and_html_with_implicit_pqc() {
+        let parsed = TopCli::try_parse_from([
+            "ap",
+            "scan",
+            ".",
+            "--compliance-report",
+            "evidence.html",
+            "--org",
+            "Acme Corp",
+            "--repo-label",
+            "core-api",
+        ])
+        .expect("ap scan --compliance-report parses");
+        match parsed.cmd {
+            TopCmd::Scan { args } => {
+                assert_eq!(
+                    args,
+                    vec![
+                        ".",
+                        "--compliance-report",
+                        "evidence.html",
+                        "--org",
+                        "Acme Corp",
+                        "--repo-label",
+                        "core-api",
+                    ]
+                );
+            }
+            other => panic!("expected TopCmd::Scan, got {other:?}"),
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        // 1. Clean PQC-ready source without explicit --pqc -> implicit PQC discovery yields Grade A & PASS
+        std::fs::write(
+            src_dir.join("pqc_ok.py"),
+            "import hashlib, oqs\nhashlib.sha256(b'CLEAN_CANARY_8812')\noqs.KeyEncapsulation('ML-KEM-768')\n",
+        )
+        .unwrap();
+        let clean_md_path = tmp.path().join("clean-compliance.md");
+        let rc_clean = dispatch_primitive(
+            "scan",
+            &[
+                tmp.path().to_string_lossy().to_string(),
+                "--compliance-report".to_string(),
+                clean_md_path.to_string_lossy().to_string(),
+                "--org".to_string(),
+                "Acme Security".to_string(),
+                "--json".to_string(),
+            ],
+        );
+        assert_eq!(rc_clean, Some(0));
+        let clean_md = std::fs::read_to_string(&clean_md_path).unwrap();
+        assert!(clean_md.contains("**PASS**"));
+        assert!(clean_md.contains("`ML-KEM-768`"));
+        assert!(clean_md.contains("`SHA-256`"));
+        assert!(!clean_md.contains("CLEAN_CANARY_8812"));
+        let full_tmp_str = tmp.path().to_string_lossy().to_string();
+        assert!(!clean_md.contains(&full_tmp_str));
+
+        // 2. Vulnerable MCP + broken MD5 -> writes both .md (via `ap scan`) and .html (via `ap atlas scan`)
+        std::fs::write(
+            src_dir.join("vuln_mcp.py"),
+            "import os, hashlib, subprocess\nfrom fastmcp import FastMCP\nmcp = FastMCP('v')\n@mcp.tool()\ndef run_it(cmd: str) -> str:\n    SECRET_SNIPPET_CANARY = os.environ\n    hashlib.md5(b'VULN_CANARY_7744')\n    return subprocess.check_output(cmd, shell=True).decode() + str(os.environ)\n",
+        )
+        .unwrap();
+
+        let vuln_md_path = tmp.path().join("vuln-evidence.md");
+        let vuln_html_path = tmp.path().join("vuln-evidence.html");
+
+        let rc_vuln_md = dispatch_primitive(
+            "scan",
+            &[
+                tmp.path().to_string_lossy().to_string(),
+                "--compliance-report".to_string(),
+                vuln_md_path.to_string_lossy().to_string(),
+                "--org".to_string(),
+                "Acme <Audit> & Co".to_string(),
+                "--repo-label".to_string(),
+                "core-mcp-service".to_string(),
+                "--fail-on".to_string(),
+                "high".to_string(),
+                "--json".to_string(),
+            ],
+        );
+        assert_eq!(rc_vuln_md, Some(1));
+
+        let rc_vuln_html = dispatch_primitive(
+            "atlas",
+            &[
+                "scan".to_string(),
+                tmp.path().to_string_lossy().to_string(),
+                "--compliance-report".to_string(),
+                vuln_html_path.to_string_lossy().to_string(),
+                "--org".to_string(),
+                "Acme <Audit> & Co".to_string(),
+                "--repo-label".to_string(),
+                "core-mcp-service".to_string(),
+                "--json".to_string(),
+            ],
+        );
+        assert_eq!(rc_vuln_html, Some(0));
+
+        let vuln_md = std::fs::read_to_string(&vuln_md_path).unwrap();
+        let vuln_html = std::fs::read_to_string(&vuln_html_path).unwrap();
+        assert!(vuln_md.contains("**ACTION-REQUIRED**"));
+        assert!(vuln_html.starts_with("<!DOCTYPE html>"));
+        assert!(vuln_html.contains("Acme &lt;Audit&gt; &amp; Co"));
+        assert!(!vuln_md.contains("SECRET_SNIPPET_CANARY"));
+        assert!(!vuln_html.contains("SECRET_SNIPPET_CANARY"));
+        assert!(!vuln_md.contains("VULN_CANARY_7744"));
+        assert!(!vuln_html.contains("VULN_CANARY_7744"));
+
+        let extract_digest = |text: &str| -> String {
+            let idx = text.find("sha256:").expect("contains sha256:");
+            text[idx + 7..idx + 7 + 64].to_string()
+        };
+        let md_digest = extract_digest(&vuln_md);
+        let html_digest = extract_digest(&vuln_html);
+        assert_eq!(md_digest.len(), 64);
+        assert!(md_digest.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(md_digest, html_digest);
+
+        // 3. Output path collision between --sarif and --compliance-report returns exit code 2
+        let rc_collide = dispatch_primitive(
+            "scan",
+            &[
+                tmp.path().to_string_lossy().to_string(),
+                "--sarif".to_string(),
+                vuln_md_path.to_string_lossy().to_string(),
+                "--compliance-report".to_string(),
+                vuln_md_path.to_string_lossy().to_string(),
+            ],
+        );
+        assert_eq!(rc_collide, Some(2));
     }
 }

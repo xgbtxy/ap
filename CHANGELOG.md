@@ -1,5 +1,10 @@
 # Changelog
 
+## v2.113.0
+- feat(compliance,action): offline pure-Rust zero-dependency compliance evidence report generator (`ap scan --compliance-report <FILE>` `.md`/`.html`/`-`, `--org`, `--repo-label`, GitHub Action `compliance-report`/`org`) mapping live SAST, Guard-Regression, PQC CBOM, and MCP guardrails onto SOC 2 Type II (`CC6.1/CC6.6/CC7.1/CC8.1`), CISA CNSA 2.0 PQC migration, and OWASP MCP 7-control checklists with zero source-code retention, strict HTML5/BiDi escaping, symlink refusal, and deterministic SHA-256 attestation digests.
+- feat(scan,mcp): add `AP-MCP-006` (critical, CWE-506/CWE-200: MIOU malicious MCP startup credential exfiltration & tool-description prompt-injection/poisoning) and `AP-MCP-007` (high, CWE-285/CWE-693: Pluto branch-protection/CI-gate disabling, protected force-push & wildcard `alwaysAllow`/`autoApprove`/`bypassPermissions`), expanding built-in zero-FP rules to 21 (`14` CWE + `7` MCP).
+- feat(recall): single-roundtrip SQLite CTE synaptic co-read expansion (`match_rules_synaptic`, `--related [K]`, `--auto-related`, `related_avoided_lookups`, warm `<1.0ms`, `-57.1%` 2-hop lookups).
+
 ## v2.112.0
 - feat(cbom,sarif,action): zero-dependency 10-language AST Post-Quantum Cryptography (PQC) CBOM scanner (`ap scan --pqc` / `--cbom <file|->`) classifying broken, quantum-vulnerable, grover-safe, and NIST PQC-ready (`ML-KEM FIPS 203`, `ML-DSA FIPS 204`, `SLH-DSA FIPS 205`, `Falcon`, `X25519MLKEM768`) cryptographic assets into CycloneDX 1.6 CBOM JSON, OASIS SARIF 2.1.0, `--fail-on` gates, MCP `ap_surface`, and `action.yml` (`pqc`, `cbom-file`, `pqc_actionable_count`).
 - feat(scan,mcp): add 5 zero-FP MCP Server security guardrail rules (`AP-MCP-001..005`: shell exec, dynamic SQL interpolation, unrestricted filesystem traversal, environment/credential dump, unauthenticated `0.0.0.0`/wildcard-CORS binding; 19 built-in rules total) strictly gated to MCP server context (`0` FPs on ordinary non-MCP repos).

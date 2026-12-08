@@ -391,8 +391,8 @@ mod tests {
         assert_eq!(doc["version"], "2.1.0");
         let run = &doc["runs"][0];
         let rules = run["tool"]["driver"]["rules"].as_array().unwrap();
-        // 19 builtin + 1 GUARD-REGRESSION
-        assert_eq!(rules.len(), 20);
+        // 21 builtin + 1 GUARD-REGRESSION
+        assert_eq!(rules.len(), 22);
         assert!(rules.iter().any(|r| r["id"] == "GUARD-REGRESSION"));
 
         let results = run["results"].as_array().unwrap();

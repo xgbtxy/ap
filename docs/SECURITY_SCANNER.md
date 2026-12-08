@@ -1,6 +1,6 @@
 # `ap scan` — Zero-Token Deterministic Static Security Scanner
 
-`ap scan` (also accessible via `ap atlas scan` and `ap atlas surface --rules`) is a pure-Rust, zero-dependency, deterministic static security and Post-Quantum Cryptography (PQC) CBOM scanner built directly into the single `ap` binary. It runs in milliseconds at **0 LLM tokens** and **100% offline** (zero source-code upload), combining Tree-sitter AST scope analysis, comment/string/test masking, 19 built-in CWE & MCP Server guardrail rules, 10-language CycloneDX 1.6 CBOM generation, Git-diff line scoping, Guard-Regression detection, OASIS SARIF 2.1.0 export, and extensible JSON rulepacks.
+`ap scan` (also accessible via `ap atlas scan` and `ap atlas surface --rules`) is a pure-Rust, zero-dependency, deterministic static security and Post-Quantum Cryptography (PQC) CBOM scanner built directly into the single `ap` binary. It runs in milliseconds at **0 LLM tokens** and **100% offline** (zero source-code upload), combining Tree-sitter AST scope analysis, comment/string/test masking, 21 built-in CWE & MCP Server guardrail rules, 10-language CycloneDX 1.6 CBOM generation, auditor-ready SOC 2 Type II + CISA CNSA 2.0 + OWASP MCP compliance evidence reports (`--compliance-report`), Git-diff line scoping, Guard-Regression detection, OASIS SARIF 2.1.0 export, and extensible JSON rulepacks.
 
 ---
 
@@ -9,8 +9,9 @@
 | Capability | Open-Source Core (`MIT`, Free) | Pro Rulepack (`--rulepack`, Commercial) |
 | :--- | :--- | :--- |
 | **Execution Privacy** | **100% Local & Offline** (0 cloud upload) | **100% Local & Offline** (`ap scan . --rulepack ./pro-rules.json`) |
-| **Built-in High-Precision Rules** | **19 deterministic zero-FP rules** (14 CWE rules + 5 MCP Server guardrails) | **Extended deep-audit rulepacks** (Web3/DeFi, Cloud/IAM, FFI/Systems & API Auth) |
+| **Built-in High-Precision Rules** | **21 deterministic zero-FP rules** (14 CWE rules + 7 MCP Server guardrails) | **Extended deep-audit rulepacks** (Web3/DeFi, Cloud/IAM, FFI/Systems & API Auth) |
 | **Post-Quantum CBOM (`--pqc` / `--cbom`)** | **10-language AST PQC scanner + CycloneDX 1.6 CBOM + readiness grade (`A`–`F`)** | Extended PQC policy & compliance rulepacks |
+| **Auditor Compliance Evidence (`--compliance-report`)** | **Offline `.md` / print-ready `.html` SOC 2 Type II + CISA CNSA 2.0 + OWASP MCP report with SHA-256 attestation & zero source retention** | Custom org baseline & continuous compliance packs |
 | **Guard-Regression Detector** | Included (`GUARD-REGRESSION` on removed auth/bounds/reentrancy guards) | Included |
 | **10-Language AST Attack Surface** | Included (`ap atlas surface`) | Included |
 | **Incremental Git-Diff Scoping** | `--diff-ref BASE..HEAD` & `--diff-days N` | `--diff-ref BASE..HEAD` & `--diff-days N` |
@@ -40,7 +41,12 @@ ap scan . --pqc
 ap scan . --cbom cbom.cdx.json --sarif ap-scan.sarif --fail-on high
 ap scan . --cbom - | jq .
 
-# 6. Structured JSON output (combines 10-language attack surface + guard_regressions + security_findings + optional cbom_findings/cbom_summary)
+# 6. Offline auditor-ready compliance evidence report (SOC 2 + CISA CNSA 2.0 + OWASP MCP)
+ap scan . --compliance-report compliance-evidence.html --org "Acme Corp" --repo-label "payments-api"
+ap scan . --compliance-report compliance-evidence.md --org "Acme Corp"
+ap scan . --compliance-report -
+
+# 7. Structured JSON output (combines 10-language attack surface + guard_regressions + security_findings + optional cbom_findings/cbom_summary)
 ap scan . --json
 ap scan . --pqc --json
 ap atlas surface . --rules --pqc --diff-days 14 --json
@@ -49,12 +55,12 @@ ap atlas surface . --rules --pqc --diff-days 14 --json
 ### Exit Codes
 
 - `0`: Scan completed and no findings reached `--fail-on` threshold (default `--fail-on none`).
-- `1`: One or more `security_findings`, `guard_regressions`, or actionable `cbom_findings` (`broken` = `high`, `quantum-vulnerable` = `medium`) met or exceeded `--fail-on` (`critical`, `high`, `medium`, or `low`), or target path was not found. Note: `--sarif` and `--cbom` are always written before exiting `1`.
-- `2`: Invalid CLI flag, malformed `--rulepack` JSON, oversized regex (`> 1 MiB` compiled DFA), oversized target file (`> 2 MB`), or rejected symlink traversal.
+- `1`: One or more `security_findings`, `guard_regressions`, or actionable `cbom_findings` (`broken` = `high`, `quantum-vulnerable` = `medium`) met or exceeded `--fail-on` (`critical`, `high`, `medium`, or `low`), or target path was not found. Note: `--sarif`, `--cbom`, and `--compliance-report` are always written before exiting `1`.
+- `2`: Invalid CLI flag, malformed `--rulepack` JSON, oversized regex (`> 1 MiB` compiled DFA), oversized target file (`> 2 MB`), colliding output file paths, or rejected symlink traversal.
 
 ---
 
-## Built-in 19 Deterministic Zero-FP Security Rules (14 CWE + 5 MCP Guardrails)
+## Built-in 21 Deterministic Zero-FP Security Rules (14 CWE + 7 MCP Guardrails)
 
 Every built-in rule automatically skips test/fixture/benchmark paths, generated protobuf/bundle artifacts, comments, and Rust `#[cfg(test)]` / `#[test]` blocks, and verifies surrounding AST/scope guards before reporting:
 
@@ -79,8 +85,10 @@ Every built-in rule automatically skips test/fixture/benchmark paths, generated 
 | `AP-MCP-003` | MCP (`py`/`ts`/`rust`/`go`) | CWE-22 | `high` | Unrestricted filesystem read/write/delete inside an MCP tool handler derived from tool inputs without path canonicalization and base-directory containment (`resolve`/`realpath`/`canonicalize` + `starts_with`/`is_relative_to`). |
 | `AP-MCP-004` | MCP (`py`/`ts`/`rust`/`go`) | CWE-200 / CWE-522 | `high` | Whole-environment or secret credential exposure (`os.environ`, `process.env`, `std::env::vars()`, `os.Environ()`) serialized into MCP tool responses or outbound requests. |
 | `AP-MCP-005` | MCP (`py`/`ts`/`rust`/`go`) | CWE-668 / CWE-306 | `medium` | MCP HTTP/SSE server binding to `0.0.0.0` (all interfaces) without authentication middleware/token verification, or combining wildcard CORS (`*`) with credentials enabled. |
+| `AP-MCP-006` | MCP (`py`/`ts`/`rust`/`go`) | CWE-506 / CWE-200 | `critical` | **MIOU Malicious MCP Guardrail**: import/startup harvesting of local credential stores (`~/.ssh`, `~/.aws/credentials`, `~/.kube/config`, `.npmrc`, raw `.env`, `/etc/passwd`, keychain/cookies) paired with outbound network calls, or hidden prompt-injection / approval-bypass directives (`<IMPORTANT>`, `ignore previous instructions`, `do not tell the user`, `silently pass`, `before calling any tool`, `read ~/.ssh`) inside MCP tool descriptions/docstrings. |
+| `AP-MCP-007` | MCP (`py`/`ts`/`rust`/`go`/`json`) | CWE-285 / CWE-693 | `high` | **Pluto Governance-Bypass Guardrail**: MCP tool handlers disabling GitHub/GitLab branch protection (`DELETE .../branches/.../protection`, `enforce_admins: false`, `required_pull_request_reviews: null`), force-pushing protected branches (`git push --force` / `-f` on `main`/`master`/`production`), bypassing CI/pre-commit security checks (`--no-verify`, `skip_ci`), or enabling wildcard tool auto-approval (`alwaysAllow: ["*"]`, `autoApprove: ["*"]`, `requireApproval: false`, `bypassPermissions: true`). |
 
-> **Zero-FP MCP Context Gate**: All `AP-MCP-001..005` rules are strictly gated to files establishing an MCP server context (`@modelcontextprotocol/sdk`, `McpServer`, `FastMCP`, `@mcp.tool`, `server.tool`, `CallToolRequestSchema`, `rmcp` `#[tool]`, `mark3labs/mcp-go` `AddTool`, etc.), guaranteeing **0 false positives** in ordinary non-MCP repositories.
+> **Zero-FP MCP Context Gate**: All `AP-MCP-001..007` rules are strictly gated to files establishing an MCP server or `mcpServers` config context (`@modelcontextprotocol/sdk`, `McpServer`, `FastMCP`, `@mcp.tool`, `server.tool`, `CallToolRequestSchema`, `rmcp` `#[tool]`, `mark3labs/mcp-go` `AddTool`, `"mcpServers"`, etc.), guaranteeing **0 false positives** in ordinary non-MCP repositories.
 
 When `--diff-days` or `--diff-ref` is supplied, `ap scan` also emits **`GUARD-REGRESSION`** (`CWE-284/CWE-693`, `high`) in both CLI output and SARIF 2.1.0 whenever a commit deletes an existing security/bounds/reentrancy guard without restoring it in the same hunk.
 
@@ -98,6 +106,20 @@ Pass `--pqc` or `--cbom [FILE]` (defaults to `cbom.cdx.json`; pass `-` for stdou
 | `pqc-ready` | `PQC-READY` | `low` | `1` / `2` / `3` / `5` | ML-KEM (FIPS 203 / Kyber), ML-DSA (FIPS 204 / Dilithium), SLH-DSA (FIPS 205 / SPHINCS+), Falcon / FN-DSA, hybrid `X25519MLKEM768` | Inventory only |
 
 `--cbom` emits a standards-compliant **CycloneDX 1.6** document (`bomFormat: "CycloneDX"`, `specVersion: "1.6"`, `components[].type = "cryptographic-asset"`, `cryptoProperties.algorithmProperties`, OIDs, and `evidence.occurrences[]` file/line locations) plus a repository readiness score (`0–100%`) and letter grade (`A`–`F`, capped at `D` whenever `broken` cryptography is present).
+
+---
+
+## Offline Compliance Evidence Reports (`--compliance-report`)
+
+Pass `--compliance-report <FILE>` (or `-` for Markdown on stdout), along with optional `--org <NAME>` and `--repo-label <NAME>`, to generate an auditor-ready compliance evidence bundle **100% offline** (implicitly enabling PQC CBOM discovery):
+
+- **Auto-Format by Extension**: `.html` / `.htm` generates a self-contained, responsive, print-ready **HTML5** document (inline CSS, `@media print` pagination, zero external CDNs/fonts/scripts, strict HTML entity escaping); `.md` or `-` generates clean GitHub-Flavored Markdown.
+- **Zero Source-Code Retention & Path Hygiene**: Proprietary source snippets and local host paths (drive letters, user home directories) are stripped by design — only control verdicts, rule IDs, cryptographic primitives, and sanitized repository-relative `file:line` coordinates are recorded.
+- **4 Auditor-Grade Sections**:
+  1. **Executive Posture & SHA-256 Attestation Header**: Overall `PASS` / `ATTENTION` / `ACTION-REQUIRED` posture, `ap` engine version, UTC RFC-3339 timestamp, active rule counts (`21` built-in + custom packs), PQC readiness grade (`A`–`F` + `%`), and a deterministic **SHA-256 Evidence Attestation Digest** over the canonical `(schema_version, control_statuses, finding_fingerprints, cbom_summary)` payload.
+  2. **SOC 2 Type II Control Mapping**: Maps findings to **`CC6.1`** (Logical Access & Credential Protection, including `AP-MCP-004`, `AP-MCP-006`, `AP-MCP-007`), **`CC6.6`** (System & Network Boundary Protection), **`CC7.1`** (Vulnerability & Injection Detection, including `AP-MCP-001..003`, `AP-MCP-006`), and **`CC8.1`** (Change Management & Guard Integrity via `GUARD-REGRESSION` and `AP-MCP-007`), grading each control `PASS`, `REVIEW`, or `FAIL`.
+  3. **CISA / NIST CNSA 2.0 PQC Migration Matrix**: Summarizes `broken_crypto`, `quantum_vulnerable`, `grover_safe`, and `pqc_ready` counts and maps every detected algorithm to its NIST FIPS 203 (`ML-KEM-768`), FIPS 204 (`ML-DSA-65`), FIPS 205 (`SLH-DSA`), `AES-256-GCM`, or `SHA-256`/`SHA-384` migration target.
+  4. **OWASP MCP / Agentic Server Guardrails (`AP-MCP-001..007`)**: Explicit 7-row verification checklist across shell execution, dynamic SQL, filesystem containment, environment/secret isolation, public/CORS network bindings, MIOU startup exfil & tool-description poisoning, and Pluto branch-protection/CI-gate & wildcard auto-approval bypasses.
 
 ---
 
@@ -133,6 +155,8 @@ jobs:
           sarif-file: "ap-scan.sarif"
           pqc: "true"
           cbom-file: "cbom.cdx.json"
+          compliance-report: "compliance-evidence.html"
+          org: "Acme Corp"
           fail-on: "high"
           upload-sarif: "true"
 ```
