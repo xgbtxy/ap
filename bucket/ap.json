@@ -1,21 +1,21 @@
 {
-  "version": "2.108.0",
-  "description": "ap: pure-Rust 38-tool MCP server (scoped 6-tool profiles) & CLI for AI coding agents (10-lang AST, CEI audit, SQLite recall, local ap usage, FTS5 sieve, headless CDP)",
-  "homepage": "https://github.com/xgbtxy/ap",
-  "license": "MIT",
-  "architecture": {
-    "64bit": {
-      "url": "https://github.com/xgbtxy/ap/releases/download/v2.108.0/ap-x86_64-pc-windows-msvc.zip",
-      "hash": "73b2ac88196fa354df1f5bc824b435943e680d035c4e010dc08116a29051aaa6"
-    }
-  },
-  "bin": "ap.exe",
-  "checkver": "github",
-  "autoupdate": {
+    "version": "2.109.0",
+    "description": "ap: pure-Rust 38-tool MCP server (scoped 6-tool profiles) & CLI for AI coding agents (10-lang AST, CEI audit, SQLite recall, local ap usage, FTS5 sieve, headless CDP)",
+    "homepage": "https://github.com/xgbtxy/ap",
+    "license": "MIT",
     "architecture": {
-      "64bit": {
-        "url": "https://github.com/xgbtxy/ap/releases/download/v$version/ap-x86_64-pc-windows-msvc.zip"
-      }
+        "64bit": {
+            "url": "https://github.com/xgbtxy/ap/releases/download/v2.109.0/ap-x86_64-pc-windows-msvc.zip",
+            "hash": "3e25470f7697967b796229e1ac0779db1c443ffde91a18f151f1fa4eea3920b8"
+        }
+    },
+    "bin": "ap.exe",
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/xgbtxy/ap/releases/download/v$version/ap-x86_64-pc-windows-msvc.zip"
+            }
+        }
     }
-  }
 }
