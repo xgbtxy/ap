@@ -47,9 +47,9 @@ inputs:
     required: false
     default: "high"
   version:
-    description: "Release version of xgbtxy/ap to download (pinned default 2.112.0; pass latest to track newest release)."
+    description: "Release version of xgbtxy/ap to download (pinned default 2.113.0; pass latest to track newest release)."
     required: false
-    default: "2.112.0"
+    default: "2.113.0"
   upload-sarif:
     description: "Set to 'true' to automatically upload the SARIF report to GitHub Code Scanning via github/codeql-action/upload-sarif@v3."
     required: false

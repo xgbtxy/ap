@@ -20,7 +20,7 @@ Install the local `ap` binary (`v2.112.0+` recommended for full PQC CBOM support
 
 ## Install the Extension
 
-- **VSIX (VS Code / Cursor)**: download `ap-security-pqc-0.1.0.vsix` from [GitHub Releases](https://github.com/xgbtxy/ap/releases), then run `code --install-extension ap-security-pqc-0.1.0.vsix` (or *Extensions: Install from VSIX...*).
+- **VSIX (VS Code / Cursor)**: download `ap-security-pqc-2.113.0.vsix` from [GitHub Releases](https://github.com/xgbtxy/ap/releases), then run `code --install-extension ap-security-pqc-2.113.0.vsix` (or *Extensions: Install from VSIX...*).
 - **Marketplace**: search for `xgbtxy.ap-security-pqc`.
 
 ## Commands
