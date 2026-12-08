@@ -1,0 +1,20 @@
+[package]
+name = "ap-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ap-sieve = { path = "../crates/ap-sieve" }
+ap-atlas = { path = "../crates/ap-atlas" }
+
+[[bin]]
+name = "fuzz_sieve_and_atlas"
+path = "fuzz_targets/fuzz_sieve_and_atlas.rs"
+test = false
+doc = false
+bench = false

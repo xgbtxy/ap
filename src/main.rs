@@ -131,6 +131,12 @@ enum TopCmd {
     Usage {
         #[arg(long, default_value = "")]
         home: String,
+        /// Optional custom Cursor `state.vscdb` file or directory override
+        #[arg(long, default_value = "")]
+        dir: String,
+        /// Merge one or more exported `ap usage --json` reports offline (zero upload)
+        #[arg(long = "merge", value_name = "FILE", num_args = 1..)]
+        merge: Vec<String>,
         #[arg(long, default_value_t = 50)]
         max_sessions: usize,
         #[arg(long)]
@@ -517,6 +523,8 @@ fn main() {
         }
         TopCmd::Usage {
             home,
+            dir,
+            merge,
             max_sessions,
             no_cache,
             json,
@@ -530,6 +538,14 @@ fn main() {
             if !home.trim().is_empty() {
                 u_argv.push("--home".to_string());
                 u_argv.push(home);
+            }
+            if !dir.trim().is_empty() {
+                u_argv.push("--dir".to_string());
+                u_argv.push(dir);
+            }
+            for m in merge {
+                u_argv.push("--merge".to_string());
+                u_argv.push(m);
             }
             if no_cache {
                 u_argv.push("--no-cache".to_string());

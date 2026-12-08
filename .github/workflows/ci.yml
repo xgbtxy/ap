@@ -129,3 +129,13 @@ jobs:
           python-version: '3.12'
       - name: Toolkit unit tests (codemode + otel)
         run: python3 -m unittest discover -s toolkits -v
+
+  security-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: RustSec dependency advisory audit (cargo-audit)
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          ignore-warnings: false

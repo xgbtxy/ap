@@ -103,3 +103,18 @@ Because [`.github/PULL_REQUEST_TEMPLATE.md`](./.github/PULL_REQUEST_TEMPLATE.md)
 | [`src/audit.rs`](./src/audit.rs) · [`src/stats.rs`](./src/stats.rs) | 100% offline zero-PII friction auditor (`ap audit --maintainer`) & local efficiency ledger |
 | [`src/mcp.rs`](./src/mcp.rs) · [`src/install.rs`](./src/install.rs) · [`src/pi_patch.rs`](./src/pi_patch.rs) | MCP 2025-06-18 36-tool stdio server, 15+ agent auto-wiring & 11-patch Pi v1.5+ runtime patcher |
 | [`crates/ap-atlas`](./crates/ap-atlas) · [`ap-splice`](./crates/ap-splice) · [`ap-probe`](./crates/ap-probe) · [`ap-sieve`](./crates/ap-sieve) · [`ap-guard`](./crates/ap-guard) · [`ap-recall`](./crates/ap-recall) · [`ap-baton`](./crates/ap-baton) | 7 zero-coupling isolated Rust crates (structural map / AST editing / HTTP·WS·UI·runtime probes / FTS5 log sieve / anti-slop guard / micro-recall / compaction baton) |
+
+---
+
+## Developer Certificate of Origin (DCO) & Community Standards
+
+All contributors are expected to follow our [Code of Conduct](./CODE_OF_CONDUCT.md) and certify the [Developer Certificate of Origin (DCO 1.1)](https://developercertificate.org/) by signing off commits with `-s` / `--signoff`:
+
+```bash
+git commit -s -m "feat(scope): concise summary"
+```
+
+This adds a `Signed-off-by: Your Name <you@example.com>` trailer certifying that you have the right to submit the contribution under the repository's `MIT` license.
+
+For security issues, never open a public issue or PR — follow our Coordinated Vulnerability Disclosure process in [SECURITY.md](./SECURITY.md).
+

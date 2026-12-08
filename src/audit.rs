@@ -1,20 +1,27 @@
 use clap::Parser;
 use regex::Regex;
+use rusqlite::{types::ValueRef, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const MAX_LINE_PARSE_BYTES: usize = 128 * 1024;
 const MAX_FILE_TAIL_BYTES: u64 = 16 * 1024 * 1024;
-const AUDIT_CACHE_SCHEMA_VERSION: u32 = 2;
+const AUDIT_CACHE_SCHEMA_VERSION: u32 = 3;
 const AUDIT_CACHE_MAX_ENTRIES: usize = 2048;
 const CACHE_LEAK_THRESHOLD_PCT: f64 = 95.0;
+const MAX_MERGE_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_CURSOR_VALUE_BYTES: i64 = 8 * 1024 * 1024;
+const SHORT_INTERVAL_CACHE_DROP_SECS: i64 = 300;
+const SHORT_INTERVAL_MIN_PREV_CACHE_READ: u64 = 25_000;
+const ACTIVE_MODEL_DRIFT_MAX_SECS: i64 = 1800;
 const MODEL_FAMILIES: [&str; 7] = [
     "deepseek", "claude", "openai", "gemini", "grok", "qwen", "other",
 ];
@@ -22,7 +29,7 @@ const MODEL_FAMILIES: [&str; 7] = [
 #[derive(Parser, Debug)]
 #[command(
     name = "audit",
-    about = "Local zero-cloud telemetry auditor across Codex, Pi, Antigravity, Claude, Grok & Gemini CLI (strictly anonymized process friction only), plus optional --cross-contract DeFi callgraph & inter-procedural CEI audit"
+    about = "Local zero-cloud telemetry auditor across Codex, Pi, Antigravity, Claude, Cursor, Grok & Gemini CLI (strictly anonymized process friction only), plus optional --cross-contract DeFi callgraph & inter-procedural CEI audit"
 )]
 struct AuditCli {
     /// Optional target directory or contract file when `--cross-contract` is set (default: `.`)
@@ -33,6 +40,12 @@ struct AuditCli {
     path: String,
     #[arg(long, default_value = "")]
     home: String,
+    /// Optional custom Cursor `state.vscdb` file or directory override for `--usage` / audit scans
+    #[arg(long, default_value = "")]
+    dir: String,
+    /// Merge one or more exported `ap usage --json` reports offline (zero upload)
+    #[arg(long = "merge", value_name = "FILE", num_args = 1..)]
+    merge: Vec<String>,
     #[arg(long, default_value_t = 50)]
     max_sessions: usize,
     #[arg(long)]
@@ -94,6 +107,10 @@ pub struct Counters {
     pub prompt_output_tokens: u64,
     #[serde(default)]
     pub turns_with_usage: usize,
+    #[serde(default)]
+    pub short_interval_cache_drops: u64,
+    #[serde(default)]
+    pub mid_session_model_drifts: u64,
 }
 
 impl Counters {
@@ -117,11 +134,25 @@ impl Counters {
         self.shell_timeouts += o.shell_timeouts;
         self.path_translation_errors += o.path_translation_errors;
         self.kv_cache_cold_drops += o.kv_cache_cold_drops;
-        self.prompt_input_tokens += o.prompt_input_tokens;
-        self.prompt_cache_read_tokens += o.prompt_cache_read_tokens;
-        self.prompt_cache_create_tokens += o.prompt_cache_create_tokens;
-        self.prompt_output_tokens += o.prompt_output_tokens;
+        self.prompt_input_tokens = self
+            .prompt_input_tokens
+            .saturating_add(o.prompt_input_tokens);
+        self.prompt_cache_read_tokens = self
+            .prompt_cache_read_tokens
+            .saturating_add(o.prompt_cache_read_tokens);
+        self.prompt_cache_create_tokens = self
+            .prompt_cache_create_tokens
+            .saturating_add(o.prompt_cache_create_tokens);
+        self.prompt_output_tokens = self
+            .prompt_output_tokens
+            .saturating_add(o.prompt_output_tokens);
         self.turns_with_usage += o.turns_with_usage;
+        self.short_interval_cache_drops = self
+            .short_interval_cache_drops
+            .saturating_add(o.short_interval_cache_drops);
+        self.mid_session_model_drifts = self
+            .mid_session_model_drifts
+            .saturating_add(o.mid_session_model_drifts);
     }
 }
 
@@ -129,6 +160,7 @@ impl Counters {
 struct SessionScan {
     counters: Counters,
     model_family: Option<&'static str>,
+    date_ymd: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,6 +171,8 @@ struct AuditCacheEntry {
     counters: Counters,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    date_ymd: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -513,6 +547,321 @@ fn track_sliding_loop(win: &mut VecDeque<String>, nk: String) -> bool {
     win.iter().filter(|x| x.as_str() == nk.as_str()).count() >= 3
 }
 
+fn days_from_civil(y: i64, m: u32, d: u32) -> Option<i64> {
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+    let max_d = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if d > max_d {
+        return None;
+    }
+    let y = y - i64::from(m <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + u64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe as i64 - 719_468)
+}
+
+fn unix_secs_to_ymd(secs: i64) -> Option<String> {
+    if !(0..=4_102_444_800).contains(&secs) {
+        return None;
+    }
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    Some(format!("{year:04}-{m:02}-{d:02}"))
+}
+
+fn parse_iso8601_unix_secs(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if s.len() < 10 {
+        return None;
+    }
+    let b = s.as_bytes();
+    if b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let month: u32 = s.get(5..7)?.parse().ok()?;
+    let day: u32 = s.get(8..10)?.parse().ok()?;
+    let days = days_from_civil(year, month, day)?;
+    if s.len() == 10 {
+        return days.checked_mul(86_400);
+    }
+    if !matches!(b[10], b'T' | b't' | b' ') {
+        return None;
+    }
+    if s.len() < 19 || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let hour: i64 = s.get(11..13)?.parse().ok()?;
+    let min: i64 = s.get(14..16)?.parse().ok()?;
+    let sec: i64 = s.get(17..19)?.parse().ok()?;
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&min) || !(0..=60).contains(&sec) {
+        return None;
+    }
+    let sec = sec.min(59);
+    let mut rest = &s[19..];
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let frac_len = after_dot.bytes().take_while(|c| c.is_ascii_digit()).count();
+        rest = &after_dot[frac_len..];
+    }
+    let tz_offset_secs: i64 = if rest.is_empty() || rest == "Z" || rest == "z" {
+        0
+    } else {
+        let sign = rest.bytes().next().filter(|c| *c == b'+' || *c == b'-')?;
+        let tz = &rest[1..];
+        let (th_s, tm_s) = if let Some((h, m)) = tz.split_once(':') {
+            (h, m)
+        } else if tz.len() == 4 {
+            (&tz[..2], &tz[2..])
+        } else if tz.len() == 2 {
+            (tz, "00")
+        } else {
+            return None;
+        };
+        let th: i64 = th_s.parse().ok()?;
+        let tm: i64 = tm_s.parse().ok()?;
+        if !(0..=23).contains(&th) || !(0..=59).contains(&tm) {
+            return None;
+        }
+        let mag = th * 3600 + tm * 60;
+        if sign == b'+' {
+            mag
+        } else {
+            -mag
+        }
+    };
+    let local_secs = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600 + min * 60 + sec)?;
+    local_secs.checked_sub(tz_offset_secs)
+}
+
+fn normalize_epoch_secs(raw: i64) -> Option<i64> {
+    if raw <= 0 {
+        return None;
+    }
+    let secs = if raw >= 100_000_000_000_000_000 {
+        raw / 1_000_000_000
+    } else if raw >= 100_000_000_000_000 {
+        raw / 1_000_000
+    } else if raw >= 100_000_000_000 {
+        raw / 1_000
+    } else {
+        raw
+    };
+    if (946_684_800..=4_102_444_800).contains(&secs) {
+        Some(secs)
+    } else {
+        None
+    }
+}
+
+fn parse_timestamp_secs(v: &Value) -> Option<i64> {
+    match v {
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                normalize_epoch_secs(i)
+            } else if let Some(u) = n.as_u64() {
+                i64::try_from(u).ok().and_then(normalize_epoch_secs)
+            } else if let Some(f) = n.as_f64() {
+                if f.is_finite() && f > 0.0 && f < i64::MAX as f64 {
+                    normalize_epoch_secs(f as i64)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if let Ok(i) = trimmed.parse::<i64>() {
+                normalize_epoch_secs(i)
+            } else {
+                parse_iso8601_unix_secs(trimmed)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn extract_json_timestamp_secs(o: &Value) -> Option<i64> {
+    let candidates = [
+        o.get("timestamp"),
+        o.get("created_at"),
+        o.get("createdAt"),
+        o.get("ts"),
+        o.get("time"),
+        o.get("unixMs"),
+        o.get("payload").and_then(|p| p.get("timestamp")),
+        o.get("payload").and_then(|p| p.get("created_at")),
+        o.get("message").and_then(|m| m.get("timestamp")),
+        o.get("message").and_then(|m| m.get("created_at")),
+        o.get("metadata").and_then(|m| m.get("timestamp")),
+        o.get("timingInfo").and_then(|t| t.get("clientStartTime")),
+    ];
+    for cand in candidates.into_iter().flatten() {
+        if let Some(ts) = parse_timestamp_secs(cand) {
+            return Some(ts);
+        }
+    }
+    None
+}
+
+fn is_compaction_marker(s: &str) -> bool {
+    contains_ascii_ci(s, "compact")
+        || contains_ascii_ci(s, "checkpoint")
+        || s.eq_ignore_ascii_case("summary")
+}
+
+fn object_marks_compaction(o: &Value) -> bool {
+    if o.get("compacted").and_then(Value::as_bool) == Some(true)
+        || o.get("is_compaction").and_then(Value::as_bool) == Some(true)
+        || o.get("context_compacted").and_then(Value::as_bool) == Some(true)
+    {
+        return true;
+    }
+    for s in [
+        o.get("type").and_then(Value::as_str),
+        o.get("subtype").and_then(Value::as_str),
+        o.get("payload")
+            .and_then(|p| p.get("type"))
+            .and_then(Value::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if is_compaction_marker(s) {
+            return true;
+        }
+    }
+    false
+}
+
+fn normalize_model_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bare = trimmed
+        .rsplit_once('/')
+        .map(|(_, m)| m)
+        .unwrap_or(&trimmed)
+        .trim();
+    if bare.is_empty() || matches!(bare, "unknown" | "default" | "auto" | "none" | "null") {
+        return None;
+    }
+    Some(bare.to_string())
+}
+
+#[derive(Default)]
+struct TurnTracker {
+    prev_ts_secs: Option<i64>,
+    last_ts_secs: Option<i64>,
+    prev_cache_read: u64,
+    prev_prompt_tokens: u64,
+    prev_model_norm: Option<String>,
+    compacted_since_prev: bool,
+}
+
+impl TurnTracker {
+    fn mark_compacted(&mut self) {
+        self.compacted_since_prev = true;
+    }
+
+    fn note_timestamp(&mut self, ts_secs: Option<i64>) {
+        if let Some(t) = ts_secs {
+            self.last_ts_secs = Some(self.last_ts_secs.map_or(t, |p| p.max(t)));
+        }
+    }
+
+    fn set_intentional_model_switch(&mut self, raw: &str) {
+        if let Some(norm) = normalize_model_id(raw) {
+            self.prev_model_norm = Some(norm);
+        }
+    }
+
+    fn record_turn(
+        &mut self,
+        ts_secs: Option<i64>,
+        cache_read: u64,
+        prompt_tok: u64,
+        model_raw: Option<&str>,
+        compacted_this_turn: bool,
+        st: &mut Counters,
+    ) {
+        self.note_timestamp(ts_secs);
+        let dt_opt = match (self.prev_ts_secs, ts_secs) {
+            (Some(prev_t), Some(cur_t)) => Some(cur_t - prev_t),
+            _ => None,
+        };
+        let compacted = self.compacted_since_prev || compacted_this_turn;
+        let implicit_compaction = self.prev_prompt_tokens >= SHORT_INTERVAL_MIN_PREV_CACHE_READ
+            && prompt_tok > 0
+            && prompt_tok.saturating_mul(10) < self.prev_prompt_tokens.saturating_mul(6);
+
+        if let Some(dt) = dt_opt {
+            if (0..=SHORT_INTERVAL_CACHE_DROP_SECS).contains(&dt)
+                && self.prev_cache_read >= SHORT_INTERVAL_MIN_PREV_CACHE_READ
+                && cache_read.saturating_mul(2) < self.prev_cache_read
+                && !compacted
+                && !implicit_compaction
+            {
+                st.short_interval_cache_drops = st.short_interval_cache_drops.saturating_add(1);
+            }
+        }
+
+        let cur_model = model_raw.and_then(normalize_model_id);
+        if let (Some(prev_m), Some(cur_m)) = (&self.prev_model_norm, &cur_model) {
+            let active_window = dt_opt
+                .map(|dt| (0..=ACTIVE_MODEL_DRIFT_MAX_SECS).contains(&dt))
+                .unwrap_or(true);
+            if active_window && prev_m != cur_m {
+                st.mid_session_model_drifts = st.mid_session_model_drifts.saturating_add(1);
+            }
+        }
+
+        self.compacted_since_prev = false;
+        if let Some(t) = ts_secs {
+            if self.prev_ts_secs.map(|p| t >= p).unwrap_or(true) {
+                self.prev_ts_secs = Some(t);
+            }
+        }
+        self.prev_cache_read = cache_read;
+        if prompt_tok > 0 {
+            self.prev_prompt_tokens = prompt_tok;
+        }
+        if cur_model.is_some() {
+            self.prev_model_norm = cur_model;
+        }
+    }
+
+    fn date_ymd(&self) -> Option<String> {
+        self.last_ts_secs.and_then(unix_secs_to_ymd)
+    }
+}
+
 fn scan_codex(f: &Path) -> SessionScan {
     let mut st = Counters::default();
     let mut hist = [0usize; 7];
@@ -524,6 +873,8 @@ fn scan_codex(f: &Path) -> SessionScan {
     let mut saw_delta_usage = false;
     let mut best_total_snapshot: Option<(u64, u64, u64)> = None;
     let mut total_usage_events = 0usize;
+    let mut tracker = TurnTracker::default();
+    let mut current_model: Option<String> = None;
     for_each_bounded_line(file, MAX_LINE_PARSE_BYTES, |line, raw_len| {
         if raw_len > MAX_LINE_PARSE_BYTES {
             if line.contains("_call_output\"") && raw_len >= 8192 {
@@ -536,6 +887,7 @@ fn scan_codex(f: &Path) -> SessionScan {
             && !line.contains("\"model")
             && !line.contains("token_count")
             && !line.contains("\"usage\"")
+            && !contains_ascii_ci(line, "compact")
         {
             return;
         }
@@ -549,6 +901,17 @@ fn scan_codex(f: &Path) -> SessionScan {
         let Ok(o) = serde_json::from_str::<Value>(line) else {
             return;
         };
+        let ts_secs = extract_json_timestamp_secs(&o);
+        tracker.note_timestamp(ts_secs);
+        if object_marks_compaction(&o) {
+            tracker.mark_compacted();
+        }
+        if let Some(m) = o["payload"]["model"]
+            .as_str()
+            .or_else(|| o["model"].as_str())
+        {
+            current_model = Some(m.to_string());
+        }
         for m in [
             o["payload"]["model"].as_str(),
             o["model"].as_str(),
@@ -562,6 +925,10 @@ fn scan_codex(f: &Path) -> SessionScan {
         let pt = o["payload"]["type"].as_str().unwrap_or("");
         if pt == "token_count" {
             let info = &o["payload"]["info"];
+            let turn_model = o["payload"]["model"]
+                .as_str()
+                .or_else(|| o["model"].as_str())
+                .or(current_model.as_deref());
             if let Some(u) = info["last_token_usage"].as_object() {
                 let raw_in = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
                 let u_cr = u
@@ -583,6 +950,7 @@ fn scan_codex(f: &Path) -> SessionScan {
                     {
                         st.kv_cache_cold_drops += 1;
                     }
+                    tracker.record_turn(ts_secs, u_cr, raw_in, turn_model, false, &mut st);
                     if raw_in > 0 {
                         prev_prompt_tokens = raw_in;
                     }
@@ -619,6 +987,8 @@ fn scan_codex(f: &Path) -> SessionScan {
                 st.prompt_cache_read_tokens = st.prompt_cache_read_tokens.saturating_add(u_cr);
                 st.prompt_output_tokens = st.prompt_output_tokens.saturating_add(u_out);
                 st.turns_with_usage += 1;
+                let turn_model = o["model"].as_str().or(current_model.as_deref());
+                tracker.record_turn(ts_secs, u_cr, raw_in, turn_model, false, &mut st);
             }
         }
         if pt == "function_call" || pt == "custom_tool_call" {
@@ -653,6 +1023,7 @@ fn scan_codex(f: &Path) -> SessionScan {
     SessionScan {
         counters: st,
         model_family: pick_dominant_family(&hist),
+        date_ymd: tracker.date_ymd(),
     }
 }
 
@@ -665,6 +1036,7 @@ fn scan_agy(f: &Path) -> SessionScan {
     let mut seen_reads: HashMap<String, usize> = HashMap::new();
     let mut recent: VecDeque<String> = VecDeque::with_capacity(7);
     let mut prev_prompt_tokens = 0u64;
+    let mut tracker = TurnTracker::default();
     let mut serial_1tool_run = 0usize;
     let flush_serial = |run: &mut usize, out: &mut Counters| {
         if *run >= 3 {
@@ -686,18 +1058,26 @@ fn scan_agy(f: &Path) -> SessionScan {
             && !line.contains("\"input_tokens\"")
             && !line.contains("\"output_tokens\"")
             && !line.contains("\"USER_INPUT\"")
+            && !contains_ascii_ci(line, "compact")
+            && !contains_ascii_ci(line, "checkpoint")
         {
             return;
         }
         let Ok(o) = serde_json::from_str::<Value>(line) else {
             return;
         };
+        let ts_secs = extract_json_timestamp_secs(&o);
+        tracker.note_timestamp(ts_secs);
         let step_type = o["type"].as_str().unwrap_or("");
+        if object_marks_compaction(&o) {
+            tracker.mark_compacted();
+        }
         if step_type == "USER_INPUT" {
             flush_serial(&mut serial_1tool_run, &mut st);
             return;
         }
-        if let Some(m) = o["model"].as_str() {
+        let model_raw = o["model"].as_str();
+        if let Some(m) = model_raw {
             record_model_hint(&mut hist, m);
         }
         let u_in = o["input_tokens"].as_u64().unwrap_or(0);
@@ -708,12 +1088,12 @@ fn scan_agy(f: &Path) -> SessionScan {
             .unwrap_or(0);
         let u_out = o["output_tokens"].as_u64().unwrap_or(0);
         if u_in > 0 || u_cr > 0 || u_cw > 0 || u_out > 0 {
-            st.prompt_input_tokens += u_in;
-            st.prompt_cache_read_tokens += u_cr;
-            st.prompt_cache_create_tokens += u_cw;
-            st.prompt_output_tokens += u_out;
+            st.prompt_input_tokens = st.prompt_input_tokens.saturating_add(u_in);
+            st.prompt_cache_read_tokens = st.prompt_cache_read_tokens.saturating_add(u_cr);
+            st.prompt_cache_create_tokens = st.prompt_cache_create_tokens.saturating_add(u_cw);
+            st.prompt_output_tokens = st.prompt_output_tokens.saturating_add(u_out);
             st.turns_with_usage += 1;
-            let prompt_tok = u_in + u_cr + u_cw;
+            let prompt_tok = u_in.saturating_add(u_cr).saturating_add(u_cw);
             let status = o["status"].as_str().unwrap_or("");
             if step_type != "ERROR_MESSAGE" && !status.eq_ignore_ascii_case("error") {
                 if prompt_tok >= 10_000
@@ -722,6 +1102,14 @@ fn scan_agy(f: &Path) -> SessionScan {
                 {
                     st.kv_cache_cold_drops += 1;
                 }
+                tracker.record_turn(
+                    ts_secs,
+                    u_cr,
+                    prompt_tok,
+                    model_raw,
+                    object_marks_compaction(&o),
+                    &mut st,
+                );
                 if prompt_tok > 0 {
                     prev_prompt_tokens = prompt_tok;
                 }
@@ -786,7 +1174,18 @@ fn scan_agy(f: &Path) -> SessionScan {
     SessionScan {
         counters: st,
         model_family: pick_dominant_family(&hist),
+        date_ymd: tracker.date_ymd(),
     }
+}
+
+struct ClaudeTurnRecord {
+    u_in: u64,
+    u_cr: u64,
+    u_cw: u64,
+    u_out: u64,
+    ts_secs: Option<i64>,
+    model: Option<String>,
+    compacted_before: bool,
 }
 
 fn scan_claude(f: &Path) -> SessionScan {
@@ -798,8 +1197,10 @@ fn scan_claude(f: &Path) -> SessionScan {
     let mut seen_reads: HashMap<String, usize> = HashMap::new();
     // Deduplicate streaming Claude assistant chunks that repeat the same `message.id`
     let mut msg_usage_order: Vec<String> = Vec::new();
-    let mut msg_usage_by_id: HashMap<String, (u64, u64, u64, u64)> = HashMap::new();
-    let mut unkeyed_turns: Vec<(u64, u64, u64, u64)> = Vec::new();
+    let mut msg_usage_by_id: HashMap<String, ClaudeTurnRecord> = HashMap::new();
+    let mut unkeyed_turns: Vec<ClaudeTurnRecord> = Vec::new();
+    let mut pending_compaction = false;
+    let mut tracker = TurnTracker::default();
     for_each_bounded_line(file, MAX_LINE_PARSE_BYTES, |line, raw_len| {
         if raw_len > MAX_LINE_PARSE_BYTES {
             if line.contains("tool_result") && raw_len >= 8192 {
@@ -808,16 +1209,26 @@ fn scan_claude(f: &Path) -> SessionScan {
             classify_err(line, &mut st);
             return;
         }
-        if !line.contains("tool_") && !line.contains("\"model\"") && !line.contains("\"usage\"") {
+        if !line.contains("tool_")
+            && !line.contains("\"model\"")
+            && !line.contains("\"usage\"")
+            && !contains_ascii_ci(line, "compact")
+            && !line.contains("\"summary\"")
+        {
             return;
         }
         let Ok(o) = serde_json::from_str::<Value>(line) else {
             return;
         };
-        if let Some(m) = o["message"]["model"]
+        let ts_secs = extract_json_timestamp_secs(&o);
+        tracker.note_timestamp(ts_secs);
+        if object_marks_compaction(&o) {
+            pending_compaction = true;
+        }
+        let model_raw = o["message"]["model"]
             .as_str()
-            .or_else(|| o["model"].as_str())
-        {
+            .or_else(|| o["model"].as_str());
+        if let Some(m) = model_raw {
             record_model_hint(&mut hist, m);
         }
         if let Some(u) = o["message"]["usage"]
@@ -837,16 +1248,43 @@ fn scan_claude(f: &Path) -> SessionScan {
             if u_in > 0 || u_cr > 0 || u_cw > 0 || u_out > 0 {
                 if let Some(mid) = o["message"]["id"].as_str().filter(|s| !s.is_empty()) {
                     if let Some(prev) = msg_usage_by_id.get_mut(mid) {
-                        prev.0 = prev.0.max(u_in);
-                        prev.1 = prev.1.max(u_cr);
-                        prev.2 = prev.2.max(u_cw);
-                        prev.3 = prev.3.max(u_out);
+                        prev.u_in = prev.u_in.max(u_in);
+                        prev.u_cr = prev.u_cr.max(u_cr);
+                        prev.u_cw = prev.u_cw.max(u_cw);
+                        prev.u_out = prev.u_out.max(u_out);
+                        if prev.ts_secs.is_none() {
+                            prev.ts_secs = ts_secs;
+                        }
+                        if prev.model.is_none() {
+                            prev.model = model_raw.map(str::to_string);
+                        }
                     } else {
                         msg_usage_order.push(mid.to_string());
-                        msg_usage_by_id.insert(mid.to_string(), (u_in, u_cr, u_cw, u_out));
+                        msg_usage_by_id.insert(
+                            mid.to_string(),
+                            ClaudeTurnRecord {
+                                u_in,
+                                u_cr,
+                                u_cw,
+                                u_out,
+                                ts_secs,
+                                model: model_raw.map(str::to_string),
+                                compacted_before: pending_compaction,
+                            },
+                        );
+                        pending_compaction = false;
                     }
                 } else {
-                    unkeyed_turns.push((u_in, u_cr, u_cw, u_out));
+                    unkeyed_turns.push(ClaudeTurnRecord {
+                        u_in,
+                        u_cr,
+                        u_cw,
+                        u_out,
+                        ts_secs,
+                        model: model_raw.map(str::to_string),
+                        compacted_before: pending_compaction,
+                    });
+                    pending_compaction = false;
                 }
             }
         }
@@ -886,23 +1324,31 @@ fn scan_claude(f: &Path) -> SessionScan {
         }
     });
     let mut prev_prompt_tokens = 0u64;
-    for (u_in, u_cr, u_cw, u_out) in msg_usage_order
+    for rec in msg_usage_order
         .iter()
-        .filter_map(|id| msg_usage_by_id.get(id).copied())
+        .filter_map(|id| msg_usage_by_id.remove(id))
         .chain(unkeyed_turns)
     {
-        st.prompt_input_tokens = st.prompt_input_tokens.saturating_add(u_in);
-        st.prompt_cache_read_tokens = st.prompt_cache_read_tokens.saturating_add(u_cr);
-        st.prompt_cache_create_tokens = st.prompt_cache_create_tokens.saturating_add(u_cw);
-        st.prompt_output_tokens = st.prompt_output_tokens.saturating_add(u_out);
+        st.prompt_input_tokens = st.prompt_input_tokens.saturating_add(rec.u_in);
+        st.prompt_cache_read_tokens = st.prompt_cache_read_tokens.saturating_add(rec.u_cr);
+        st.prompt_cache_create_tokens = st.prompt_cache_create_tokens.saturating_add(rec.u_cw);
+        st.prompt_output_tokens = st.prompt_output_tokens.saturating_add(rec.u_out);
         st.turns_with_usage += 1;
-        let prompt_tok = u_in.saturating_add(u_cr).saturating_add(u_cw);
+        let prompt_tok = rec.u_in.saturating_add(rec.u_cr).saturating_add(rec.u_cw);
         if prompt_tok >= 10_000
             && prev_prompt_tokens >= 10_000
-            && (u_cr as f64 / prompt_tok as f64) < 0.45
+            && (rec.u_cr as f64 / prompt_tok as f64) < 0.45
         {
             st.kv_cache_cold_drops += 1;
         }
+        tracker.record_turn(
+            rec.ts_secs,
+            rec.u_cr,
+            prompt_tok,
+            rec.model.as_deref(),
+            rec.compacted_before,
+            &mut st,
+        );
         if prompt_tok > 0 {
             prev_prompt_tokens = prompt_tok;
         }
@@ -910,6 +1356,7 @@ fn scan_claude(f: &Path) -> SessionScan {
     SessionScan {
         counters: st,
         model_family: pick_dominant_family(&hist),
+        date_ymd: tracker.date_ymd(),
     }
 }
 
@@ -989,6 +1436,7 @@ fn scan_grok(f: &Path) -> SessionScan {
     SessionScan {
         counters: st,
         model_family: pick_dominant_family(&hist),
+        date_ymd: None,
     }
 }
 
@@ -1001,6 +1449,7 @@ fn scan_pi(f: &Path) -> SessionScan {
     let mut seen_reads: HashMap<String, usize> = HashMap::new();
     let mut recent: VecDeque<String> = VecDeque::with_capacity(7);
     let mut prev_prompt_tokens = 0u64;
+    let mut tracker = TurnTracker::default();
     let mut serial_1tool_run = 0usize;
     let flush_serial = |run: &mut usize, out: &mut Counters| {
         if *run >= 3 {
@@ -1016,7 +1465,10 @@ fn scan_pi(f: &Path) -> SessionScan {
             classify_err(line, &mut st);
             return;
         }
-        if !line.contains("\"message\"") && !line.contains("\"model_change\"") {
+        if !line.contains("\"message\"")
+            && !line.contains("\"model_change\"")
+            && !contains_ascii_ci(line, "compact")
+        {
             return;
         }
         if line.contains("\"toolResult\"") && raw_len <= MAX_LINE_PARSE_BYTES {
@@ -1029,8 +1481,16 @@ fn scan_pi(f: &Path) -> SessionScan {
         let Ok(o) = serde_json::from_str::<Value>(line) else {
             return;
         };
+        let ts_secs = extract_json_timestamp_secs(&o);
+        tracker.note_timestamp(ts_secs);
         let top_type = o["type"].as_str().unwrap_or("");
+        if object_marks_compaction(&o) {
+            tracker.mark_compacted();
+        }
         if top_type == "model_change" {
+            if let Some(m) = o["modelId"].as_str().or_else(|| o["model"].as_str()) {
+                tracker.set_intentional_model_switch(m);
+            }
             for m in [
                 o["modelId"].as_str(),
                 o["provider"].as_str(),
@@ -1052,10 +1512,8 @@ fn scan_pi(f: &Path) -> SessionScan {
                 flush_serial(&mut serial_1tool_run, &mut st);
             }
             "assistant" => {
-                for m in [msg["model"].as_str(), msg["provider"].as_str()]
-                    .into_iter()
-                    .flatten()
-                {
+                let model_raw = msg["model"].as_str();
+                for m in [model_raw, msg["provider"].as_str()].into_iter().flatten() {
                     record_model_hint(&mut hist, m);
                 }
                 let stop_reason = msg["stopReason"].as_str().unwrap_or("");
@@ -1080,6 +1538,8 @@ fn scan_pi(f: &Path) -> SessionScan {
                             {
                                 st.kv_cache_cold_drops += 1;
                             }
+                            tracker
+                                .record_turn(ts_secs, u_cr, prompt_tok, model_raw, false, &mut st);
                             if prompt_tok > 0 {
                                 prev_prompt_tokens = prompt_tok;
                             }
@@ -1159,6 +1619,7 @@ fn scan_pi(f: &Path) -> SessionScan {
     SessionScan {
         counters: st,
         model_family: pick_dominant_family(&hist),
+        date_ymd: tracker.date_ymd(),
     }
 }
 
@@ -1371,18 +1832,28 @@ fn scan_gemini(f: &Path) -> SessionScan {
     let Ok(v) = serde_json::from_str::<Value>(&raw) else {
         return SessionScan::default();
     };
-    if let Some(m) = v["model"].as_str() {
+    let mut tracker = TurnTracker::default();
+    tracker.note_timestamp(extract_json_timestamp_secs(&v));
+    let session_model = v["model"].as_str();
+    if let Some(m) = session_model {
         record_model_hint(&mut hist, m);
     }
     let Some(msgs) = v.get("messages").and_then(Value::as_array) else {
         return SessionScan {
             counters: st,
             model_family: pick_dominant_family(&hist),
+            date_ymd: tracker.date_ymd(),
         };
     };
     let mut seen_reads: HashMap<String, usize> = HashMap::new();
     let mut prev_prompt_tokens = 0u64;
     for m in msgs {
+        let ts_secs = extract_json_timestamp_secs(m);
+        tracker.note_timestamp(ts_secs);
+        if object_marks_compaction(m) {
+            tracker.mark_compacted();
+        }
+        let msg_model = m.get("model").and_then(Value::as_str).or(session_model);
         if let Some(mm) = m.get("model").and_then(Value::as_str) {
             record_model_hint(&mut hist, mm);
         }
@@ -1396,9 +1867,9 @@ fn scan_gemini(f: &Path) -> SessionScan {
             let u_in = raw_in.saturating_sub(u_cr);
             let u_out = tok.get("output").and_then(Value::as_u64).unwrap_or(0);
             if raw_in > 0 || u_out > 0 {
-                st.prompt_input_tokens += u_in;
-                st.prompt_cache_read_tokens += u_cr;
-                st.prompt_output_tokens += u_out;
+                st.prompt_input_tokens = st.prompt_input_tokens.saturating_add(u_in);
+                st.prompt_cache_read_tokens = st.prompt_cache_read_tokens.saturating_add(u_cr);
+                st.prompt_output_tokens = st.prompt_output_tokens.saturating_add(u_out);
                 st.turns_with_usage += 1;
                 if raw_in >= 10_000
                     && prev_prompt_tokens >= 10_000
@@ -1406,6 +1877,7 @@ fn scan_gemini(f: &Path) -> SessionScan {
                 {
                     st.kv_cache_cold_drops += 1;
                 }
+                tracker.record_turn(ts_secs, u_cr, raw_in, msg_model, false, &mut st);
                 if raw_in > 0 {
                     prev_prompt_tokens = raw_in;
                 }
@@ -1447,7 +1919,489 @@ fn scan_gemini(f: &Path) -> SessionScan {
     SessionScan {
         counters: st,
         model_family: pick_dominant_family(&hist),
+        date_ymd: tracker.date_ymd(),
     }
+}
+
+fn resolve_cursor_vscdb_paths(
+    home: &Path,
+    explicit_home: bool,
+    custom_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = custom_dir.filter(|p| !p.as_os_str().is_empty()) {
+        if dir.is_file() {
+            candidates.push(dir.to_path_buf());
+        } else {
+            candidates.push(dir.join("state.vscdb"));
+            candidates.push(dir.join("globalStorage").join("state.vscdb"));
+            candidates.push(dir.join("User").join("globalStorage").join("state.vscdb"));
+            candidates.push(
+                dir.join("Cursor")
+                    .join("User")
+                    .join("globalStorage")
+                    .join("state.vscdb"),
+            );
+            candidates.push(
+                dir.join("AppData")
+                    .join("Roaming")
+                    .join("Cursor")
+                    .join("User")
+                    .join("globalStorage")
+                    .join("state.vscdb"),
+            );
+            candidates.push(
+                dir.join("Library")
+                    .join("Application Support")
+                    .join("Cursor")
+                    .join("User")
+                    .join("globalStorage")
+                    .join("state.vscdb"),
+            );
+            candidates.push(
+                dir.join(".config")
+                    .join("Cursor")
+                    .join("User")
+                    .join("globalStorage")
+                    .join("state.vscdb"),
+            );
+        }
+    } else if !explicit_home {
+        if cfg!(windows) {
+            if let Some(appdata) = std::env::var_os("APPDATA") {
+                candidates.push(
+                    PathBuf::from(appdata)
+                        .join("Cursor")
+                        .join("User")
+                        .join("globalStorage")
+                        .join("state.vscdb"),
+                );
+            }
+            candidates.push(
+                home.join("AppData")
+                    .join("Roaming")
+                    .join("Cursor")
+                    .join("User")
+                    .join("globalStorage")
+                    .join("state.vscdb"),
+            );
+        } else if cfg!(target_os = "macos") {
+            candidates.push(
+                home.join("Library")
+                    .join("Application Support")
+                    .join("Cursor")
+                    .join("User")
+                    .join("globalStorage")
+                    .join("state.vscdb"),
+            );
+        } else {
+            if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+                candidates.push(
+                    PathBuf::from(xdg)
+                        .join("Cursor")
+                        .join("User")
+                        .join("globalStorage")
+                        .join("state.vscdb"),
+                );
+            }
+            candidates.push(
+                home.join(".config")
+                    .join("Cursor")
+                    .join("User")
+                    .join("globalStorage")
+                    .join("state.vscdb"),
+            );
+        }
+    } else {
+        candidates.push(
+            home.join("AppData")
+                .join("Roaming")
+                .join("Cursor")
+                .join("User")
+                .join("globalStorage")
+                .join("state.vscdb"),
+        );
+        candidates.push(
+            home.join("Library")
+                .join("Application Support")
+                .join("Cursor")
+                .join("User")
+                .join("globalStorage")
+                .join("state.vscdb"),
+        );
+        candidates.push(
+            home.join(".config")
+                .join("Cursor")
+                .join("User")
+                .join("globalStorage")
+                .join("state.vscdb"),
+        );
+        candidates.push(
+            home.join("Cursor")
+                .join("User")
+                .join("globalStorage")
+                .join("state.vscdb"),
+        );
+        candidates.push(home.join("state.vscdb"));
+    }
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for p in candidates {
+        if !p.is_file() {
+            continue;
+        }
+        let key = fs::canonicalize(&p)
+            .map(|c| normalize_cache_path(&c))
+            .unwrap_or_else(|_| normalize_cache_path(&p));
+        if seen.insert(key) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn extract_cursor_model(v: &Value) -> Option<String> {
+    let candidates = [
+        v.get("modelInfo")
+            .and_then(|m| m.get("modelName"))
+            .and_then(Value::as_str),
+        v.get("modelConfig")
+            .and_then(|m| m.get("modelName"))
+            .and_then(Value::as_str),
+        v.get("modelName").and_then(Value::as_str),
+        v.get("modelType").and_then(Value::as_str),
+        v.get("selectedModel").and_then(Value::as_str),
+        v.get("model").and_then(Value::as_str),
+        v.get("usage")
+            .and_then(|u| u.get("model"))
+            .and_then(Value::as_str),
+    ];
+    candidates
+        .into_iter()
+        .flatten()
+        .find(|s| !s.trim().is_empty())
+        .map(str::to_string)
+}
+
+fn extract_cursor_usage_from_obj(
+    obj: &serde_json::Map<String, Value>,
+) -> Option<(u64, u64, u64, u64)> {
+    let raw_in = obj
+        .get("inputTokens")
+        .or_else(|| obj.get("input_tokens"))
+        .or_else(|| obj.get("promptTokens"))
+        .or_else(|| obj.get("prompt_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let direct_cr = obj
+        .get("cacheReadTokens")
+        .or_else(|| obj.get("cache_read_tokens"))
+        .or_else(|| obj.get("cacheReadInputTokens"))
+        .or_else(|| obj.get("cache_read_input_tokens"))
+        .and_then(Value::as_u64);
+    let subset_cr = obj
+        .get("cachedInputTokens")
+        .or_else(|| obj.get("cached_input_tokens"))
+        .and_then(Value::as_u64);
+    let (u_in, u_cr) = if let Some(cr) = direct_cr {
+        (raw_in, cr)
+    } else if let Some(cr) = subset_cr {
+        let clamped = cr.min(raw_in);
+        (raw_in.saturating_sub(clamped), clamped)
+    } else {
+        (raw_in, 0)
+    };
+    let u_cw = obj
+        .get("cacheWriteTokens")
+        .or_else(|| obj.get("cache_write_tokens"))
+        .or_else(|| obj.get("cacheCreationTokens"))
+        .or_else(|| obj.get("cache_creation_tokens"))
+        .or_else(|| obj.get("cacheCreationInputTokens"))
+        .or_else(|| obj.get("cache_creation_input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let u_out = obj
+        .get("outputTokens")
+        .or_else(|| obj.get("output_tokens"))
+        .or_else(|| obj.get("completionTokens"))
+        .or_else(|| obj.get("completion_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if u_in > 0 || u_cr > 0 || u_cw > 0 || u_out > 0 {
+        Some((u_in, u_cr, u_cw, u_out))
+    } else {
+        None
+    }
+}
+
+fn extract_cursor_usage(v: &Value) -> Option<(u64, u64, u64, u64)> {
+    for sub_key in ["tokenCount", "usage", "usageData"] {
+        if let Some(obj) = v.get(sub_key).and_then(Value::as_object) {
+            if let Some(u) = extract_cursor_usage_from_obj(obj) {
+                return Some(u);
+            }
+        }
+    }
+    v.as_object().and_then(extract_cursor_usage_from_obj)
+}
+
+struct CursorTurn {
+    seq: usize,
+    ts_secs: Option<i64>,
+    u_in: u64,
+    u_cr: u64,
+    u_cw: u64,
+    u_out: u64,
+    model: Option<String>,
+    compacted: bool,
+}
+
+#[derive(Default)]
+struct CursorSessionAcc {
+    turns: Vec<CursorTurn>,
+    seen_bubbles: HashSet<String>,
+    fallback_model: Option<String>,
+    fallback_ts: Option<i64>,
+    composer_summary_turn: Option<CursorTurn>,
+}
+
+/// Strictly read-only scanner for Cursor IDE `state.vscdb` (SQLite `cursorDiskKV` & `ItemTable`).
+/// Gracefully returns an empty `Vec` if missing, locked, unreadable, or corrupt — never panics.
+fn scan_cursor_vscdb(db_path: &Path, max_sessions: usize) -> Vec<SessionScan> {
+    if max_sessions == 0 || !db_path.is_file() {
+        return Vec::new();
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Ok(conn) = Connection::open_with_flags(db_path, flags) else {
+        return Vec::new();
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(500));
+
+    let mut tables: Vec<String> = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('cursorDiskKV', 'ItemTable')",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+            for name in rows.flatten() {
+                tables.push(name);
+            }
+        }
+    }
+    if tables.is_empty() {
+        return Vec::new();
+    }
+
+    let db_mtime_ymd = fs::metadata(db_path)
+        .ok()
+        .map(|m| stamp_from_meta(&m).1)
+        .and_then(|s| unix_secs_to_ymd(s as i64));
+
+    let mut sessions: BTreeMap<String, CursorSessionAcc> = BTreeMap::new();
+    let mut seq_counter = 0usize;
+
+    for tbl in &tables {
+        let sql = match tbl.as_str() {
+            "cursorDiskKV" => {
+                "SELECT key, value FROM cursorDiskKV WHERE (key LIKE 'bubbleId:%' OR key LIKE 'composerData:%' OR key LIKE 'aiService.%') AND length(value) <= ?1"
+            }
+            "ItemTable" => {
+                "SELECT key, value FROM ItemTable WHERE (key LIKE 'bubbleId:%' OR key LIKE 'composerData:%' OR key LIKE 'aiService.%') AND length(value) <= ?1"
+            }
+            _ => continue,
+        };
+        let Ok(mut stmt) = conn.prepare(sql) else {
+            continue;
+        };
+        let Ok(mut rows) = stmt.query([MAX_CURSOR_VALUE_BYTES]) else {
+            continue;
+        };
+        while let Ok(Some(row)) = rows.next() {
+            let Ok(key) = row.get::<_, String>(0) else {
+                continue;
+            };
+            let raw_bytes: &[u8] = match row.get_ref(1) {
+                Ok(ValueRef::Text(b)) | Ok(ValueRef::Blob(b)) => b,
+                _ => continue,
+            };
+            let Ok(raw_str) = std::str::from_utf8(raw_bytes) else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<Value>(raw_str) else {
+                continue;
+            };
+
+            if let Some(rest) = key.strip_prefix("bubbleId:") {
+                let (cid, bid) = match rest.split_once(':') {
+                    Some((c, b)) if !c.is_empty() => (c.to_string(), b.to_string()),
+                    _ => ("default".to_string(), rest.to_string()),
+                };
+                if let Some((u_in, u_cr, u_cw, u_out)) = extract_cursor_usage(&val) {
+                    let acc = sessions.entry(cid).or_default();
+                    if !bid.is_empty() && !acc.seen_bubbles.insert(bid) {
+                        continue;
+                    }
+                    let ts_secs = extract_json_timestamp_secs(&val);
+                    let model = extract_cursor_model(&val);
+                    seq_counter += 1;
+                    acc.turns.push(CursorTurn {
+                        seq: seq_counter,
+                        ts_secs,
+                        u_in,
+                        u_cr,
+                        u_cw,
+                        u_out,
+                        model,
+                        compacted: object_marks_compaction(&val),
+                    });
+                }
+            } else if let Some(cid) = key.strip_prefix("composerData:") {
+                if cid.is_empty() {
+                    continue;
+                }
+                let acc = sessions.entry(cid.to_string()).or_default();
+                let comp_model = extract_cursor_model(&val);
+                if acc.fallback_model.is_none() {
+                    acc.fallback_model = comp_model.clone();
+                }
+                let comp_ts = extract_json_timestamp_secs(&val)
+                    .or_else(|| val.get("lastUpdatedAt").and_then(parse_timestamp_secs));
+                if acc.fallback_ts.is_none() {
+                    acc.fallback_ts = comp_ts;
+                }
+                if let Some(conv) = val.get("conversation").and_then(Value::as_array) {
+                    for item in conv {
+                        if let Some((u_in, u_cr, u_cw, u_out)) = extract_cursor_usage(item) {
+                            let bid = item
+                                .get("bubbleId")
+                                .or_else(|| item.get("id"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if !bid.is_empty() && !acc.seen_bubbles.insert(bid.to_string()) {
+                                continue;
+                            }
+                            seq_counter += 1;
+                            acc.turns.push(CursorTurn {
+                                seq: seq_counter,
+                                ts_secs: extract_json_timestamp_secs(item).or(comp_ts),
+                                u_in,
+                                u_cr,
+                                u_cw,
+                                u_out,
+                                model: extract_cursor_model(item).or_else(|| comp_model.clone()),
+                                compacted: object_marks_compaction(item),
+                            });
+                        }
+                    }
+                }
+                if acc.composer_summary_turn.is_none() {
+                    if let Some((u_in, u_cr, u_cw, u_out)) = extract_cursor_usage(&val) {
+                        seq_counter += 1;
+                        acc.composer_summary_turn = Some(CursorTurn {
+                            seq: seq_counter,
+                            ts_secs: comp_ts,
+                            u_in,
+                            u_cr,
+                            u_cw,
+                            u_out,
+                            model: comp_model,
+                            compacted: object_marks_compaction(&val),
+                        });
+                    }
+                }
+            } else if key.starts_with("aiService.") {
+                let acc = sessions.entry("aiService".to_string()).or_default();
+                let mut push_item = |item: &Value| {
+                    if let Some((u_in, u_cr, u_cw, u_out)) = extract_cursor_usage(item) {
+                        seq_counter += 1;
+                        acc.turns.push(CursorTurn {
+                            seq: seq_counter,
+                            ts_secs: extract_json_timestamp_secs(item),
+                            u_in,
+                            u_cr,
+                            u_cw,
+                            u_out,
+                            model: extract_cursor_model(item),
+                            compacted: object_marks_compaction(item),
+                        });
+                    }
+                };
+                if let Some(arr) = val.as_array() {
+                    for item in arr {
+                        push_item(item);
+                    }
+                } else {
+                    push_item(&val);
+                }
+            }
+        }
+    }
+
+    let mut ranked: Vec<(i64, SessionScan)> = Vec::new();
+    for (_cid, mut acc) in sessions {
+        if acc.turns.is_empty() {
+            if let Some(summary_turn) = acc.composer_summary_turn.take() {
+                acc.turns.push(summary_turn);
+            }
+        }
+        if acc.turns.is_empty() {
+            continue;
+        }
+        acc.turns
+            .sort_by_key(|t| (t.ts_secs.unwrap_or(i64::MAX), t.seq));
+
+        let mut st = Counters::default();
+        let mut hist = [0usize; 7];
+        let mut tracker = TurnTracker::default();
+        tracker.note_timestamp(acc.fallback_ts);
+        let mut prev_prompt_tokens = 0u64;
+        if let Some(ref fm) = acc.fallback_model {
+            record_model_hint(&mut hist, fm);
+        }
+        for t in &acc.turns {
+            let turn_model = t.model.as_deref().or(acc.fallback_model.as_deref());
+            if let Some(m) = turn_model {
+                record_model_hint(&mut hist, m);
+            }
+            st.prompt_input_tokens = st.prompt_input_tokens.saturating_add(t.u_in);
+            st.prompt_cache_read_tokens = st.prompt_cache_read_tokens.saturating_add(t.u_cr);
+            st.prompt_cache_create_tokens = st.prompt_cache_create_tokens.saturating_add(t.u_cw);
+            st.prompt_output_tokens = st.prompt_output_tokens.saturating_add(t.u_out);
+            st.turns_with_usage += 1;
+            let prompt_tok = t.u_in.saturating_add(t.u_cr).saturating_add(t.u_cw);
+            if prompt_tok >= 10_000
+                && prev_prompt_tokens >= 10_000
+                && (t.u_cr as f64 / prompt_tok as f64) < 0.45
+            {
+                st.kv_cache_cold_drops += 1;
+            }
+            tracker.record_turn(
+                t.ts_secs,
+                t.u_cr,
+                prompt_tok,
+                turn_model,
+                t.compacted,
+                &mut st,
+            );
+            if prompt_tok > 0 {
+                prev_prompt_tokens = prompt_tok;
+            }
+        }
+        let sort_ts = tracker.last_ts_secs.or(acc.fallback_ts).unwrap_or(0);
+        let date_ymd = tracker.date_ymd().or_else(|| db_mtime_ymd.clone());
+        ranked.push((
+            sort_ts,
+            SessionScan {
+                counters: st,
+                model_family: pick_dominant_family(&hist),
+                date_ymd,
+            },
+        ));
+    }
+
+    ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
+    ranked.truncate(max_sessions);
+    ranked.into_iter().map(|(_, s)| s).collect()
 }
 
 pub fn build_maintainer_targets(totals: &Counters) -> Vec<Value> {
@@ -1609,6 +2563,8 @@ struct ModelFamilyAgg {
     sessions: usize,
     tool_calls: usize,
     kv_cache_cold_drops: usize,
+    short_interval_cache_drops: u64,
+    mid_session_model_drifts: u64,
     dsml_tool_leaks: usize,
     outputs_over_8kb: usize,
     adhoc_inline_python: usize,
@@ -1620,6 +2576,154 @@ struct ModelFamilyAgg {
     turns_with_usage: usize,
     est_api_equiv_usd: f64,
     cache_savings_usd: f64,
+}
+
+#[derive(Default, Clone)]
+struct UsageBucketAgg {
+    sessions: u64,
+    turns_with_usage: u64,
+    input_tokens: u64,
+    cache_read_tokens: u64,
+    cache_create_tokens: u64,
+    output_tokens: u64,
+    kv_cache_cold_drops: u64,
+    short_interval_cache_drops: u64,
+    mid_session_model_drifts: u64,
+    est_api_equiv_usd: f64,
+    cache_savings_usd: f64,
+}
+
+impl UsageBucketAgg {
+    fn add_counters(&mut self, c: &Counters, est_usd: f64, saved_usd: f64) {
+        self.sessions = self.sessions.saturating_add(1);
+        self.turns_with_usage = self
+            .turns_with_usage
+            .saturating_add(c.turns_with_usage as u64);
+        self.input_tokens = self.input_tokens.saturating_add(c.prompt_input_tokens);
+        self.cache_read_tokens = self
+            .cache_read_tokens
+            .saturating_add(c.prompt_cache_read_tokens);
+        self.cache_create_tokens = self
+            .cache_create_tokens
+            .saturating_add(c.prompt_cache_create_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(c.prompt_output_tokens);
+        self.kv_cache_cold_drops = self
+            .kv_cache_cold_drops
+            .saturating_add(c.kv_cache_cold_drops as u64);
+        self.short_interval_cache_drops = self
+            .short_interval_cache_drops
+            .saturating_add(c.short_interval_cache_drops);
+        self.mid_session_model_drifts = self
+            .mid_session_model_drifts
+            .saturating_add(c.mid_session_model_drifts);
+        self.est_api_equiv_usd += est_usd;
+        self.cache_savings_usd += saved_usd;
+    }
+
+    fn add_bucket_value(&mut self, v: &Value) {
+        let non_neg_f64 = |k: &str| -> f64 {
+            v.get(k)
+                .and_then(Value::as_f64)
+                .filter(|x| x.is_finite() && *x >= 0.0)
+                .unwrap_or(0.0)
+        };
+        self.sessions = self
+            .sessions
+            .saturating_add(v.get("sessions").and_then(Value::as_u64).unwrap_or(0));
+        self.turns_with_usage = self.turns_with_usage.saturating_add(
+            v.get("turns_with_usage")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        );
+        self.input_tokens = self
+            .input_tokens
+            .saturating_add(v.get("input_tokens").and_then(Value::as_u64).unwrap_or(0));
+        self.cache_read_tokens = self.cache_read_tokens.saturating_add(
+            v.get("cache_read_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        );
+        self.cache_create_tokens = self.cache_create_tokens.saturating_add(
+            v.get("cache_create_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        );
+        self.output_tokens = self
+            .output_tokens
+            .saturating_add(v.get("output_tokens").and_then(Value::as_u64).unwrap_or(0));
+        self.kv_cache_cold_drops = self.kv_cache_cold_drops.saturating_add(
+            v.get("kv_cache_cold_drops")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        );
+        self.short_interval_cache_drops = self.short_interval_cache_drops.saturating_add(
+            v.get("short_interval_cache_drops")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        );
+        self.mid_session_model_drifts = self.mid_session_model_drifts.saturating_add(
+            v.get("mid_session_model_drifts")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        );
+        self.est_api_equiv_usd += non_neg_f64("est_api_equiv_usd");
+        self.cache_savings_usd += non_neg_f64("cache_savings_usd");
+    }
+
+    fn prompt_total(&self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.cache_read_tokens)
+            .saturating_add(self.cache_create_tokens)
+    }
+
+    fn total_tokens(&self) -> u64 {
+        self.prompt_total().saturating_add(self.output_tokens)
+    }
+
+    fn cache_hit_pct(&self) -> f64 {
+        calc_cache_hit_pct(
+            self.input_tokens,
+            self.cache_read_tokens,
+            self.cache_create_tokens,
+        )
+    }
+
+    fn to_json(&self, include_leak_flag: bool) -> Value {
+        let hit_pct = self.cache_hit_pct();
+        let mut obj = json!({
+            "sessions": self.sessions,
+            "turns_with_usage": self.turns_with_usage,
+            "input_tokens": self.input_tokens,
+            "cache_read_tokens": self.cache_read_tokens,
+            "cache_create_tokens": self.cache_create_tokens,
+            "output_tokens": self.output_tokens,
+            "total_tokens": self.total_tokens(),
+            "cache_hit_pct": hit_pct,
+            "kv_cache_cold_drops": self.kv_cache_cold_drops,
+            "short_interval_cache_drops": self.short_interval_cache_drops,
+            "mid_session_model_drifts": self.mid_session_model_drifts,
+            "est_api_equiv_usd": round_usd(self.est_api_equiv_usd),
+            "cache_savings_usd": round_usd(self.cache_savings_usd),
+        });
+        if include_leak_flag {
+            obj["cache_leak_warning"] =
+                json!(self.prompt_total() >= 50_000 && hit_pct < CACHE_LEAK_THRESHOLD_PCT);
+        }
+        obj
+    }
+}
+
+fn compute_anonymous_report_id(usage_summary: &Value) -> String {
+    let mut hasher = Sha256::new();
+    let payload = serde_json::to_vec(usage_summary).unwrap_or_default();
+    hasher.update(&payload);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 /// Reference API-equivalent USD rates per 1M tokens `(input, cache_read, cache_create, output)`
@@ -1665,7 +2769,7 @@ fn calc_cache_hit_pct(uncached_in: u64, cache_read: u64, cache_create: u64) -> f
 }
 
 pub fn audit_home(home: &Path, max_per_harness: usize, compare: bool) -> Value {
-    audit_home_ex(home, max_per_harness, compare, false, true)
+    audit_home_with_options(home, max_per_harness, compare, false, true, None)
 }
 
 pub fn audit_home_ex(
@@ -1674,6 +2778,24 @@ pub fn audit_home_ex(
     compare: bool,
     no_cache: bool,
     explicit_home: bool,
+) -> Value {
+    audit_home_with_options(
+        home,
+        max_per_harness,
+        compare,
+        no_cache,
+        explicit_home,
+        None,
+    )
+}
+
+pub fn audit_home_with_options(
+    home: &Path,
+    max_per_harness: usize,
+    compare: bool,
+    no_cache: bool,
+    explicit_home: bool,
+    custom_cursor_dir: Option<&Path>,
 ) -> Value {
     let t0 = Instant::now();
     type AuditSpec<'a> = (
@@ -1756,6 +2878,7 @@ pub fn audit_home_ex(
 
     let mut per_harness_files: [Vec<(PathBuf, FileStamp)>; 7] = Default::default();
     let mut per_harness_counts = [0usize; 7];
+    let mut cursor_scans: Vec<SessionScan> = Vec::new();
     std::thread::scope(|s| {
         let handles: Vec<_> = specs
             .iter()
@@ -1767,11 +2890,26 @@ pub fn audit_home_ex(
                 })
             })
             .collect();
+        let cursor_handle = s.spawn(move || {
+            let db_paths = resolve_cursor_vscdb_paths(home, explicit_home, custom_cursor_dir);
+            let mut out = Vec::new();
+            let mut remaining = max_per_harness;
+            for db in db_paths {
+                if remaining == 0 {
+                    break;
+                }
+                let mut part = scan_cursor_vscdb(&db, remaining);
+                remaining = remaining.saturating_sub(part.len());
+                out.append(&mut part);
+            }
+            out
+        });
         for (h_idx, handle) in handles.into_iter().enumerate() {
             let files = handle.join().unwrap_or_default();
             per_harness_counts[h_idx] = files.len();
             per_harness_files[h_idx] = files;
         }
+        cursor_scans = cursor_handle.join().unwrap_or_default();
     });
 
     let mut per_harness_scans: [Vec<Option<SessionScan>>; 7] =
@@ -1790,11 +2928,16 @@ pub fn audit_home_ex(
                         && entry.mtime_unix_secs == stamp_val.1
                         && entry.mtime_subsec_nanos == stamp_val.2
                     {
+                        let date_ymd = entry
+                            .date_ymd
+                            .clone()
+                            .or_else(|| unix_secs_to_ymd(stamp_val.1 as i64));
                         per_harness_scans[h_idx][f_idx] = Some(SessionScan {
                             counters: entry.counters.clone(),
                             model_family: canonical_allowlisted_family(
                                 entry.model_family.as_deref(),
                             ),
+                            date_ymd,
                         });
                         cache_hits += 1;
                         continue;
@@ -1830,7 +2973,12 @@ pub fn audit_home_ex(
                         break;
                     }
                     let job = &jobs[idx];
-                    let scan = (job.scanner)(&job.path);
+                    let mut scan = (job.scanner)(&job.path);
+                    if scan.date_ymd.is_none() {
+                        if let Some((_, mtime_secs, _)) = job.stamp {
+                            scan.date_ymd = unix_secs_to_ymd(mtime_secs as i64);
+                        }
+                    }
                     if !no_cache {
                         if let Some((size_bytes, mtime_unix_secs, mtime_subsec_nanos)) = job.stamp {
                             let entry = AuditCacheEntry {
@@ -1839,6 +2987,7 @@ pub fn audit_home_ex(
                                 mtime_subsec_nanos,
                                 counters: scan.counters.clone(),
                                 model_family: scan.model_family.map(str::to_string),
+                                date_ymd: scan.date_ymd.clone(),
                             };
                             new_cache_entries
                                 .lock()
@@ -1884,21 +3033,29 @@ pub fn audit_home_ex(
     let mut comparisons = serde_json::Map::new();
     let mut totals = Counters::default();
     let mut family_aggs: BTreeMap<&'static str, ModelFamilyAgg> = BTreeMap::new();
+    let mut date_aggs: BTreeMap<String, UsageBucketAgg> = BTreeMap::new();
     let mut usage_per_harness = serde_json::Map::new();
     let mut cache_leak_harnesses: Vec<String> = Vec::new();
     let mut total_est_usd = 0.0f64;
     let mut total_saved_usd = 0.0f64;
 
+    let mut harness_groups: Vec<(&str, Vec<SessionScan>)> = Vec::with_capacity(8);
     for (h_idx, (hname, _, _, _, _)) in specs.iter().enumerate() {
-        let scans = &per_harness_scans[h_idx];
-        if scans.is_empty() {
-            continue;
+        let list: Vec<SessionScan> = per_harness_scans[h_idx].iter().flatten().cloned().collect();
+        if !list.is_empty() {
+            harness_groups.push((hname, list));
         }
+    }
+    if !cursor_scans.is_empty() {
+        harness_groups.push(("cursor", cursor_scans));
+    }
+
+    for (hname, scans) in harness_groups {
         let mut h_agg = Counters::default();
         let mut per_session = Vec::with_capacity(scans.len());
         let mut h_est_usd = 0.0f64;
         let mut h_saved_usd = 0.0f64;
-        for scan in scans.iter().flatten() {
+        for scan in &scans {
             h_agg.add(&scan.counters);
             let fam_key = scan.model_family.unwrap_or("other");
             let (s_usd, s_saved) = estimate_session_usage_usd(fam_key, &scan.counters);
@@ -1909,17 +3066,38 @@ pub fn audit_home_ex(
                 agg.sessions += 1;
                 agg.tool_calls += scan.counters.tool_calls;
                 agg.kv_cache_cold_drops += scan.counters.kv_cache_cold_drops;
+                agg.short_interval_cache_drops = agg
+                    .short_interval_cache_drops
+                    .saturating_add(scan.counters.short_interval_cache_drops);
+                agg.mid_session_model_drifts = agg
+                    .mid_session_model_drifts
+                    .saturating_add(scan.counters.mid_session_model_drifts);
                 agg.dsml_tool_leaks += scan.counters.dsml_tool_leaks;
                 agg.outputs_over_8kb += scan.counters.outputs_over_8kb;
                 agg.adhoc_inline_python += scan.counters.adhoc_inline_python;
                 agg.shell_quoting_collision += scan.counters.shell_quoting_collision;
-                agg.prompt_input_tokens += scan.counters.prompt_input_tokens;
-                agg.prompt_cache_read_tokens += scan.counters.prompt_cache_read_tokens;
-                agg.prompt_cache_create_tokens += scan.counters.prompt_cache_create_tokens;
-                agg.prompt_output_tokens += scan.counters.prompt_output_tokens;
+                agg.prompt_input_tokens = agg
+                    .prompt_input_tokens
+                    .saturating_add(scan.counters.prompt_input_tokens);
+                agg.prompt_cache_read_tokens = agg
+                    .prompt_cache_read_tokens
+                    .saturating_add(scan.counters.prompt_cache_read_tokens);
+                agg.prompt_cache_create_tokens = agg
+                    .prompt_cache_create_tokens
+                    .saturating_add(scan.counters.prompt_cache_create_tokens);
+                agg.prompt_output_tokens = agg
+                    .prompt_output_tokens
+                    .saturating_add(scan.counters.prompt_output_tokens);
                 agg.turns_with_usage += scan.counters.turns_with_usage;
                 agg.est_api_equiv_usd += s_usd;
                 agg.cache_savings_usd += s_saved;
+            }
+            if let Some(ref ymd) = scan.date_ymd {
+                date_aggs.entry(ymd.clone()).or_default().add_counters(
+                    &scan.counters,
+                    s_usd,
+                    s_saved,
+                );
             }
             per_session.push(scan.counters.clone());
         }
@@ -1928,11 +3106,12 @@ pub fn audit_home_ex(
         total_saved_usd += h_saved_usd;
         let mut hv = serde_json::to_value(&h_agg).unwrap_or_default();
         hv["sessions"] = json!(scans.len());
-        harnesses.insert((*hname).to_string(), hv);
+        harnesses.insert(hname.to_string(), hv);
 
-        let h_prompt_total = h_agg.prompt_input_tokens
-            + h_agg.prompt_cache_read_tokens
-            + h_agg.prompt_cache_create_tokens;
+        let h_prompt_total = h_agg
+            .prompt_input_tokens
+            .saturating_add(h_agg.prompt_cache_read_tokens)
+            .saturating_add(h_agg.prompt_cache_create_tokens);
         let h_hit_pct = calc_cache_hit_pct(
             h_agg.prompt_input_tokens,
             h_agg.prompt_cache_read_tokens,
@@ -1940,10 +3119,10 @@ pub fn audit_home_ex(
         );
         let h_leak_warn = h_prompt_total >= 50_000 && h_hit_pct < CACHE_LEAK_THRESHOLD_PCT;
         if h_leak_warn {
-            cache_leak_harnesses.push((*hname).to_string());
+            cache_leak_harnesses.push(hname.to_string());
         }
         usage_per_harness.insert(
-            (*hname).to_string(),
+            hname.to_string(),
             json!({
                 "sessions": scans.len(),
                 "turns_with_usage": h_agg.turns_with_usage,
@@ -1951,17 +3130,19 @@ pub fn audit_home_ex(
                 "cache_read_tokens": h_agg.prompt_cache_read_tokens,
                 "cache_create_tokens": h_agg.prompt_cache_create_tokens,
                 "output_tokens": h_agg.prompt_output_tokens,
-                "total_tokens": h_prompt_total + h_agg.prompt_output_tokens,
+                "total_tokens": h_prompt_total.saturating_add(h_agg.prompt_output_tokens),
                 "cache_hit_pct": h_hit_pct,
                 "cache_leak_warning": h_leak_warn,
                 "kv_cache_cold_drops": h_agg.kv_cache_cold_drops,
+                "short_interval_cache_drops": h_agg.short_interval_cache_drops,
+                "mid_session_model_drifts": h_agg.mid_session_model_drifts,
                 "est_api_equiv_usd": round_usd(h_est_usd),
                 "cache_savings_usd": round_usd(h_saved_usd),
             }),
         );
         if compare {
             if let Some(cmp) = compute_half_comparison(&per_session) {
-                comparisons.insert((*hname).to_string(), cmp);
+                comparisons.insert(hname.to_string(), cmp);
             }
         }
     }
@@ -1975,14 +3156,18 @@ pub fn audit_home_ex(
                 "sessions": agg.sessions,
                 "tool_calls": agg.tool_calls,
                 "kv_cache_cold_drops": agg.kv_cache_cold_drops,
+                "short_interval_cache_drops": agg.short_interval_cache_drops,
+                "mid_session_model_drifts": agg.mid_session_model_drifts,
                 "dsml_tool_leaks": agg.dsml_tool_leaks,
                 "outputs_over_8kb": agg.outputs_over_8kb,
                 "adhoc_inline_python": agg.adhoc_inline_python,
                 "shell_quoting_collision": agg.shell_quoting_collision,
             }),
         );
-        let f_prompt =
-            agg.prompt_input_tokens + agg.prompt_cache_read_tokens + agg.prompt_cache_create_tokens;
+        let f_prompt = agg
+            .prompt_input_tokens
+            .saturating_add(agg.prompt_cache_read_tokens)
+            .saturating_add(agg.prompt_cache_create_tokens);
         usage_per_family.insert(
             fam.to_string(),
             json!({
@@ -1992,16 +3177,24 @@ pub fn audit_home_ex(
                 "cache_read_tokens": agg.prompt_cache_read_tokens,
                 "cache_create_tokens": agg.prompt_cache_create_tokens,
                 "output_tokens": agg.prompt_output_tokens,
-                "total_tokens": f_prompt + agg.prompt_output_tokens,
+                "total_tokens": f_prompt.saturating_add(agg.prompt_output_tokens),
                 "cache_hit_pct": calc_cache_hit_pct(
                     agg.prompt_input_tokens,
                     agg.prompt_cache_read_tokens,
                     agg.prompt_cache_create_tokens,
                 ),
+                "kv_cache_cold_drops": agg.kv_cache_cold_drops,
+                "short_interval_cache_drops": agg.short_interval_cache_drops,
+                "mid_session_model_drifts": agg.mid_session_model_drifts,
                 "est_api_equiv_usd": round_usd(agg.est_api_equiv_usd),
                 "cache_savings_usd": round_usd(agg.cache_savings_usd),
             }),
         );
+    }
+
+    let mut usage_per_date = serde_json::Map::new();
+    for (ymd, agg) in date_aggs {
+        usage_per_date.insert(ymd, agg.to_json(false));
     }
 
     let mut recs = Vec::new();
@@ -2064,10 +3257,11 @@ pub fn audit_home_ex(
         totals.prompt_cache_read_tokens,
         totals.prompt_cache_create_tokens,
     );
-    let total_tokens_all = totals.prompt_input_tokens
-        + totals.prompt_cache_read_tokens
-        + totals.prompt_cache_create_tokens
-        + totals.prompt_output_tokens;
+    let total_tokens_all = totals
+        .prompt_input_tokens
+        .saturating_add(totals.prompt_cache_read_tokens)
+        .saturating_add(totals.prompt_cache_create_tokens)
+        .saturating_add(totals.prompt_output_tokens);
     let usage_summary = json!({
         "total_input_tokens": totals.prompt_input_tokens,
         "total_cache_read_tokens": totals.prompt_cache_read_tokens,
@@ -2076,6 +3270,9 @@ pub fn audit_home_ex(
         "total_tokens": total_tokens_all,
         "turns_with_usage": totals.turns_with_usage,
         "prompt_cache_hit_pct": prompt_cache_hit_pct,
+        "kv_cache_cold_drops": totals.kv_cache_cold_drops,
+        "short_interval_cache_drops": totals.short_interval_cache_drops,
+        "mid_session_model_drifts": totals.mid_session_model_drifts,
         "est_api_equiv_usd": round_usd(total_est_usd),
         "cache_savings_usd": round_usd(total_saved_usd),
         "cache_leak_threshold_pct": CACHE_LEAK_THRESHOLD_PCT,
@@ -2083,12 +3280,15 @@ pub fn audit_home_ex(
         "cache_leak_harnesses": cache_leak_harnesses,
         "per_harness": usage_per_harness,
         "per_model_family": usage_per_family,
+        "per_date": usage_per_date,
     });
+    let report_id = compute_anonymous_report_id(&usage_summary);
     let maintainer_targets = build_maintainer_targets(&totals);
     let recommended_adapters =
         build_adapter_recommendations(&harnesses, &model_families_detected, &totals);
     let mut out = json!({
         "privacy_guarantee": "100% local & strictly anonymized: zero prompts, zero code snippets, zero file paths, and zero raw model IDs/credentials emitted.",
+        "report_id": report_id,
         "elapsed_ms": elapsed_ms,
         "cache_hits": cache_hits,
         "cache_misses": cache_misses,
@@ -2105,6 +3305,313 @@ pub fn audit_home_ex(
         out["period_comparison"] = Value::Object(comparisons);
     }
     out
+}
+
+fn validate_safe_merge_path(path: &Path) -> Result<fs::Metadata, String> {
+    if path.as_os_str().is_empty() {
+        return Err("empty merge input path".to_string());
+    }
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("cannot stat merge file `{}`: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing symlink merge input (boundary protection): `{}`",
+            path.display()
+        ));
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "merge input is not a regular file: `{}`",
+            path.display()
+        ));
+    }
+    if path.is_relative() {
+        let mut prefix = PathBuf::new();
+        for comp in path.components() {
+            match comp {
+                Component::ParentDir => {
+                    return Err(format!(
+                        "refusing parent traversal `..` in relative merge input: `{}`",
+                        path.display()
+                    ));
+                }
+                Component::Normal(part) => {
+                    prefix.push(part);
+                    if let Ok(cm) = fs::symlink_metadata(&prefix) {
+                        if cm.file_type().is_symlink() {
+                            return Err(format!(
+                                "refusing symlink directory traversal in merge input: `{}`",
+                                path.display()
+                            ));
+                        }
+                    }
+                }
+                Component::CurDir => {}
+                Component::RootDir | Component::Prefix(_) => {}
+            }
+        }
+    }
+    if meta.len() > MAX_MERGE_FILE_BYTES {
+        return Err(format!(
+            "merge input exceeds {} MiB safety limit ({} bytes)",
+            MAX_MERGE_FILE_BYTES / (1024 * 1024),
+            meta.len()
+        ));
+    }
+    Ok(meta)
+}
+
+fn read_merge_report_json(path: &Path) -> Result<Value, String> {
+    let _meta = validate_safe_merge_path(path)?;
+    let file = File::open(path).map_err(|e| format!("cannot open merge file: {e}"))?;
+    let mut buf: Vec<u8> = Vec::new();
+    file.take(MAX_MERGE_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("cannot read merge file: {e}"))?;
+    if (buf.len() as u64) > MAX_MERGE_FILE_BYTES {
+        return Err(format!(
+            "merge input exceeded {} MiB streaming safety limit",
+            MAX_MERGE_FILE_BYTES / (1024 * 1024)
+        ));
+    }
+    let val: Value =
+        serde_json::from_slice(&buf).map_err(|e| format!("invalid JSON in merge input: {e}"))?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "merge input root must be a JSON object".to_string())?;
+    let summary = if let Some(u) = obj.get("usage_summary") {
+        u.as_object()
+            .ok_or_else(|| "`usage_summary` must be a JSON object".to_string())?
+    } else if obj.contains_key("total_tokens") && obj.contains_key("per_harness") {
+        obj
+    } else {
+        return Err(
+            "merge input is not a valid `ap usage --json` report (missing `usage_summary`)"
+                .to_string(),
+        );
+    };
+    if !summary.contains_key("total_tokens")
+        && !summary.contains_key("total_input_tokens")
+        && !summary.contains_key("per_harness")
+    {
+        return Err("`usage_summary` lacks required token/harness fields".to_string());
+    }
+    Ok(val)
+}
+
+/// Offline zero-upload merger for multiple exported `ap usage --json` reports.
+/// Enforces symlink/boundary protection, 32 MiB size limit, strict JSON validation, and idempotency.
+pub fn merge_usage_report_files(paths: &[PathBuf]) -> Result<Value, String> {
+    if paths.is_empty() {
+        return Err("at least one `--merge <FILE>` report path is required".to_string());
+    }
+    let t0 = Instant::now();
+    let mut total_input_tokens = 0u64;
+    let mut total_cache_read_tokens = 0u64;
+    let mut total_cache_create_tokens = 0u64;
+    let mut total_output_tokens = 0u64;
+    let mut turns_with_usage = 0u64;
+    let mut kv_cache_cold_drops = 0u64;
+    let mut short_interval_cache_drops = 0u64;
+    let mut mid_session_model_drifts = 0u64;
+    let mut total_est_usd = 0.0f64;
+    let mut total_saved_usd = 0.0f64;
+
+    let mut per_harness: BTreeMap<String, UsageBucketAgg> = BTreeMap::new();
+    let mut per_family: BTreeMap<String, UsageBucketAgg> = BTreeMap::new();
+    let mut per_date: BTreeMap<String, UsageBucketAgg> = BTreeMap::new();
+    let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+    let mut merged_reports = 0usize;
+    let mut duplicate_reports_skipped = 0usize;
+
+    for p in paths {
+        let raw = read_merge_report_json(p)?;
+        let summary = raw.get("usage_summary").unwrap_or(&raw);
+
+        let constituent_ids: Vec<String> = if let Some(arr) = raw
+            .get("merged_report_ids")
+            .and_then(Value::as_array)
+            .filter(|a| !a.is_empty())
+        {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        } else if let Some(id) = raw
+            .get("report_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            vec![id.to_string()]
+        } else {
+            vec![compute_anonymous_report_id(summary)]
+        };
+
+        let overlap_count = constituent_ids
+            .iter()
+            .filter(|id| seen_ids.contains(*id))
+            .count();
+        if overlap_count == constituent_ids.len() && !constituent_ids.is_empty() {
+            duplicate_reports_skipped += 1;
+            continue;
+        }
+        if overlap_count > 0 {
+            return Err(
+                "partially overlapping merged reports detected; pass original per-machine exports to avoid double counting"
+                    .to_string(),
+            );
+        }
+        for id in constituent_ids {
+            seen_ids.insert(id);
+        }
+        merged_reports += 1;
+
+        let non_neg_f64 = |v: &Value, k: &str| -> f64 {
+            v.get(k)
+                .and_then(Value::as_f64)
+                .filter(|x| x.is_finite() && *x >= 0.0)
+                .unwrap_or(0.0)
+        };
+        total_input_tokens = total_input_tokens.saturating_add(
+            summary
+                .get("total_input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        );
+        total_cache_read_tokens = total_cache_read_tokens.saturating_add(
+            summary
+                .get("total_cache_read_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        );
+        total_cache_create_tokens = total_cache_create_tokens.saturating_add(
+            summary
+                .get("total_cache_create_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        );
+        total_output_tokens = total_output_tokens.saturating_add(
+            summary
+                .get("total_output_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        );
+        turns_with_usage = turns_with_usage.saturating_add(
+            summary
+                .get("turns_with_usage")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        );
+        kv_cache_cold_drops = kv_cache_cold_drops.saturating_add(
+            summary
+                .get("kv_cache_cold_drops")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        );
+        short_interval_cache_drops = short_interval_cache_drops.saturating_add(
+            summary
+                .get("short_interval_cache_drops")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        );
+        mid_session_model_drifts = mid_session_model_drifts.saturating_add(
+            summary
+                .get("mid_session_model_drifts")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        );
+        total_est_usd += non_neg_f64(summary, "est_api_equiv_usd");
+        total_saved_usd += non_neg_f64(summary, "cache_savings_usd");
+
+        if let Some(hmap) = summary.get("per_harness").and_then(Value::as_object) {
+            for (k, v) in hmap {
+                per_harness
+                    .entry(k.clone())
+                    .or_default()
+                    .add_bucket_value(v);
+            }
+        }
+        if let Some(fmap) = summary.get("per_model_family").and_then(Value::as_object) {
+            for (k, v) in fmap {
+                per_family.entry(k.clone()).or_default().add_bucket_value(v);
+            }
+        }
+        if let Some(dmap) = summary.get("per_date").and_then(Value::as_object) {
+            for (k, v) in dmap {
+                per_date.entry(k.clone()).or_default().add_bucket_value(v);
+            }
+        }
+    }
+
+    // Backfill kv_cache_cold_drops from per_harness for older v2.107-v2.110 reports that omitted it at top-level
+    if kv_cache_cold_drops == 0 {
+        kv_cache_cold_drops = per_harness
+            .values()
+            .fold(0u64, |acc, b| acc.saturating_add(b.kv_cache_cold_drops));
+    }
+
+    let mut usage_per_harness = serde_json::Map::new();
+    let mut cache_leak_harnesses: Vec<String> = Vec::new();
+    for (hname, agg) in per_harness {
+        let leak = agg.prompt_total() >= 50_000 && agg.cache_hit_pct() < CACHE_LEAK_THRESHOLD_PCT;
+        if leak {
+            cache_leak_harnesses.push(hname.clone());
+        }
+        usage_per_harness.insert(hname, agg.to_json(true));
+    }
+    let mut usage_per_family = serde_json::Map::new();
+    for (fam, agg) in per_family {
+        usage_per_family.insert(fam, agg.to_json(false));
+    }
+    let mut usage_per_date = serde_json::Map::new();
+    for (ymd, agg) in per_date {
+        usage_per_date.insert(ymd, agg.to_json(false));
+    }
+
+    let total_tokens_all = total_input_tokens
+        .saturating_add(total_cache_read_tokens)
+        .saturating_add(total_cache_create_tokens)
+        .saturating_add(total_output_tokens);
+    let prompt_cache_hit_pct = calc_cache_hit_pct(
+        total_input_tokens,
+        total_cache_read_tokens,
+        total_cache_create_tokens,
+    );
+    let usage_summary = json!({
+        "total_input_tokens": total_input_tokens,
+        "total_cache_read_tokens": total_cache_read_tokens,
+        "total_cache_create_tokens": total_cache_create_tokens,
+        "total_output_tokens": total_output_tokens,
+        "total_tokens": total_tokens_all,
+        "turns_with_usage": turns_with_usage,
+        "prompt_cache_hit_pct": prompt_cache_hit_pct,
+        "kv_cache_cold_drops": kv_cache_cold_drops,
+        "short_interval_cache_drops": short_interval_cache_drops,
+        "mid_session_model_drifts": mid_session_model_drifts,
+        "est_api_equiv_usd": round_usd(total_est_usd),
+        "cache_savings_usd": round_usd(total_saved_usd),
+        "cache_leak_threshold_pct": CACHE_LEAK_THRESHOLD_PCT,
+        "pricing_note": "Approximate API-equivalent USD using 2026 reference per-family $/1M rates (for relative trend tracking only).",
+        "cache_leak_harnesses": cache_leak_harnesses,
+        "per_harness": usage_per_harness,
+        "per_model_family": usage_per_family,
+        "per_date": usage_per_date,
+    });
+    let report_id = compute_anonymous_report_id(&usage_summary);
+    let merged_ids: Vec<String> = seen_ids.into_iter().collect();
+    let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+    Ok(json!({
+        "privacy_guarantee": "100% local & strictly anonymized: zero prompts, zero code snippets, zero file paths, and zero raw model IDs/credentials emitted.",
+        "report_id": report_id,
+        "elapsed_ms": elapsed_ms,
+        "merged_reports": merged_reports,
+        "duplicate_reports_skipped": duplicate_reports_skipped,
+        "merged_report_ids": merged_ids,
+        "usage_summary": usage_summary,
+    }))
 }
 
 pub fn audit_cross_contract(
@@ -2438,23 +3945,55 @@ pub fn run_cli(args: &[String]) -> i32 {
         return 0;
     }
 
+    if !cli.merge.is_empty() {
+        let merge_paths: Vec<PathBuf> = cli.merge.iter().map(PathBuf::from).collect();
+        match merge_usage_report_files(&merge_paths) {
+            Ok(merged) => {
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&merged).unwrap_or_default()
+                    );
+                } else {
+                    print!("{}", render_usage_report(&merged));
+                }
+                return 0;
+            }
+            Err(msg) => {
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({ "ok": false, "error": msg }))
+                            .unwrap_or_default()
+                    );
+                } else {
+                    eprintln!("[usage --merge] {msg}");
+                }
+                return 1;
+            }
+        }
+    }
+
     let explicit_home = !cli.home.trim().is_empty();
     let home = if !explicit_home {
         default_home_dir()
     } else {
         PathBuf::from(&cli.home)
     };
-    let report = audit_home_ex(
+    let custom_dir_buf = (!cli.dir.trim().is_empty()).then(|| PathBuf::from(cli.dir.trim()));
+    let report = audit_home_with_options(
         &home,
         cli.max_sessions,
         cli.compare,
         cli.no_cache,
         explicit_home,
+        custom_dir_buf.as_deref(),
     );
     if cli.json {
         if cli.usage {
             let compact = json!({
                 "privacy_guarantee": report["privacy_guarantee"],
+                "report_id": report["report_id"],
                 "elapsed_ms": report["elapsed_ms"],
                 "cache_hits": report["cache_hits"],
                 "cache_misses": report["cache_misses"],
@@ -2701,14 +4240,27 @@ pub fn render_usage_report(report: &Value) -> String {
         "# ap usage — 100% Local Zero-Telemetry Token & Prompt-Cache Ledger ({} ms)",
         report["elapsed_ms"]
     );
-    let _ = writeln!(
-        out,
-        "> Zero upload · Zero PII · Scanned across Codex, Pi, Antigravity (CLI + Desktop), Claude Code, Grok & Gemini CLI\n"
-    );
+    if let Some(merged_n) = report.get("merged_reports").and_then(Value::as_u64) {
+        let dup_n = report
+            .get("duplicate_reports_skipped")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let _ = writeln!(
+            out,
+            "> Zero upload · Zero PII · Merged offline from {merged_n} anonymous report(s) ({dup_n} duplicate(s) skipped)\n"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "> Zero upload · Zero PII · Scanned across 8 harnesses: Codex, Pi, Antigravity (CLI + Desktop), Claude Code, Cursor, Grok & Gemini CLI\n"
+        );
+    }
     let total_tok = u["total_tokens"].as_u64().unwrap_or(0);
     let hit_pct = u["prompt_cache_hit_pct"].as_f64().unwrap_or(0.0);
     let est_usd = u["est_api_equiv_usd"].as_f64().unwrap_or(0.0);
     let saved_usd = u["cache_savings_usd"].as_f64().unwrap_or(0.0);
+    let short_drops = u["short_interval_cache_drops"].as_u64().unwrap_or(0);
+    let model_drifts = u["mid_session_model_drifts"].as_u64().unwrap_or(0);
     let _ = writeln!(
         out,
         "- Total Tokens: **{}** (uncached in: **{}**, cache read: **{}**, cache write: **{}**, output: **{}**)",
@@ -2720,7 +4272,12 @@ pub fn render_usage_report(report: &Value) -> String {
     );
     let _ = writeln!(
         out,
-        "- Prompt Cache Hit Rate: **{hit_pct:.1}%** | Approx. API-Equiv Spend (2026 ref rates): **${est_usd:.2}** (est. cache savings: **${saved_usd:.2}**)\n"
+        "- Prompt Cache Hit Rate: **{hit_pct:.1}%** | Approx. API-Equiv Spend (2026 ref rates): **${est_usd:.2}** (est. cache savings: **${saved_usd:.2}**)"
+    );
+    let _ = writeln!(
+        out,
+        "- Request-Level Anomalies: **{}** `<5m` cache cliff drop(s) | **{}** mid-session model drift(s)\n",
+        short_drops, model_drifts
     );
     if let Some(hmap) = u["per_harness"].as_object().filter(|m| !m.is_empty()) {
         let _ = writeln!(
@@ -2730,10 +4287,22 @@ pub fn render_usage_report(report: &Value) -> String {
         let _ = writeln!(out, "|---|---:|---:|---:|---:|---:|---|");
         for (h, v) in hmap {
             let leak = v["cache_leak_warning"].as_bool().unwrap_or(false);
-            let status = if leak {
-                format!(
+            let h_drops = v["short_interval_cache_drops"].as_u64().unwrap_or(0);
+            let h_drifts = v["mid_session_model_drifts"].as_u64().unwrap_or(0);
+            let mut flags: Vec<String> = Vec::new();
+            if leak {
+                flags.push(format!(
                     "WARN (<{CACHE_LEAK_THRESHOLD_PCT:.0}% prefix leak; pin `--profile scoped`)"
-                )
+                ));
+            }
+            if h_drops > 0 {
+                flags.push(format!("{h_drops} <5m cliff drop(s)"));
+            }
+            if h_drifts > 0 {
+                flags.push(format!("{h_drifts} model drift(s)"));
+            }
+            let status = if !flags.is_empty() {
+                flags.join("; ")
             } else if v["total_tokens"].as_u64().unwrap_or(0) == 0 {
                 "no token telemetry".to_string()
             } else {
@@ -2752,7 +4321,7 @@ pub fn render_usage_report(report: &Value) -> String {
     } else {
         let _ = writeln!(
             out,
-            "No local session logs found under ~/.codex, ~/.pi, ~/.claude, ~/.grok, ~/.gemini/tmp, or ~/.gemini/antigravity*."
+            "No local session logs found under ~/.codex, ~/.pi, ~/.claude, ~/.grok, ~/.gemini/tmp, ~/.gemini/antigravity*, or Cursor state.vscdb."
         );
     }
     if let Some(fmap) = u["per_model_family"].as_object().filter(|m| !m.is_empty()) {
@@ -2769,6 +4338,21 @@ pub fn render_usage_report(report: &Value) -> String {
             );
         }
     }
+    if let Some(dmap) = u["per_date"].as_object().filter(|m| !m.is_empty()) {
+        let _ = writeln!(out, "\n## By Date (UTC)");
+        for (ymd, v) in dmap {
+            let _ = writeln!(
+                out,
+                "- **{ymd}**: {} sessions · {} tok · cache **{:.1}%** · est. **${:.2}** · `<5m` drops: {} · drifts: {}",
+                v["sessions"].as_u64().unwrap_or(0),
+                fmt_tok(v["total_tokens"].as_u64().unwrap_or(0)),
+                v["cache_hit_pct"].as_f64().unwrap_or(0.0),
+                v["est_api_equiv_usd"].as_f64().unwrap_or(0.0),
+                v["short_interval_cache_drops"].as_u64().unwrap_or(0),
+                v["mid_session_model_drifts"].as_u64().unwrap_or(0),
+            );
+        }
+    }
     if let Some(leaks) = u["cache_leak_harnesses"]
         .as_array()
         .filter(|a| !a.is_empty())
@@ -2778,6 +4362,12 @@ pub fn render_usage_report(report: &Value) -> String {
             out,
             "\n> Prompt-Cache Advisory: `{}` fell below {CACHE_LEAK_THRESHOLD_PCT:.1}% cache hit rate. Reduce MCP schema drift with `ap mcp --profile scoped` (6 sorted tools) or `--tools <csv>`.",
             names.join(", ")
+        );
+    }
+    if short_drops > 0 || model_drifts > 0 {
+        let _ = writeln!(
+            out,
+            "\n> Cache-Cliff / Drift Alert: observed **{short_drops}** active `<5m` prompt-cache cliff drop(s) (`prev_cache_read >= 25k`, `>50%` drop without compaction) and **{model_drifts}** unexpected mid-session model switch(es)."
         );
     }
     out
@@ -3299,6 +4889,383 @@ contract Pool {
             ]),
             0
         );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cursor_vscdb_readonly_scan_handles_real_sqlite_missing_and_corrupt_json() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ap_audit_cursor_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let cursor_dir = tmp
+            .join("AppData")
+            .join("Roaming")
+            .join("Cursor")
+            .join("User")
+            .join("globalStorage");
+        fs::create_dir_all(&cursor_dir).unwrap();
+        let db_path = cursor_dir.join("state.vscdb");
+
+        // Graceful degradation on missing DB
+        assert!(scan_cursor_vscdb(&db_path, 20).is_empty());
+
+        // Graceful degradation on corrupt non-SQLite file
+        let corrupt_path = tmp.join("corrupt.vscdb");
+        fs::write(&corrupt_path, b"not a sqlite database at all").unwrap();
+        assert!(scan_cursor_vscdb(&corrupt_path, 20).is_empty());
+
+        // Build real SQLite state.vscdb with cursorDiskKV + ItemTable
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "CREATE TABLE cursorDiskKV (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)",
+                [],
+            )
+            .unwrap();
+
+            // Composer 1: 2 turns 60s apart with <5m cache cliff drop & mid-session model drift
+            let b1 = r#"{"type":2,"createdAt":1765180800000,"modelInfo":{"modelName":"claude-sonnet-4-5"},"tokenCount":{"inputTokens":5000,"cacheReadTokens":80000,"cacheWriteTokens":1000,"outputTokens":600},"text":"SECRET_CURSOR_PROMPT"}"#;
+            let b2 = r#"{"type":2,"createdAt":1765180860000,"modelInfo":{"modelName":"claude-haiku-4-5"},"tokenCount":{"inputTokens":78000,"cacheReadTokens":10000,"cacheWriteTokens":500,"outputTokens":400}}"#;
+            // ComposerData c1 repeats bubble b1 in inline conversation -> must NOT double-count!
+            let c1 = r#"{"composerId":"c1","createdAt":1765180800000,"modelConfig":{"modelName":"claude-sonnet-4-5"},"conversation":[{"bubbleId":"b1","tokenCount":{"inputTokens":5000,"cacheReadTokens":80000,"outputTokens":600}}]}"#;
+            // Composer 2: inline conversation stored as BLOB bytes
+            let c2 = r#"{"composerId":"c2","createdAt":"2026-12-08T10:00:00Z","modelConfig":{"modelName":"gpt-5-codex"},"conversation":[{"bubbleId":"x1","createdAt":"2026-12-08T10:00:00Z","tokenCount":{"inputTokens":20000,"cachedInputTokens":18000,"outputTokens":500}}]}"#;
+            // Corrupt JSON row -> must be skipped safely
+            let bad = "{not-valid-json";
+            // ItemTable aiService.prompts array
+            let ai_prompts = r#"[{"unixMs":1765180900000,"model":"gemini-2.5-pro","tokenCount":{"inputTokens":1000,"cacheReadTokens":9000,"outputTokens":250}},{"text":"no tokens"}]"#;
+
+            conn.execute(
+                "INSERT INTO cursorDiskKV (key, value) VALUES (?1, ?2)",
+                rusqlite::params!["bubbleId:c1:b1", b1],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO cursorDiskKV (key, value) VALUES (?1, ?2)",
+                rusqlite::params!["bubbleId:c1:b2", b2],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO cursorDiskKV (key, value) VALUES (?1, ?2)",
+                rusqlite::params!["composerData:c1", c1],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO cursorDiskKV (key, value) VALUES (?1, ?2)",
+                rusqlite::params!["composerData:c2", c2.as_bytes()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO cursorDiskKV (key, value) VALUES (?1, ?2)",
+                rusqlite::params!["bubbleId:bad:1", bad],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO ItemTable (key, value) VALUES (?1, ?2)",
+                rusqlite::params!["aiService.prompts", ai_prompts],
+            )
+            .unwrap();
+        }
+
+        let scans = scan_cursor_vscdb(&db_path, 20);
+        assert_eq!(scans.len(), 3, "expected c1, c2, and aiService sessions");
+
+        // Verify full audit_home picks up harness = "cursor"
+        let rep = audit_home(&tmp, 20, false);
+        let cursor = &rep["usage_summary"]["per_harness"]["cursor"];
+        assert_eq!(cursor["sessions"], 3);
+        // c1: in=5000+78000=83000, cr=80000+10000=90000, cw=1500, out=1000
+        // c2: raw_in=20000, cachedInputTokens=18000 -> in=2000, cr=18000, out=500
+        // aiService: in=1000, cr=9000, out=250
+        assert_eq!(cursor["input_tokens"], 83_000 + 2_000 + 1_000);
+        assert_eq!(cursor["cache_read_tokens"], 90_000 + 18_000 + 9_000);
+        assert_eq!(cursor["cache_create_tokens"], 1_500);
+        assert_eq!(cursor["output_tokens"], 1_000 + 500 + 250);
+        assert_eq!(cursor["short_interval_cache_drops"], 1);
+        assert_eq!(cursor["mid_session_model_drifts"], 1);
+
+        // Verify custom --dir override targeting direct state.vscdb file
+        let empty_home = tmp.join("empty_home");
+        fs::create_dir_all(&empty_home).unwrap();
+        let rep_dir = audit_home_with_options(&empty_home, 20, false, true, true, Some(&db_path));
+        assert_eq!(
+            rep_dir["usage_summary"]["per_harness"]["cursor"]["sessions"],
+            3
+        );
+
+        // Zero-PII check
+        let dumped = serde_json::to_string(&rep).unwrap();
+        assert!(!dumped.contains("SECRET_CURSOR_PROMPT"));
+        assert!(!dumped.contains("ap_audit_cursor_test_"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn short_interval_cache_drops_and_model_drift_positive_and_negative_controls() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ap_audit_cliff_drift_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Positive control (AGY): dt=60s, prev_cr=80k -> cr=10k (>50% drop, prompt stays ~85k), plus model drift
+        let agy_pos = tmp.join("agy_pos.jsonl");
+        fs::write(
+            &agy_pos,
+            concat!(
+                "{\"type\":\"PLANNER_RESPONSE\",\"timestamp\":\"2026-12-08T10:00:00Z\",\"model\":\"gemini-4-neon\",\"input_tokens\":5000,\"cache_read_tokens\":80000,\"output_tokens\":500}\n",
+                "{\"type\":\"PLANNER_RESPONSE\",\"timestamp\":\"2026-12-08T10:01:00Z\",\"model\":\"gemini-4-carbon\",\"input_tokens\":78000,\"cache_read_tokens\":10000,\"output_tokens\":500}\n"
+            ),
+        )
+        .unwrap();
+        let s_pos = scan_agy(&agy_pos);
+        assert_eq!(s_pos.counters.short_interval_cache_drops, 1);
+        assert_eq!(s_pos.counters.mid_session_model_drifts, 1);
+        assert_eq!(s_pos.date_ymd.as_deref(), Some("2026-12-08"));
+
+        // 2. Negative control (AGY): dt=600s (>300s idle timeout) -> must NOT count as <5m cliff drop
+        let agy_timeout = tmp.join("agy_timeout.jsonl");
+        fs::write(
+            &agy_timeout,
+            concat!(
+                "{\"type\":\"PLANNER_RESPONSE\",\"timestamp\":\"2026-12-08T10:00:00Z\",\"model\":\"gemini-4-neon\",\"input_tokens\":5000,\"cache_read_tokens\":80000,\"output_tokens\":500}\n",
+                "{\"type\":\"PLANNER_RESPONSE\",\"timestamp\":\"2026-12-08T10:10:00Z\",\"model\":\"gemini-4-neon\",\"input_tokens\":78000,\"cache_read_tokens\":10000,\"output_tokens\":500}\n"
+            ),
+        )
+        .unwrap();
+        let s_timeout = scan_agy(&agy_timeout);
+        assert_eq!(s_timeout.counters.short_interval_cache_drops, 0);
+        assert_eq!(s_timeout.counters.mid_session_model_drifts, 0);
+
+        // 3. Negative control (AGY): normal growth at dt=60s -> must NOT count
+        let agy_grow = tmp.join("agy_grow.jsonl");
+        fs::write(
+            &agy_grow,
+            concat!(
+                "{\"type\":\"PLANNER_RESPONSE\",\"timestamp\":\"2026-12-08T10:00:00Z\",\"model\":\"gemini-4-neon\",\"input_tokens\":5000,\"cache_read_tokens\":80000,\"output_tokens\":500}\n",
+                "{\"type\":\"PLANNER_RESPONSE\",\"timestamp\":\"2026-12-08T10:01:00Z\",\"model\":\"gemini-4-neon\",\"input_tokens\":5000,\"cache_read_tokens\":92000,\"output_tokens\":500}\n"
+            ),
+        )
+        .unwrap();
+        let s_grow = scan_agy(&agy_grow);
+        assert_eq!(s_grow.counters.short_interval_cache_drops, 0);
+        assert_eq!(s_grow.counters.mid_session_model_drifts, 0);
+
+        // 4. Negative control (Claude): explicit compact_boundary between turns at dt=60s -> must NOT count
+        //    Also provider-prefix normalization (`anthropic/claude-sonnet-4-5` == `claude-sonnet-4-5`) -> 0 drift!
+        let claude_compact = tmp.join("claude_compact.jsonl");
+        fs::write(
+            &claude_compact,
+            concat!(
+                "{\"timestamp\":\"2026-12-08T11:00:00Z\",\"message\":{\"id\":\"m1\",\"model\":\"anthropic/claude-sonnet-4-5\",\"usage\":{\"input_tokens\":4000,\"cache_read_input_tokens\":90000,\"cache_creation_input_tokens\":500,\"output_tokens\":400},\"content\":[]}}\n",
+                "{\"timestamp\":\"2026-12-08T11:00:30Z\",\"type\":\"system\",\"subtype\":\"compact_boundary\"}\n",
+                "{\"timestamp\":\"2026-12-08T11:01:00Z\",\"message\":{\"id\":\"m2\",\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":80000,\"cache_read_input_tokens\":5000,\"cache_creation_input_tokens\":500,\"output_tokens\":400},\"content\":[]}}\n"
+            ),
+        )
+        .unwrap();
+        let s_compact = scan_claude(&claude_compact);
+        assert_eq!(s_compact.counters.short_interval_cache_drops, 0);
+        assert_eq!(s_compact.counters.mid_session_model_drifts, 0);
+
+        // 5. Positive control (Codex): dt=90s drop + mid-session model switch (`gpt-5-codex` -> `gpt-4o-mini`)
+        let codex_pos = tmp.join("rollout-drift.jsonl");
+        fs::write(
+            &codex_pos,
+            concat!(
+                "{\"timestamp\":\"2026-12-08T12:00:00Z\",\"payload\":{\"type\":\"token_count\",\"model\":\"gpt-5-codex\",\"info\":{\"last_token_usage\":{\"input_tokens\":100000,\"cached_input_tokens\":90000,\"output_tokens\":800}}}}\n",
+                "{\"timestamp\":\"2026-12-08T12:01:30Z\",\"payload\":{\"type\":\"token_count\",\"model\":\"gpt-4o-mini\",\"info\":{\"last_token_usage\":{\"input_tokens\":102000,\"cached_input_tokens\":12000,\"output_tokens\":800}}}}\n"
+            ),
+        )
+        .unwrap();
+        let s_codex = scan_codex(&codex_pos);
+        assert_eq!(s_codex.counters.short_interval_cache_drops, 1);
+        assert_eq!(s_codex.counters.mid_session_model_drifts, 1);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn merge_usage_reports_exact_sums_idempotency_and_security_guards() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ap_audit_merge_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let host_a = tmp.join("host_a");
+        let host_b = tmp.join("host_b");
+        fs::create_dir_all(
+            host_a
+                .join(".gemini")
+                .join("antigravity")
+                .join("brain")
+                .join("s1"),
+        )
+        .unwrap();
+        fs::create_dir_all(host_b.join(".claude").join("projects").join("p1")).unwrap();
+
+        fs::write(
+            host_a
+                .join(".gemini")
+                .join("antigravity")
+                .join("brain")
+                .join("s1")
+                .join("transcript.jsonl"),
+            concat!(
+                "{\"type\":\"PLANNER_RESPONSE\",\"timestamp\":\"2026-12-07T09:00:00Z\",\"model\":\"gemini-4-neon\",\"input_tokens\":5000,\"cache_read_tokens\":80000,\"output_tokens\":1000}\n",
+                "{\"type\":\"PLANNER_RESPONSE\",\"timestamp\":\"2026-12-07T09:01:00Z\",\"model\":\"gemini-4-neon\",\"input_tokens\":75000,\"cache_read_tokens\":10000,\"output_tokens\":500}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            host_b
+                .join(".claude")
+                .join("projects")
+                .join("p1")
+                .join("c1.jsonl"),
+            concat!(
+                "{\"timestamp\":\"2026-12-08T14:00:00Z\",\"message\":{\"id\":\"m1\",\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":2000,\"cache_read_input_tokens\":98000,\"cache_creation_input_tokens\":0,\"output_tokens\":1200},\"content\":[]}}\n",
+                "{\"timestamp\":\"2026-12-08T14:01:00Z\",\"message\":{\"id\":\"m2\",\"model\":\"claude-haiku-4-5\",\"usage\":{\"input_tokens\":1000,\"cache_read_input_tokens\":99000,\"cache_creation_input_tokens\":0,\"output_tokens\":800},\"content\":[]}}\n"
+            ),
+        )
+        .unwrap();
+
+        let rep_a = audit_home(&host_a, 20, false);
+        let rep_b = audit_home(&host_b, 20, false);
+        let file_a = tmp.join("machine_a.json");
+        let file_b = tmp.join("machine_b.json");
+        fs::write(&file_a, serde_json::to_string_pretty(&rep_a).unwrap()).unwrap();
+        fs::write(&file_b, serde_json::to_string_pretty(&rep_b).unwrap()).unwrap();
+
+        let merged_ab = merge_usage_report_files(&[file_a.clone(), file_b.clone()]).unwrap();
+        let merged_ba = merge_usage_report_files(&[file_b.clone(), file_a.clone()]).unwrap();
+        assert_eq!(merged_ab["merged_reports"], 2);
+        assert_eq!(merged_ab["duplicate_reports_skipped"], 0);
+        assert_eq!(merged_ab["usage_summary"], merged_ba["usage_summary"]);
+        assert_eq!(merged_ab["report_id"], merged_ba["report_id"]);
+
+        let u = &merged_ab["usage_summary"];
+        // host_a: in=80000, cr=90000, cw=0, out=1500, drops=1, drifts=0
+        // host_b: in=3000, cr=197000, cw=0, out=2000, drops=0, drifts=1
+        assert_eq!(u["total_input_tokens"], 83_000);
+        assert_eq!(u["total_cache_read_tokens"], 287_000);
+        assert_eq!(u["total_cache_create_tokens"], 0);
+        assert_eq!(u["total_output_tokens"], 3_500);
+        assert_eq!(u["total_tokens"], 373_500);
+        assert_eq!(u["short_interval_cache_drops"], 1);
+        assert_eq!(u["mid_session_model_drifts"], 1);
+        // cache_hit_pct = 287000 / (83000 + 287000) = 77.567% -> 77.6%
+        assert_eq!(u["prompt_cache_hit_pct"], 77.6);
+        assert_eq!(u["per_harness"]["antigravity_desktop"]["sessions"], 1);
+        assert_eq!(u["per_harness"]["claude_code"]["sessions"], 1);
+        assert_eq!(u["per_model_family"]["gemini"]["sessions"], 1);
+        assert_eq!(u["per_model_family"]["claude"]["sessions"], 1);
+        assert_eq!(u["per_date"]["2026-12-07"]["short_interval_cache_drops"], 1);
+        assert_eq!(u["per_date"]["2026-12-08"]["mid_session_model_drifts"], 1);
+
+        // Idempotency: re-merging machine_a directly or merging merged_ab + machine_a yields exact same totals!
+        let merged_aba =
+            merge_usage_report_files(&[file_a.clone(), file_b.clone(), file_a.clone()]).unwrap();
+        assert_eq!(merged_aba["merged_reports"], 2);
+        assert_eq!(merged_aba["duplicate_reports_skipped"], 1);
+        assert_eq!(merged_aba["usage_summary"], merged_ab["usage_summary"]);
+
+        let file_ab = tmp.join("merged_ab.json");
+        fs::write(&file_ab, serde_json::to_string_pretty(&merged_ab).unwrap()).unwrap();
+        let merged_chained = merge_usage_report_files(&[file_ab, file_a.clone()]).unwrap();
+        assert_eq!(merged_chained["duplicate_reports_skipped"], 1);
+        assert_eq!(merged_chained["usage_summary"], merged_ab["usage_summary"]);
+
+        // Zero-PII check on merged output & Markdown rendering
+        let dumped = serde_json::to_string(&merged_ab).unwrap();
+        let md = render_usage_report(&merged_ab);
+        assert!(!dumped.contains("machine_a.json"));
+        assert!(!md.contains("machine_a.json"));
+        assert!(md.contains("Merged offline from 2 anonymous report(s)"));
+        assert!(md.contains("## By Date (UTC)"));
+        assert!(md.contains("2026-12-07"));
+        assert!(md.contains("2026-12-08"));
+
+        // Security guard 1: invalid JSON rejected
+        let bad_json = tmp.join("bad.json");
+        fs::write(&bad_json, "{corrupt").unwrap();
+        assert!(merge_usage_report_files(std::slice::from_ref(&bad_json)).is_err());
+
+        // Security guard 2: valid JSON but missing usage_summary rejected
+        let wrong_schema = tmp.join("wrong.json");
+        fs::write(&wrong_schema, r#"{"hello":"world"}"#).unwrap();
+        assert!(merge_usage_report_files(&[wrong_schema]).is_err());
+
+        // Security guard 3: >32 MiB oversized file rejected
+        let huge = tmp.join("huge.json");
+        {
+            let f = File::create(&huge).unwrap();
+            f.set_len(MAX_MERGE_FILE_BYTES + 1024).unwrap();
+        }
+        let err_huge = merge_usage_report_files(&[huge]).unwrap_err();
+        assert!(err_huge.contains("32 MiB"));
+
+        // Security guard 4: relative parent traversal `..` rejected
+        let err_rel = merge_usage_report_files(&[PathBuf::from("../escape.json")]).unwrap_err();
+        assert!(err_rel.contains(".."));
+
+        // Security guard 5: direct symlink rejected
+        let link_path = tmp.join("symlink_a.json");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&file_a, &link_path).unwrap();
+            let err_link = merge_usage_report_files(&[link_path]).unwrap_err();
+            assert!(err_link.contains("symlink"));
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_file(&file_a, &link_path).is_ok() {
+                let err_link = merge_usage_report_files(&[link_path]).unwrap_err();
+                assert!(err_link.contains("symlink"));
+            }
+        }
+
+        // CLI roundtrip check
+        assert_eq!(
+            run_cli(&[
+                "audit".to_string(),
+                "--usage".to_string(),
+                "--merge".to_string(),
+                file_a.to_string_lossy().into_owned(),
+                "--merge".to_string(),
+                file_b.to_string_lossy().into_owned(),
+                "--json".to_string(),
+            ]),
+            0
+        );
+        assert_eq!(
+            run_cli(&[
+                "audit".to_string(),
+                "--usage".to_string(),
+                "--merge".to_string(),
+                bad_json.to_string_lossy().into_owned(),
+                "--json".to_string(),
+            ]),
+            1
+        );
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }
