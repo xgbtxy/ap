@@ -2650,7 +2650,10 @@ fn scan_zip_archive(
         if entry.is_dir() || entry.size() == 0 || entry.size() > 512_000 {
             continue;
         }
-        let name = entry.name().to_string();
+        let Ok(name_cow) = entry.name() else {
+            continue;
+        };
+        let name = name_cow.into_owned();
         let file_name = Path::new(&name)
             .file_name()
             .and_then(|s| s.to_str())

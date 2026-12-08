@@ -522,7 +522,9 @@ fn extract_pptx_or_zip(bytes: &[u8], ext: &str) -> Result<String, String> {
     let mut listing = vec![format!("# ZIP Archive ({} entries)", zip.len())];
     for i in 0..zip.len().min(120) {
         if let Ok(f) = zip.by_index(i) {
-            listing.push(format!("- `{}` ({} bytes)", f.name(), f.size()));
+            if let Ok(nm) = f.name() {
+                listing.push(format!("- `{nm}` ({} bytes)", f.size()));
+            }
         }
     }
     Ok(listing.join("\n"))

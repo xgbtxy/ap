@@ -134,8 +134,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: RustSec dependency advisory audit (cargo-audit)
-        uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          ignore-warnings: false
+      - name: Install prebuilt cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+      - name: RustSec dependency advisory audit (cargo audit)
+        run: cargo audit --deny warnings

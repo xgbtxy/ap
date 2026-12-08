@@ -664,7 +664,10 @@ fn inspect_archive_surface_reader_opts<R: Read + Seek>(
             if f.is_dir() {
                 continue;
             }
-            let path = f.name().replace('\\', "/");
+            let Ok(path_cow) = f.name() else {
+                continue;
+            };
+            let path = path_cow.replace('\\', "/");
             let sz = f.size() as usize;
             let pl = path.to_ascii_lowercase();
             if [".exe", ".dll", ".so", ".dylib", ".node", ".wasm"]
@@ -1260,7 +1263,10 @@ pub fn read_zip_member(bytes: &[u8], entry_path: &str) -> Result<Vec<u8>, String
     let mut all_names: Vec<String> = Vec::new();
     for i in 0..za.len() {
         if let Ok(f) = za.by_index(i) {
-            let orig = f.name().to_string();
+            let Ok(orig_cow) = f.name() else {
+                continue;
+            };
+            let orig = orig_cow.into_owned();
             let nm = orig.replace('\\', "/");
             if nm.eq_ignore_ascii_case(&norm) {
                 exact_name = Some(orig);
@@ -2377,7 +2383,10 @@ pub fn diff_binaries_or_archives(
             for i in 0..zn.len().min(3000) {
                 if let Ok(f) = zn.by_index(i) {
                     if !f.is_dir() && f.size() <= MAX_DIFF_MEMBER_BYTES {
-                        let nm = f.name().to_string();
+                        let Ok(nm_cow) = f.name() else {
+                            continue;
+                        };
+                        let nm = nm_cow.into_owned();
                         let mut buf = Vec::with_capacity((f.size() as usize).min(256 * 1024));
                         if f.take(MAX_DIFF_MEMBER_BYTES).read_to_end(&mut buf).is_ok() {
                             m_new.insert(nm, buf);
@@ -2388,7 +2397,10 @@ pub fn diff_binaries_or_archives(
             for i in 0..zo.len().min(3000) {
                 if let Ok(f) = zo.by_index(i) {
                     if !f.is_dir() && f.size() <= MAX_DIFF_MEMBER_BYTES {
-                        let nm = f.name().to_string();
+                        let Ok(nm_cow) = f.name() else {
+                            continue;
+                        };
+                        let nm = nm_cow.into_owned();
                         let mut buf = Vec::with_capacity((f.size() as usize).min(256 * 1024));
                         if f.take(MAX_DIFF_MEMBER_BYTES).read_to_end(&mut buf).is_ok() {
                             m_old.insert(nm, buf);

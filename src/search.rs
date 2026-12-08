@@ -1312,7 +1312,10 @@ pub fn run_cli(args: &[String]) -> i32 {
                         if zf.is_dir() || zf.size() > 8 * 1024 * 1024 {
                             continue;
                         }
-                        let nm = zf.name().replace('\\', "/");
+                        let Ok(nm_cow) = zf.name() else {
+                            continue;
+                        };
+                        let nm = nm_cow.replace('\\', "/");
                         let eext = Path::new(&nm)
                             .extension()
                             .and_then(|s| s.to_str())
