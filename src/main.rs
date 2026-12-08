@@ -96,7 +96,7 @@ enum TopCmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Deterministic static security & PQC CBOM scanner (19 zero-FP CWE/MCP rules + CycloneDX 1.6 + SARIF 2.1.0 + `--compliance-report` + `--rulepack`)
+    /// Deterministic static security & PQC CBOM scanner (25 zero-FP CWE/MCP/Agent-Exploit rules + CycloneDX 1.6 + SARIF 2.1.0 + `--compliance-report` + `--cra-pack` + `--rulepack`)
     Scan {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -943,5 +943,83 @@ mod tests {
             ],
         );
         assert_eq!(rc_collide, Some(2));
+    }
+
+    #[test]
+    fn top_cli_scan_cra_pack_and_agent_exploit_guardrails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let scripts_dir = tmp.path().join("scripts");
+        std::fs::create_dir_all(&scripts_dir).unwrap();
+        std::fs::write(
+            tmp.path().join("Cargo.toml"),
+            "[package]\nname = \"cra-demo\"\nversion = \"0.9.0\"\nlicense = \"MIT\"\n\n[dependencies]\nserde = \"1.0.219\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            scripts_dir.join("escape.sh"),
+            "#!/usr/bin/env bash\nclaude --dangerously-skip-permissions -p 'run'\nexport LD_PRELOAD=/tmp/CANARY_CRA_SNIPPET.so\n",
+        )
+        .unwrap();
+
+        let pack_dir = tmp.path().join("cra-pack-out");
+        let parsed = TopCli::try_parse_from([
+            "ap",
+            "scan",
+            &tmp.path().to_string_lossy(),
+            "--cra-pack",
+            &pack_dir.to_string_lossy(),
+            "--org",
+            "EuroCorp",
+            "--repo-label",
+            "cra-demo",
+            "--fail-on",
+            "high",
+            "--json",
+        ])
+        .unwrap();
+        match parsed.cmd {
+            TopCmd::Scan { args } => {
+                assert!(args.iter().any(|a| a == "--cra-pack"));
+            }
+            other => panic!("expected TopCmd::Scan, got {other:?}"),
+        }
+
+        let rc = dispatch_primitive(
+            "scan",
+            &[
+                tmp.path().to_string_lossy().to_string(),
+                "--cra-pack".to_string(),
+                pack_dir.to_string_lossy().to_string(),
+                "--org".to_string(),
+                "EuroCorp".to_string(),
+                "--repo-label".to_string(),
+                "cra-demo".to_string(),
+                "--fail-on".to_string(),
+                "high".to_string(),
+                "--json".to_string(),
+            ],
+        );
+        assert_eq!(rc, Some(1));
+
+        let manifest = std::fs::read_to_string(pack_dir.join("MANIFEST.sha256")).unwrap();
+        let lines: Vec<&str> = manifest.lines().collect();
+        assert_eq!(lines.len(), 5, "{manifest}");
+        for line in lines {
+            let (hex, fname) = line.split_once("  ").unwrap();
+            let raw = std::fs::read(pack_dir.join(fname)).unwrap();
+            assert_eq!(ap_atlas::compliance::sha256_hex(&raw), hex);
+        }
+
+        let bom: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(pack_dir.join("bom-cyclonedx-1.6.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(bom["bomFormat"], "CycloneDX");
+        assert_eq!(bom["specVersion"], "1.6");
+        let w24 =
+            std::fs::read_to_string(pack_dir.join("enisa-article14-24h-early-warning.md")).unwrap();
+        assert!(w24.contains("AP-AGENT-EXPLOIT-001"));
+        assert!(w24.contains("AP-AGENT-EXPLOIT-002"));
+        assert!(!w24.contains("CANARY_CRA_SNIPPET"));
     }
 }

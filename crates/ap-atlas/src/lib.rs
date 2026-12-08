@@ -3,6 +3,7 @@ use ignore::WalkBuilder;
 pub mod cbom;
 pub mod changes;
 pub mod compliance;
+pub mod cra;
 pub mod cross_contract;
 pub mod deps;
 pub mod history;
@@ -311,7 +312,7 @@ enum SubCmd {
         /// Scope surface scan & Guard-Regression detector to an explicit Git diff ref/range (e.g. `HEAD~10..HEAD` or `v1.0.0..HEAD`)
         #[arg(long = "diff-ref")]
         diff_ref: Option<String>,
-        /// Run deterministic zero-FP static security rules (19 built-in CWE + MCP guardrail rules)
+        /// Run deterministic zero-FP static security rules (25 built-in CWE + MCP + Agent-Exploit guardrail rules)
         #[arg(long)]
         rules: bool,
         /// Discover cryptographic assets and classify Post-Quantum Cryptography (PQC) readiness
@@ -326,13 +327,16 @@ enum SubCmd {
         /// Optional output path for OASIS SARIF 2.1.0 report (compatible with GitHub Code Scanning `upload-sarif`)
         #[arg(long)]
         sarif: Option<String>,
-        /// Generate offline SOC 2 Type II + CISA CNSA 2.0 + OWASP MCP compliance evidence report (`.html`/`.htm` for print-ready HTML5, `.md` or `-` for Markdown; implicitly enables PQC)
+        /// Generate offline SOC 2 Type II + CISA CNSA 2.0 + OWASP MCP + Agent-Exploit compliance evidence report (`.html`/`.htm` for print-ready HTML5, `.md` or `-` for Markdown; implicitly enables PQC)
         #[arg(long = "compliance-report", value_name = "FILE")]
         compliance_report: Option<String>,
-        /// Optional organization label recorded in `--compliance-report` (default: `Unspecified Organization`)
+        /// Generate offline EU Cyber Resilience Act (CRA) evidence pack directory (`bom-cyclonedx-1.6.json`, ENISA Art. 14 24h & 72h `.md`/`.json`, `MANIFEST.sha256`; implicitly enables rules + PQC)
+        #[arg(long = "cra-pack", value_name = "DIR")]
+        cra_pack: Option<String>,
+        /// Optional organization label recorded in `--compliance-report` and `--cra-pack` (default: `Unspecified Organization`)
         #[arg(long = "org", value_name = "NAME")]
         org: Option<String>,
-        /// Optional repository/project label recorded in `--compliance-report` (defaults to sanitized root basename)
+        /// Optional repository/project label recorded in `--compliance-report` and `--cra-pack` (defaults to sanitized root basename)
         #[arg(long = "repo-label", value_name = "NAME")]
         repo_label: Option<String>,
         /// Exit with code 1 when findings reach or exceed threshold (`critical`, `high`, `medium`, `low`, or `none`)
@@ -341,7 +345,7 @@ enum SubCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Deterministic static security & Post-Quantum CBOM scanner (19 built-in CWE/MCP rules + Guard-Regression + CycloneDX 1.6 + SARIF 2.1.0 + `--compliance-report`)
+    /// Deterministic static security & Post-Quantum CBOM scanner (25 built-in CWE/MCP/Agent-Exploit rules + Guard-Regression + CycloneDX 1.6 + SARIF 2.1.0 + `--compliance-report` + `--cra-pack`)
     Scan {
         #[arg(default_value = ".")]
         root: String,
@@ -372,13 +376,16 @@ enum SubCmd {
         /// Write OASIS SARIF 2.1.0 report to file
         #[arg(long)]
         sarif: Option<String>,
-        /// Generate offline SOC 2 Type II + CISA CNSA 2.0 + OWASP MCP compliance evidence report (`.html`/`.htm` for print-ready HTML5, `.md` or `-` for Markdown; implicitly enables PQC)
+        /// Generate offline SOC 2 Type II + CISA CNSA 2.0 + OWASP MCP + Agent-Exploit compliance evidence report (`.html`/`.htm` for print-ready HTML5, `.md` or `-` for Markdown; implicitly enables PQC)
         #[arg(long = "compliance-report", value_name = "FILE")]
         compliance_report: Option<String>,
-        /// Optional organization label recorded in `--compliance-report` (default: `Unspecified Organization`)
+        /// Generate offline EU Cyber Resilience Act (CRA) evidence pack directory (`bom-cyclonedx-1.6.json`, ENISA Art. 14 24h & 72h `.md`/`.json`, `MANIFEST.sha256`; implicitly enables rules + PQC)
+        #[arg(long = "cra-pack", value_name = "DIR")]
+        cra_pack: Option<String>,
+        /// Optional organization label recorded in `--compliance-report` and `--cra-pack` (default: `Unspecified Organization`)
         #[arg(long = "org", value_name = "NAME")]
         org: Option<String>,
-        /// Optional repository/project label recorded in `--compliance-report` (defaults to sanitized root basename)
+        /// Optional repository/project label recorded in `--compliance-report` and `--cra-pack` (defaults to sanitized root basename)
         #[arg(long = "repo-label", value_name = "NAME")]
         repo_label: Option<String>,
         /// Load external JSON rulepack (`schema_version: 1`, e.g. Pro Rulepack or org baseline)
@@ -2545,6 +2552,7 @@ fn run_surface_or_scan_cmd(
     rulepack: Option<String>,
     sarif_out: Option<String>,
     compliance_report: Option<String>,
+    cra_pack: Option<String>,
     org: Option<String>,
     repo_label: Option<String>,
     fail_on: String,
@@ -2598,6 +2606,10 @@ fn run_surface_or_scan_cmd(
         emit_err(json, "[atlas] empty --compliance-report output path");
         return 2;
     }
+    if cra_pack.as_deref().is_some_and(|s| s.trim().is_empty()) {
+        emit_err(json, "[atlas] empty --cra-pack output directory path");
+        return 2;
+    }
     let sarif_target = sarif_out
         .as_deref()
         .map(str::trim)
@@ -2607,6 +2619,7 @@ fn run_surface_or_scan_cmd(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let cra_pack_target = cra_pack.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
     if cbom_target == Some("-") && compliance_target == Some("-") {
         emit_err(
@@ -2614,6 +2627,48 @@ fn run_surface_or_scan_cmd(
             "[atlas] cannot write both --cbom and --compliance-report to stdout ('-') simultaneously",
         );
         return 2;
+    }
+    if let Some(cra_dest) = cra_pack_target {
+        if cra_dest == "-" {
+            emit_err(
+                json,
+                "[atlas] --cra-pack requires an output directory path (cannot write to stdout '-')",
+            );
+            return 2;
+        }
+        if sarif_target.is_some_and(|s| Path::new(s) == Path::new(cra_dest)) {
+            emit_err(
+                json,
+                &format!(
+                    "[atlas] --cra-pack and --sarif must not point to the same path (`{cra_dest}`)"
+                ),
+            );
+            return 2;
+        }
+        if cbom_target
+            .filter(|c| *c != "-")
+            .is_some_and(|c| Path::new(c) == Path::new(cra_dest))
+        {
+            emit_err(
+                json,
+                &format!(
+                    "[atlas] --cra-pack and --cbom must not point to the same path (`{cra_dest}`)"
+                ),
+            );
+            return 2;
+        }
+        if compliance_target
+            .filter(|c| *c != "-")
+            .is_some_and(|c| Path::new(c) == Path::new(cra_dest))
+        {
+            emit_err(
+                json,
+                &format!(
+                    "[atlas] --cra-pack and --compliance-report must not point to the same path (`{cra_dest}`)"
+                ),
+            );
+            return 2;
+        }
     }
     if let Some(comp_dest) = compliance_target.filter(|d| *d != "-") {
         if sarif_target.is_some_and(|s| Path::new(s) == Path::new(comp_dest)) {
@@ -2644,7 +2699,11 @@ fn run_surface_or_scan_cmd(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
-    let want_rules = enable_rules || scan_mode || rp_clean.is_some() || compliance_target.is_some();
+    let want_rules = enable_rules
+        || scan_mode
+        || rp_clean.is_some()
+        || compliance_target.is_some()
+        || cra_pack_target.is_some();
     let engine_opt = if want_rules {
         match security_rules::SecurityRuleEngine::from_options(true, rp_clean.as_deref()) {
             Ok(eng) => Some(eng),
@@ -2657,7 +2716,10 @@ fn run_surface_or_scan_cmd(
         None
     };
 
-    let want_pqc = enable_pqc || cbom_target.is_some() || compliance_target.is_some();
+    let want_pqc = enable_pqc
+        || cbom_target.is_some()
+        || compliance_target.is_some()
+        || cra_pack_target.is_some();
 
     let map = match surface::try_build_surface_map_with_rules_and_pqc(
         &root_p,
@@ -2699,13 +2761,32 @@ fn run_surface_or_scan_cmd(
 
     if let Some(comp_dest) = compliance_target {
         let comp_opts = compliance::ComplianceOptions {
-            org,
-            repo_label,
+            org: org.clone(),
+            repo_label: repo_label.clone(),
             timestamp_override: None,
         };
         let comp_rep =
             compliance::build_compliance_report(&map, &active_catalog, &root_p, &comp_opts);
         if let Err(e) = compliance::write_compliance_output(comp_dest, &comp_rep) {
+            emit_err(json, &format!("[atlas] {e}"));
+            return 2;
+        }
+    }
+
+    if let Some(cra_dest) = cra_pack_target {
+        let cra_opts = cra::CraPackOptions {
+            org,
+            repo_label,
+            timestamp_override: None,
+        };
+        let bundle = match cra::build_cra_pack(&map, &active_catalog, &root_p, &cra_opts) {
+            Ok(b) => b,
+            Err(e) => {
+                emit_err(json, &format!("[atlas] {e}"));
+                return 2;
+            }
+        };
+        if let Err(e) = cra::write_cra_pack(cra_dest, &bundle) {
             emit_err(json, &format!("[atlas] {e}"));
             return 2;
         }
@@ -3034,6 +3115,7 @@ pub fn run_cli(args: &[String]) -> i32 {
             rulepack,
             sarif,
             compliance_report,
+            cra_pack,
             org,
             repo_label,
             fail_on,
@@ -3055,6 +3137,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                 rulepack,
                 sarif,
                 compliance_report,
+                cra_pack,
                 org,
                 repo_label,
                 fail_on,
@@ -3075,6 +3158,7 @@ pub fn run_cli(args: &[String]) -> i32 {
             cbom,
             sarif,
             compliance_report,
+            cra_pack,
             org,
             repo_label,
             rulepack,
@@ -3097,6 +3181,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                 rulepack,
                 sarif,
                 compliance_report,
+                cra_pack,
                 org,
                 repo_label,
                 fail_on,

@@ -2352,8 +2352,14 @@ fn rfc3339_now() -> (String, u128) {
     )
 }
 
-/// Build a CycloneDX 1.6 CBOM document (one `cryptographic-asset` component per algorithm).
-pub fn build_cyclonedx_cbom(findings: &[CbomFinding], root_label: &str) -> Value {
+/// Build CycloneDX 1.6 `cryptographic-asset` component entries (one per distinct algorithm).
+/// When `include_snippets` is `false`, raw source `additionalContext` excerpts are omitted
+/// for zero-source-retention compliance bundles (e.g. EU CRA offline packs).
+pub fn build_cbom_components(
+    findings: &[CbomFinding],
+    include_snippets: bool,
+    root_hints: &[&str],
+) -> Vec<Value> {
     let mut groups: BTreeMap<&str, Vec<&CbomFinding>> = BTreeMap::new();
     for f in findings {
         groups.entry(f.algorithm.as_str()).or_default().push(f);
@@ -2394,11 +2400,23 @@ pub fn build_cyclonedx_cbom(findings: &[CbomFinding], root_label: &str) -> Value
         let occurrences: Vec<Value> = occs
             .iter()
             .map(|f| {
-                json!({
-                    "location": f.file.replace('\\', "/"),
-                    "line": f.line,
-                    "additionalContext": f.snippet,
-                })
+                let location = if include_snippets {
+                    f.file.replace('\\', "/")
+                } else {
+                    crate::compliance::sanitize_evidence_path(&f.file, root_hints)
+                };
+                if include_snippets {
+                    json!({
+                        "location": location,
+                        "line": f.line,
+                        "additionalContext": f.snippet,
+                    })
+                } else {
+                    json!({
+                        "location": location,
+                        "line": f.line,
+                    })
+                }
             })
             .collect();
         let langs: BTreeSet<&str> = occs.iter().map(|f| f.language.as_str()).collect();
@@ -2422,6 +2440,12 @@ pub fn build_cyclonedx_cbom(findings: &[CbomFinding], root_label: &str) -> Value
             "properties": props,
         }));
     }
+    components
+}
+
+/// Build a CycloneDX 1.6 CBOM document (one `cryptographic-asset` component per algorithm).
+pub fn build_cyclonedx_cbom(findings: &[CbomFinding], root_label: &str) -> Value {
+    let components = build_cbom_components(findings, true, &[]);
 
     let summary = summarize(findings);
     let (timestamp, nanos) = rfc3339_now();

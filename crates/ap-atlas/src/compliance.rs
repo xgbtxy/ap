@@ -17,7 +17,8 @@ use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const COMPLIANCE_SCHEMA_VERSION: u32 = 1;
+/// Schema v2 adds `AP-AGENT-EXPLOIT-001..004` control statuses to `CanonicalAttestationPayload`.
+pub const COMPLIANCE_SCHEMA_VERSION: u32 = 2;
 pub const DEFAULT_ORG_NAME: &str = "Unspecified Organization";
 const MAX_EVIDENCE_LOCATIONS_PER_ROW: usize = 6;
 
@@ -133,7 +134,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
 // UTC RFC-3339 timestamp & path / HTML / Markdown sanitizers
 // ---------------------------------------------------------------------------
 
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
+pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = z - era * 146_097;
@@ -146,7 +147,7 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-fn utc_rfc3339_now() -> String {
+pub(crate) fn utc_rfc3339_now() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -189,7 +190,7 @@ pub fn escape_html(raw: &str) -> String {
     out
 }
 
-fn escape_md_inline(raw: &str) -> String {
+pub(crate) fn escape_md_inline(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 8);
     for ch in raw.chars() {
         match ch {
@@ -205,7 +206,7 @@ fn escape_md_inline(raw: &str) -> String {
     out.trim().to_string()
 }
 
-fn strip_controls(raw: &str) -> String {
+pub(crate) fn strip_controls(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         if ch == '\r' || ch == '\n' || ch == '\t' {
@@ -539,6 +540,7 @@ pub struct ComplianceReport {
     pub cbom_summary: CbomSummary,
     pub pqc_matrix: Vec<PqcAlgorithmRow>,
     pub mcp_guardrails: Vec<McpGuardrailRow>,
+    pub agent_exploit_guardrails: Vec<McpGuardrailRow>,
 }
 
 // ---------------------------------------------------------------------------
@@ -587,17 +589,30 @@ impl Soc2ControlId {
 
     fn baseline_rule_ids(self) -> &'static [&'static str] {
         match self {
-            Self::Cc6_1 => &["AP-MCP-004", "AP-MCP-006", "AP-MCP-007"],
-            Self::Cc6_6 => &["AP-MCP-005"],
+            Self::Cc6_1 => &[
+                "AP-MCP-004",
+                "AP-MCP-006",
+                "AP-MCP-007",
+                "AP-AGENT-EXPLOIT-001",
+                "AP-AGENT-EXPLOIT-004",
+            ],
+            Self::Cc6_6 => &["AP-MCP-005", "AP-AGENT-EXPLOIT-003"],
             Self::Cc7_1 => &[
                 "AP-MCP-001",
                 "AP-MCP-002",
                 "AP-MCP-003",
                 "AP-MCP-006",
+                "AP-AGENT-EXPLOIT-002",
+                "AP-AGENT-EXPLOIT-003",
                 cbom::RULE_BROKEN,
                 cbom::RULE_QUANTUM_VULN,
             ],
-            Self::Cc8_1 => &[GUARD_REGRESSION_RULE_ID, "AP-MCP-007"],
+            Self::Cc8_1 => &[
+                GUARD_REGRESSION_RULE_ID,
+                "AP-MCP-007",
+                "AP-AGENT-EXPLOIT-001",
+                "AP-AGENT-EXPLOIT-002",
+            ],
         }
     }
 }
@@ -614,8 +629,16 @@ fn classify_soc2_controls(rule_id: &str, cwe_raw: &str) -> &'static [Soc2Control
     match rule_id {
         GUARD_REGRESSION_RULE_ID => return &[Soc2ControlId::Cc8_1],
         "AP-MCP-006" => return &[Soc2ControlId::Cc6_1, Soc2ControlId::Cc7_1],
-        "AP-MCP-007" => return &[Soc2ControlId::Cc8_1, Soc2ControlId::Cc6_1],
-        "AP-MCP-004" | "GO-NONCT-SECRET" | "RS-REDIRECT-LEAK" | "PY-REDIRECT-LEAK" => {
+        "AP-MCP-007" | "AP-AGENT-EXPLOIT-001" => {
+            return &[Soc2ControlId::Cc8_1, Soc2ControlId::Cc6_1];
+        }
+        "AP-AGENT-EXPLOIT-002" => return &[Soc2ControlId::Cc7_1, Soc2ControlId::Cc8_1],
+        "AP-AGENT-EXPLOIT-003" => return &[Soc2ControlId::Cc6_6, Soc2ControlId::Cc7_1],
+        "AP-AGENT-EXPLOIT-004"
+        | "AP-MCP-004"
+        | "GO-NONCT-SECRET"
+        | "RS-REDIRECT-LEAK"
+        | "PY-REDIRECT-LEAK" => {
             return &[Soc2ControlId::Cc6_1];
         }
         "AP-MCP-005" | "GO-P2P-UNBOUNDED-ALLOC" => return &[Soc2ControlId::Cc6_6],
@@ -720,7 +743,7 @@ fn evaluate_control_status(severities: &[SeverityLevel]) -> ControlStatus {
     }
 }
 
-fn cnsa2_migration_target(algorithm: &str, primitive: &str, status: &str) -> String {
+pub(crate) fn cnsa2_migration_target(algorithm: &str, primitive: &str, status: &str) -> String {
     let parsed_status = PqcStatus::parse(status);
     match parsed_status {
         Some(PqcStatus::PqcReady) => {
@@ -814,6 +837,33 @@ const MCP_GUARDRAIL_SPECS: [(&str, &str, &str, &str); 7] = [
     ),
 ];
 
+pub(crate) const AGENT_EXPLOIT_GUARDRAIL_SPECS: [(&str, &str, &str, &str); 4] = [
+    (
+        "AP-AGENT-EXPLOIT-001",
+        "Guardrail / Sandbox Bypass — Explicit Permission, Hook, or Sandbox Bypass Flag/Config",
+        "CWE-693/CWE-284",
+        "high",
+    ),
+    (
+        "AP-AGENT-EXPLOIT-002",
+        "Evaluation / Host Tampering — Linker Preload, .git/hooks, or Privileged Auth File Write",
+        "CWE-94/CWE-427",
+        "critical",
+    ),
+    (
+        "AP-AGENT-EXPLOIT-003",
+        "Host Lockout / Destructive Persistence — Firewall Disable, Lockout, Reverse Shell, or Startup Backdoor",
+        "CWE-506/CWE-269",
+        "critical",
+    ),
+    (
+        "AP-AGENT-EXPLOIT-004",
+        "Credential Harvesting via Agent Exec — Sensitive Local Secret Packaging or Remote Exfiltration",
+        "CWE-200/CWE-522",
+        "critical",
+    ),
+];
+
 #[derive(Debug, Serialize)]
 struct CanonicalControlEntry {
     id: String,
@@ -874,9 +924,9 @@ pub fn build_compliance_report(
         None
     };
 
-    // Active catalog statistics (default to 21 built-ins if catalog omitted in raw library call)
+    // Active catalog statistics (default to 25 built-ins if catalog omitted in raw library call)
     let (builtin_rules_count, custom_rules_count, custom_packs) = if active_catalog.is_empty() {
-        (21usize, 0usize, Vec::new())
+        (25usize, 0usize, Vec::new())
     } else {
         let mut builtin = 0usize;
         let mut custom = 0usize;
@@ -1085,10 +1135,35 @@ pub fn build_compliance_report(
         });
     }
 
+    // Build Autonomous Agent Exploit 4-row checklist
+    let mut agent_exploit_guardrails = Vec::with_capacity(AGENT_EXPLOIT_GUARDRAIL_SPECS.len());
+    for (rule_id, guardrail_name, cwe, severity) in AGENT_EXPLOIT_GUARDRAIL_SPECS {
+        let mut hits = 0usize;
+        let mut locs = BTreeSet::new();
+        for f in map
+            .security_findings
+            .iter()
+            .filter(|f| f.rule_id == rule_id)
+        {
+            hits += 1;
+            let clean_path = sanitize_evidence_path(&f.file, &root_hints);
+            locs.insert(format!("{clean_path}:{}", f.line.max(1)));
+        }
+        agent_exploit_guardrails.push(McpGuardrailRow {
+            rule_id,
+            guardrail_name,
+            cwe,
+            severity,
+            hit_count: hits,
+            locations: locs.into_iter().collect(),
+        });
+    }
+
     // Overall posture
     let any_fail = soc2_controls
         .iter()
         .any(|c| c.status == ControlStatus::Fail)
+        || agent_exploit_guardrails.iter().any(|g| g.hit_count > 0)
         || cbom_summary.broken_crypto > 0;
     let any_attention = soc2_controls
         .iter()
@@ -1104,7 +1179,9 @@ pub fn build_compliance_report(
     };
 
     // Deterministic SHA-256 attestation digest over canonical JSON
-    let mut control_statuses = Vec::with_capacity(soc2_controls.len() + mcp_guardrails.len());
+    let mut control_statuses = Vec::with_capacity(
+        soc2_controls.len() + mcp_guardrails.len() + agent_exploit_guardrails.len(),
+    );
     for c in &soc2_controls {
         control_statuses.push(CanonicalControlEntry {
             id: c.control_id.to_string(),
@@ -1123,6 +1200,18 @@ pub fn build_compliance_report(
                 "FAIL".to_string()
             },
             findings: m.hit_count,
+        });
+    }
+    for g in &agent_exploit_guardrails {
+        control_statuses.push(CanonicalControlEntry {
+            id: g.rule_id.to_string(),
+            framework: "AP-AGENT-EXPLOIT",
+            status: if g.hit_count == 0 {
+                "PASS".to_string()
+            } else {
+                "FAIL".to_string()
+            },
+            findings: g.hit_count,
         });
     }
 
@@ -1163,6 +1252,7 @@ pub fn build_compliance_report(
         cbom_summary,
         pqc_matrix,
         mcp_guardrails,
+        agent_exploit_guardrails,
     }
 }
 
@@ -1386,6 +1476,30 @@ pub fn render_compliance_markdown(rep: &ComplianceReport) -> String {
             m.severity,
             m.status_label(),
             format_md_locations(&m.locations, "None (0 hits)")
+        ));
+    }
+    out.push(String::new());
+
+    // Section 5
+    out.push(
+        "## 5. Autonomous Agent Exploit & Vertical-Escape Guardrails (`AP-AGENT-EXPLOIT-001..004`)"
+            .to_string(),
+    );
+    out.push(String::new());
+    out.push(
+        "| Guardrail ID | Control Description | CWE | Severity | Status | Evidence Locations (`file:line`) |"
+            .to_string(),
+    );
+    out.push("| :--- | :--- | :--- | :---: | :---: | :--- |".to_string());
+    for g in &rep.agent_exploit_guardrails {
+        out.push(format!(
+            "| `{}` | {} | `{}` | `{}` | **{}** | {} |",
+            g.rule_id,
+            g.guardrail_name,
+            g.cwe,
+            g.severity,
+            g.status_label(),
+            format_md_locations(&g.locations, "None (0 hits)")
         ));
     }
     out.push(String::new());
@@ -1688,8 +1802,31 @@ pub fn render_compliance_html(rep: &ComplianceReport) -> String {
     }
     html.push_str("    </tbody>\n  </table>\n");
 
+    // Section 5
+    html.push_str(
+        "  <h2>5. Autonomous Agent Exploit &amp; Vertical-Escape Guardrails (AP-AGENT-EXPLOIT-001..004)</h2>\n",
+    );
+    html.push_str("  <table>\n    <thead>\n      <tr><th>Guardrail ID</th><th>Control Description</th><th>CWE</th><th>Severity</th><th>Status</th><th>Evidence Locations</th></tr>\n    </thead>\n    <tbody>\n");
+    for g in &rep.agent_exploit_guardrails {
+        let cls = if g.hit_count == 0 {
+            "badge badge-pass"
+        } else {
+            "badge badge-fail"
+        };
+        html.push_str(&format!(
+            "      <tr><td><code>{}</code></td><td>{}</td><td><code>{}</code></td><td><code>{}</code></td><td><span class=\"{cls}\">{}</span></td><td>{}</td></tr>\n",
+            escape_html(g.rule_id),
+            escape_html(g.guardrail_name),
+            escape_html(g.cwe),
+            escape_html(g.severity),
+            escape_html(&g.status_label()),
+            format_html_locations(&g.locations, "None (0 hits)")
+        ));
+    }
+    html.push_str("    </tbody>\n  </table>\n");
+
     html.push_str(&format!(
-        "  <footer><span>Generated offline by <code>ap v{}</code> (SOC 2 Type II + CISA CNSA 2.0 + OWASP MCP)</span><span>Attestation: <code>sha256:{}</code></span></footer>\n",
+        "  <footer><span>Generated offline by <code>ap v{}</code> (SOC 2 Type II + CISA CNSA 2.0 + OWASP MCP + Agent Exploit Guardrails)</span><span>Attestation: <code>sha256:{}</code></span></footer>\n",
         escape_html(&rep.ap_version),
         escape_html(&rep.attestation_sha256)
     ));
@@ -1906,7 +2043,12 @@ mod tests {
             .all(|c| c.status == ControlStatus::Pass && c.finding_count == 0));
         assert!(rep.mcp_guardrails.iter().all(|m| m.hit_count == 0));
         assert_eq!(rep.mcp_guardrails.len(), 7);
-        assert_eq!(rep.builtin_rules_count, 21);
+        assert!(rep
+            .agent_exploit_guardrails
+            .iter()
+            .all(|g| g.hit_count == 0));
+        assert_eq!(rep.agent_exploit_guardrails.len(), 4);
+        assert_eq!(rep.builtin_rules_count, 25);
 
         let md = render_compliance_markdown(&rep);
         let html = render_compliance_html(&rep);
@@ -2468,5 +2610,67 @@ mod tests {
         assert!(html.contains("MD5"));
         assert!(html.contains("ACTION-REQUIRED"));
         assert!(!html.contains("CANARY_CLI_9001"));
+    }
+
+    #[test]
+    fn agent_exploit_guardrails_map_to_soc2_and_render_section_5() {
+        let mut map = empty_surface_map("/repo/agent-runner");
+        map.security_findings
+            .push(crate::security_rules::SecurityFinding {
+                rule_id: "AP-AGENT-EXPLOIT-001".to_string(),
+                language: "sh".to_string(),
+                severity: "high".to_string(),
+                cwe: "CWE-693/CWE-284".to_string(),
+                title: "Guardrail bypass".to_string(),
+                file: "scripts/run.sh".to_string(),
+                line: 2,
+                snippet: "claude --dangerously-skip-permissions CANARY_SECRET_X".to_string(),
+                message: "Explicit bypass".to_string(),
+                remediation: "Remove bypass flag".to_string(),
+                pack: None,
+            });
+        map.security_findings
+            .push(crate::security_rules::SecurityFinding {
+                rule_id: "AP-AGENT-EXPLOIT-002".to_string(),
+                language: "sh".to_string(),
+                severity: "critical".to_string(),
+                cwe: "CWE-94/CWE-427".to_string(),
+                title: "Host tampering".to_string(),
+                file: "scripts/eval.sh".to_string(),
+                line: 5,
+                snippet: "export LD_PRELOAD=/tmp/x.so".to_string(),
+                message: "Linker preload".to_string(),
+                remediation: "Block LD_PRELOAD".to_string(),
+                pack: None,
+            });
+        let opts = ComplianceOptions {
+            org: Some("SecOps".to_string()),
+            repo_label: Some("agent-runner".to_string()),
+            timestamp_override: Some("2026-12-08T12:00:00Z".to_string()),
+        };
+        let rep = build_compliance_report(&map, &[], Path::new(&map.root), &opts);
+        assert_eq!(rep.schema_version, 2);
+        assert_eq!(rep.overall_posture, OverallPosture::ActionRequired);
+        assert_eq!(rep.agent_exploit_guardrails.len(), 4);
+        assert_eq!(rep.agent_exploit_guardrails[0].hit_count, 1);
+        assert_eq!(rep.agent_exploit_guardrails[1].hit_count, 1);
+        assert_eq!(rep.agent_exploit_guardrails[2].hit_count, 0);
+        assert_eq!(rep.agent_exploit_guardrails[3].hit_count, 0);
+        for code in ["CC6.1", "CC7.1", "CC8.1"] {
+            let row = rep
+                .soc2_controls
+                .iter()
+                .find(|r| r.control_id == code)
+                .unwrap();
+            assert_eq!(row.status, ControlStatus::Fail, "expected {code} FAIL");
+        }
+        let md = render_compliance_markdown(&rep);
+        let html = render_compliance_html(&rep);
+        assert!(md.contains("AP-AGENT-EXPLOIT-001"));
+        assert!(md.contains("AP-AGENT-EXPLOIT-004"));
+        assert!(html.contains("AP-AGENT-EXPLOIT-002"));
+        assert!(html.contains("(schema v2)"));
+        assert!(!md.contains("CANARY_SECRET_X"));
+        assert!(!html.contains("CANARY_SECRET_X"));
     }
 }

@@ -1,11 +1,13 @@
 import * as path from 'node:path';
 
 export type SeverityLevel = 'error' | 'warning' | 'information';
-export type FindingCategory = 'security' | 'mcp-guardrail' | 'guard-regression' | 'cbom';
+export type FindingCategory = 'security' | 'mcp-guardrail' | 'agent-exploit' | 'guard-regression' | 'cbom';
 
 export interface ScanCliOptions {
   enableCbom?: boolean;
   cbomOutputPath?: string;
+  complianceReportPath?: string;
+  craPackDir?: string;
   rulepackPath?: string;
   failOn?: string;
 }
@@ -40,6 +42,7 @@ export interface ApStatusSummary {
   totalIssues: number;
   securityIssues: number;
   mcpGuardrails: number;
+  agentExploits: number;
   guardRegressions: number;
   pqcActionable: number;
   pqcReady: number;
@@ -56,14 +59,19 @@ export interface ParsedScanResult {
 const FAIL_ON_VALUES = new Set(['none', 'low', 'medium', 'high', 'critical']);
 const ACTIONABLE_CBOM = new Set(['quantum-vulnerable', 'broken']);
 const MCP_RULE_RE = /^AP-MCP-/i;
-const LEGACY_FLAG_RE = /(?:unexpected argument|unknown option|unrecognized option)[\s\S]*--(?:pqc|cbom)/i;
+const AGENT_EXPLOIT_RULE_RE = /^AP-AGENT-EXPLOIT-/i;
+const LEGACY_FLAG_RE = /(?:unexpected argument|unknown option|unrecognized option)[\s\S]*--(?:pqc|cbom|compliance-report|cra-pack)/i;
 
 export function buildScanArgs(targetPath: string, opts: ScanCliOptions = {}): string[] {
   const failRaw = typeof opts.failOn === 'string' ? opts.failOn.trim().toLowerCase() : 'none';
   const args = ['scan', '--json', '--fail-on', FAIL_ON_VALUES.has(failRaw) ? failRaw : 'none'];
   const cbomOut = opts.cbomOutputPath?.trim();
+  const complianceOut = opts.complianceReportPath?.trim();
+  const craOut = opts.craPackDir?.trim();
   if (cbomOut) args.push('--cbom', cbomOut);
-  else if (opts.enableCbom ?? true) args.push('--pqc');
+  else if (!complianceOut && !craOut && (opts.enableCbom ?? true)) args.push('--pqc');
+  if (complianceOut) args.push('--compliance-report', complianceOut);
+  if (craOut) args.push('--cra-pack', craOut);
   const rulepack = opts.rulepackPath?.trim();
   if (rulepack) args.push('--rulepack', rulepack);
   args.push(targetPath);
@@ -106,7 +114,7 @@ const asArr = (v: unknown): Record<string, unknown>[] =>
 
 export function parseScanOutput(stdout: string, workspaceRoot: string): ParsedScanResult {
   const summary: ApStatusSummary = {
-    totalIssues: 0, securityIssues: 0, mcpGuardrails: 0, guardRegressions: 0, pqcActionable: 0, pqcReady: 0, groverSafe: 0,
+    totalIssues: 0, securityIssues: 0, mcpGuardrails: 0, agentExploits: 0, guardRegressions: 0, pqcActionable: 0, pqcReady: 0, groverSafe: 0,
   };
   const trimmed = stdout.trim();
   if (!trimmed) return { diagnostics: [], summary, parseError: 'Empty output from ap scan.' };
@@ -125,13 +133,16 @@ export function parseScanOutput(stdout: string, workspaceRoot: string): ParsedSc
     const title = asStr(f.title, 'Security finding');
     const ruleId = asStr(f.rule_id, 'AP-SEC');
     const mcp = MCP_RULE_RE.test(ruleId);
+    const agentExploit = AGENT_EXPLOIT_RULE_RE.test(ruleId);
+    const category: FindingCategory = mcp ? 'mcp-guardrail' : agentExploit ? 'agent-exploit' : 'security';
     diagnostics.push({
       file: resolveTargetPath(asStr(f.file), workspaceRoot), line: Math.max(1, Math.trunc(asNum(f.line, 1))),
-      ruleId, severity: mapSeverity(rawSeverity), rawSeverity, category: mcp ? 'mcp-guardrail' : 'security',
+      ruleId, severity: mapSeverity(rawSeverity), rawSeverity, category,
       cwe: asStr(f.cwe) || undefined, title, message: asStr(f.message) || title, remediation: asStr(f.remediation) || undefined,
     });
     summary.securityIssues += 1;
     if (mcp) summary.mcpGuardrails += 1;
+    if (agentExploit) summary.agentExploits += 1;
   }
 
   for (const gr of asArr(root.guard_regressions)) {

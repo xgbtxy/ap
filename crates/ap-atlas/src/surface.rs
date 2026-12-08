@@ -1168,7 +1168,18 @@ pub(crate) fn is_scannable_text_ext(ext: &str, file_name: &str) -> bool {
     let low_name = file_name.to_ascii_lowercase();
     if matches!(
         low_name.as_str(),
-        "package.json" | "manifest.json" | "plugin.xml" | "androidmanifest.xml" | "config.json"
+        "package.json"
+            | "manifest.json"
+            | "plugin.xml"
+            | "androidmanifest.xml"
+            | "config.json"
+            | "mcp.json"
+            | ".mcp.json"
+            | "mcp_config.json"
+            | "hooks.json"
+            | "settings.json"
+            | "claude_desktop_config.json"
+            | "cline_mcp_settings.json"
     ) {
         return true;
     }
@@ -1202,10 +1213,14 @@ pub(crate) fn is_scannable_text_ext(ext: &str, file_name: &str) -> bool {
             | "rb"
             | "php"
             | "sh"
+            | "bash"
+            | "zsh"
             | "ps1"
+            | "psm1"
             | "yaml"
             | "yml"
             | "toml"
+            | "jsonc"
     )
 }
 

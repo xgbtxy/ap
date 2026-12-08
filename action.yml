@@ -1,5 +1,5 @@
 name: "ap Security Scanner"
-description: "Zero-token deterministic static security, Post-Quantum CBOM & SOC2/CNSA2.0 compliance scanner (19 CWE/MCP rules + Guard-Regression + CycloneDX 1.6 + SARIF 2.1.0) powered by ap."
+description: "Zero-token deterministic static security, Post-Quantum CBOM, SOC2/CNSA2.0 & EU CRA compliance scanner (25 CWE/MCP/Agent-Exploit rules + Guard-Regression + CycloneDX 1.6 + SARIF 2.1.0) powered by ap."
 author: "xgbtxy"
 branding:
   icon: "shield"
@@ -31,7 +31,11 @@ inputs:
     required: false
     default: ""
   compliance-report:
-    description: "Optional output file path for offline SOC 2 Type II + CISA CNSA 2.0 + OWASP MCP compliance evidence report (.html or .md; implicitly enables PQC discovery)."
+    description: "Optional output file path for offline SOC 2 Type II + CISA CNSA 2.0 + OWASP MCP + Agent-Exploit compliance evidence report (.html or .md; implicitly enables PQC discovery)."
+    required: false
+    default: ""
+  cra-pack:
+    description: "Optional output directory path for offline EU Cyber Resilience Act (CRA) evidence pack (CycloneDX 1.6 SBOM+CBOM, ENISA Art. 14 24h & 72h templates, MANIFEST.sha256; implicitly enables PQC discovery)."
     required: false
     default: ""
   org:
@@ -68,6 +72,9 @@ outputs:
   compliance_report:
     description: "Path to the generated compliance evidence report file (empty when compliance-report is not set)."
     value: ${{ steps.scan.outputs.compliance_report }}
+  cra_pack:
+    description: "Directory path of the generated offline EU CRA evidence pack (empty when cra-pack is not set)."
+    value: ${{ steps.scan.outputs.cra_pack }}
   pqc_actionable_count:
     description: "Number of actionable PQC findings (broken + quantum-vulnerable) recorded in the SARIF report."
     value: ${{ steps.scan.outputs.pqc_actionable_count }}
@@ -122,36 +129,85 @@ runs:
         INPUT_PQC: ${{ inputs.pqc }}
         INPUT_CBOM_FILE: ${{ inputs.cbom-file }}
         INPUT_COMPLIANCE_REPORT: ${{ inputs.compliance-report }}
+        INPUT_CRA_PACK: ${{ inputs.cra-pack }}
         INPUT_ORG: ${{ inputs.org }}
         INPUT_RULEPACK: ${{ inputs.rulepack }}
         INPUT_FAIL_ON: ${{ inputs.fail-on }}
       run: |
         set -euo pipefail
-        if [[ "${INPUT_SARIF_FILE}" == *$'\n'* ]] || [[ "${INPUT_SARIF_FILE}" == *$'\r'* ]] || [[ "${INPUT_SARIF_FILE}" == *".."* ]] || [[ ! "${INPUT_SARIF_FILE}" =~ ^[A-Za-z0-9._/-]+$ ]]; then
-          echo "::error::Invalid sarif-file path: must match ^[A-Za-z0-9._/-]+$ without '..' or newlines." >&2
-          exit 2
-        fi
+        validate_rel_or_abs_path() {
+          local label="$1"
+          local val="$2"
+          local allow_dash="${3:-false}"
+          local ws_only_pat='^[[:space:]]*$'
+          local dotdot_pat='(^|/)\.\.(/|$)'
+          local safe_pat='^[A-Za-z0-9._/+@ -]+$'
+          if [ "${allow_dash}" = "true" ] && [ "${val}" = "-" ]; then
+            return 0
+          fi
+          if [ -z "${val}" ] || [[ "${val}" =~ ${ws_only_pat} ]] || [[ "${val}" == -* ]] || [[ "${val}" == *$'\n'* ]] || [[ "${val}" == *$'\r'* ]] || [[ "${val}" =~ ${dotdot_pat} ]] || [[ ! "${val}" =~ ${safe_pat} ]]; then
+            echo "::error::Invalid ${label} path: must match ^[A-Za-z0-9._/+@ -]+$ without leading '-', '..' traversal, or newlines." >&2
+            exit 2
+          fi
+        }
+        canonicalize_out_path() {
+          local raw="$1"
+          if command -v realpath >/dev/null 2>&1; then
+            realpath -m -- "${raw}"
+          else
+            python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "${raw}"
+          fi
+        }
+        paths_overlap_or_collide() {
+          local a="$1"
+          local b="$2"
+          if [ "${a}" = "${b}" ] || [[ "${a}" == "${b}/"* ]] || [[ "${b}" == "${a}/"* ]]; then
+            return 0
+          fi
+          return 1
+        }
+
+        validate_rel_or_abs_path "sarif-file" "${INPUT_SARIF_FILE}" "false"
+        NORM_SARIF="$(canonicalize_out_path "${INPUT_SARIF_FILE}")"
+
+        NORM_CBOM=""
         if [ -n "${INPUT_CBOM_FILE}" ]; then
-          if [[ "${INPUT_CBOM_FILE}" == "-" ]] || [[ "${INPUT_CBOM_FILE}" == *$'\n'* ]] || [[ "${INPUT_CBOM_FILE}" == *$'\r'* ]] || [[ "${INPUT_CBOM_FILE}" == *".."* ]] || [[ ! "${INPUT_CBOM_FILE}" =~ ^[A-Za-z0-9._/-]+$ ]]; then
-            echo "::error::Invalid cbom-file path: must match ^[A-Za-z0-9._/-]+$ without '..' or newlines." >&2
-            exit 2
-          fi
-          if [ "${INPUT_CBOM_FILE}" = "${INPUT_SARIF_FILE}" ]; then
-            echo "::error::cbom-file and sarif-file must not point to the same path ('${INPUT_CBOM_FILE}')." >&2
+          validate_rel_or_abs_path "cbom-file" "${INPUT_CBOM_FILE}" "false"
+          NORM_CBOM="$(canonicalize_out_path "${INPUT_CBOM_FILE}")"
+          if paths_overlap_or_collide "${NORM_CBOM}" "${NORM_SARIF}"; then
+            echo "::error::cbom-file and sarif-file must not collide or overlap ('${INPUT_CBOM_FILE}' vs '${INPUT_SARIF_FILE}')." >&2
             exit 2
           fi
         fi
+
+        NORM_COMPLIANCE=""
         if [ -n "${INPUT_COMPLIANCE_REPORT}" ]; then
-          if [[ "${INPUT_COMPLIANCE_REPORT}" == "-" ]] || [[ "${INPUT_COMPLIANCE_REPORT}" == *$'\n'* ]] || [[ "${INPUT_COMPLIANCE_REPORT}" == *$'\r'* ]] || [[ "${INPUT_COMPLIANCE_REPORT}" == *".."* ]] || [[ ! "${INPUT_COMPLIANCE_REPORT}" =~ ^[A-Za-z0-9._/-]+$ ]]; then
-            echo "::error::Invalid compliance-report path: must match ^[A-Za-z0-9._/-]+$ without '..' or newlines." >&2
+          validate_rel_or_abs_path "compliance-report" "${INPUT_COMPLIANCE_REPORT}" "false"
+          NORM_COMPLIANCE="$(canonicalize_out_path "${INPUT_COMPLIANCE_REPORT}")"
+          if paths_overlap_or_collide "${NORM_COMPLIANCE}" "${NORM_SARIF}"; then
+            echo "::error::compliance-report and sarif-file must not collide or overlap ('${INPUT_COMPLIANCE_REPORT}' vs '${INPUT_SARIF_FILE}')." >&2
             exit 2
           fi
-          if [ "${INPUT_COMPLIANCE_REPORT}" = "${INPUT_SARIF_FILE}" ]; then
-            echo "::error::compliance-report and sarif-file must not point to the same path ('${INPUT_COMPLIANCE_REPORT}')." >&2
+          if [ -n "${NORM_CBOM}" ] && paths_overlap_or_collide "${NORM_COMPLIANCE}" "${NORM_CBOM}"; then
+            echo "::error::compliance-report and cbom-file must not collide or overlap ('${INPUT_COMPLIANCE_REPORT}' vs '${INPUT_CBOM_FILE}')." >&2
             exit 2
           fi
-          if [ -n "${INPUT_CBOM_FILE}" ] && [ "${INPUT_COMPLIANCE_REPORT}" = "${INPUT_CBOM_FILE}" ]; then
-            echo "::error::compliance-report and cbom-file must not point to the same path ('${INPUT_COMPLIANCE_REPORT}')." >&2
+        fi
+
+        NORM_CWD="$(canonicalize_out_path ".")"
+        NORM_SCAN_TARGET="$(canonicalize_out_path "${INPUT_PATH}")"
+        NORM_CRA=""
+        if [ -n "${INPUT_CRA_PACK}" ]; then
+          validate_rel_or_abs_path "cra-pack directory" "${INPUT_CRA_PACK}" "false"
+          NORM_CRA="$(canonicalize_out_path "${INPUT_CRA_PACK}")"
+          if [ "${NORM_CRA}" = "${NORM_CWD}" ] || [ "${NORM_CRA}" = "${NORM_SCAN_TARGET}" ] || { [ -n "${GITHUB_WORKSPACE:-}" ] && [ "${NORM_CRA}" = "$(canonicalize_out_path "${GITHUB_WORKSPACE}")" ]; }; then
+            echo "::error::cra-pack directory ('${INPUT_CRA_PACK}') must be a dedicated subdirectory, not the workspace or scan root." >&2
+            exit 2
+          fi
+          if paths_overlap_or_collide "${NORM_CRA}" "${NORM_SARIF}" \
+            || { [ -n "${NORM_CBOM}" ] && paths_overlap_or_collide "${NORM_CRA}" "${NORM_CBOM}"; } \
+            || { [ -n "${NORM_COMPLIANCE}" ] && paths_overlap_or_collide "${NORM_CRA}" "${NORM_COMPLIANCE}"; }; then
+            echo "::error::cra-pack directory ('${INPUT_CRA_PACK}') must not collide with or contain sarif-file, cbom-file, or compliance-report." >&2
             exit 2
           fi
         fi
@@ -174,6 +230,9 @@ runs:
         if [ -n "${INPUT_COMPLIANCE_REPORT}" ]; then
           ARGS+=("--compliance-report" "${INPUT_COMPLIANCE_REPORT}")
         fi
+        if [ -n "${INPUT_CRA_PACK}" ]; then
+          ARGS+=("--cra-pack" "${INPUT_CRA_PACK}")
+        fi
         if [ -n "${INPUT_ORG}" ]; then
           ARGS+=("--org" "${INPUT_ORG}")
         fi
@@ -184,16 +243,20 @@ runs:
         ap "${ARGS[@]}"
         SCAN_RC=$?
         set -e
-        if [ ! -f "${INPUT_SARIF_FILE}" ]; then
+        if [ ! -f "${NORM_SARIF}" ]; then
           echo "::error::ap scan failed before producing SARIF output (exit=${SCAN_RC})" >&2
           exit "${SCAN_RC}"
         fi
-        if [ -n "${INPUT_CBOM_FILE}" ] && [ ! -f "${INPUT_CBOM_FILE}" ]; then
+        if [ -n "${NORM_CBOM}" ] && [ ! -f "${NORM_CBOM}" ]; then
           echo "::error::ap scan failed before producing CBOM output (exit=${SCAN_RC})" >&2
           exit "${SCAN_RC}"
         fi
-        if [ -n "${INPUT_COMPLIANCE_REPORT}" ] && [ ! -f "${INPUT_COMPLIANCE_REPORT}" ]; then
+        if [ -n "${NORM_COMPLIANCE}" ] && [ ! -f "${NORM_COMPLIANCE}" ]; then
           echo "::error::ap scan failed before producing compliance report output (exit=${SCAN_RC})" >&2
+          exit "${SCAN_RC}"
+        fi
+        if [ -n "${NORM_CRA}" ] && [ ! -f "${NORM_CRA}/MANIFEST.sha256" ]; then
+          echo "::error::ap scan failed before producing EU CRA evidence pack output (exit=${SCAN_RC})" >&2
           exit "${SCAN_RC}"
         fi
         read -r COUNT PQC_COUNT < <(python3 -c 'import json, sys; r = json.load(open(sys.argv[1], encoding="utf-8")).get("runs", [{}])[0].get("results", []); print(len(r), sum(1 for x in r if str(x.get("ruleId", "")).startswith("PQC-")))' "${INPUT_SARIF_FILE}") || true
@@ -203,6 +266,7 @@ runs:
         echo "sarif_file=${INPUT_SARIF_FILE}" >> "${GITHUB_OUTPUT}"
         echo "cbom_file=${INPUT_CBOM_FILE}" >> "${GITHUB_OUTPUT}"
         echo "compliance_report=${INPUT_COMPLIANCE_REPORT}" >> "${GITHUB_OUTPUT}"
+        echo "cra_pack=${INPUT_CRA_PACK}" >> "${GITHUB_OUTPUT}"
         echo "pqc_actionable_count=${PQC_COUNT}" >> "${GITHUB_OUTPUT}"
         echo "AP_SCAN_EXIT_CODE=${SCAN_RC}" >> "${GITHUB_ENV}"
 

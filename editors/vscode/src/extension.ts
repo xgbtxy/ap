@@ -20,7 +20,7 @@ const EXEC_TIMEOUT_MS = 30_000;
 const EXEC_MAX_BUFFER = 16 * 1024 * 1024;
 const SAVE_DEBOUNCE_MS = 400;
 const EMPTY_SUMMARY: ApStatusSummary = {
-  totalIssues: 0, securityIssues: 0, mcpGuardrails: 0, guardRegressions: 0, pqcActionable: 0, pqcReady: 0, groverSafe: 0,
+  totalIssues: 0, securityIssues: 0, mcpGuardrails: 0, agentExploits: 0, guardRegressions: 0, pqcActionable: 0, pqcReady: 0, groverSafe: 0,
 };
 
 interface ExecResult {
@@ -109,7 +109,7 @@ function toVscodeDiagnostic(item: ApDiagnosticItem): vscode.Diagnostic {
 function formatTooltip(summary: ApStatusSummary): string {
   const lines = [
     'ap Security & PQC CBOM Scanner',
-    `Security: ${summary.securityIssues} (MCP guardrails: ${summary.mcpGuardrails}) · Guard regressions: ${summary.guardRegressions} · PQC actionable: ${summary.pqcActionable}`,
+    `Security: ${summary.securityIssues} (MCP: ${summary.mcpGuardrails}, Agent-Exploit: ${summary.agentExploits}) · Guard regressions: ${summary.guardRegressions} · PQC actionable: ${summary.pqcActionable}`,
   ];
   if (summary.cbom) {
     const pct = summary.cbom.readinessScorePct !== undefined ? ` (${summary.cbom.readinessScorePct}%)` : '';
@@ -154,6 +154,8 @@ function createCodeActionProvider(): vscode.CodeActionProvider {
       };
       return [
         mk('ap: Export CycloneDX 1.6 CBOM', 'ap.exportCbom'),
+        mk('ap: Export Compliance Evidence Report (HTML)', 'ap.exportComplianceReport'),
+        mk('ap: Export EU CRA Offline Evidence Pack', 'ap.exportCraPack'),
         mk('ap: Configure Pro Rulepack (xgbtxy.github.io/ap)', 'ap.openProRulepack'),
       ];
     },
@@ -173,16 +175,21 @@ export function activate(context: vscode.ExtensionContext): void {
     workspaceRoot: string,
     singleFileUri?: vscode.Uri,
     cbomOutputPath?: string,
+    complianceReportPath?: string,
+    craPackDir?: string,
   ): Promise<boolean> {
     const generation = ++scanGeneration;
     const cfg = readConfig();
     statusBar.text = formatStatusBarText(EMPTY_SUMMARY, true);
 
+    const hasExportTarget = Boolean(cbomOutputPath || complianceReportPath || craPackDir);
     const cliOpts: ScanCliOptions = {
       enableCbom: cfg.enableCbom,
       cbomOutputPath,
+      complianceReportPath,
+      craPackDir,
       rulepackPath: cfg.rulepackPath || undefined,
-      failOn: singleFileUri || cbomOutputPath ? 'none' : cfg.failOn,
+      failOn: singleFileUri || hasExportTarget ? 'none' : cfg.failOn,
     };
 
     let res = await runApBinary(cfg.binaryPath, buildScanArgs(targetPath, cliOpts), workspaceRoot);
@@ -194,15 +201,21 @@ export function activate(context: vscode.ExtensionContext): void {
     }
 
     if (!res.stdout.trim() && isUnsupportedPqcFlagError(res.stderr)) {
-      if (cbomOutputPath) {
-        statusBar.text = '$(warning) ap: Upgrade for CBOM';
+      if (hasExportTarget) {
+        statusBar.text = '$(warning) ap: Upgrade CLI';
         void hintUpgrade();
         return false;
       }
       void hintUpgrade();
       res = await runApBinary(
         cfg.binaryPath,
-        buildScanArgs(targetPath, { ...cliOpts, enableCbom: false, cbomOutputPath: undefined }),
+        buildScanArgs(targetPath, {
+          ...cliOpts,
+          enableCbom: false,
+          cbomOutputPath: undefined,
+          complianceReportPath: undefined,
+          craPackDir: undefined,
+        }),
         workspaceRoot,
       );
       if (generation !== scanGeneration) return false;
@@ -268,6 +281,34 @@ export function activate(context: vscode.ExtensionContext): void {
           await vscode.window.showTextDocument(doc, { preview: false });
         } catch {
           void vscode.window.showErrorMessage('ap did not write the CBOM file; upgrade to ap v2.112.0+.');
+        }
+      }
+    }),
+    vscode.commands.registerCommand('ap.exportComplianceReport', async () => {
+      const root = getWorkspaceRoot(vscode.window.activeTextEditor?.document.uri);
+      if (!root) { void vscode.window.showInformationMessage('Open a workspace folder before exporting a compliance report.'); return; }
+      const reportPath = path.join(root, 'ap-compliance-evidence.html');
+      if (await executeScan(root, root, undefined, undefined, reportPath)) {
+        try {
+          const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(reportPath));
+          await vscode.window.showTextDocument(doc, { preview: false });
+        } catch {
+          void vscode.window.showErrorMessage('ap did not write the compliance report; upgrade to ap v2.113.0+.');
+        }
+      }
+    }),
+    vscode.commands.registerCommand('ap.exportCraPack', async () => {
+      const root = getWorkspaceRoot(vscode.window.activeTextEditor?.document.uri);
+      if (!root) { void vscode.window.showInformationMessage('Open a workspace folder before exporting an EU CRA evidence pack.'); return; }
+      const packDir = path.join(root, 'ap-cra-pack');
+      if (await executeScan(root, root, undefined, undefined, undefined, packDir)) {
+        try {
+          const manifestPath = path.join(packDir, 'MANIFEST.sha256');
+          const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(manifestPath));
+          await vscode.window.showTextDocument(doc, { preview: false });
+          void vscode.window.showInformationMessage(`EU CRA offline evidence pack written to ${packDir}`);
+        } catch {
+          void vscode.window.showErrorMessage('ap did not write the EU CRA evidence pack; upgrade to ap v2.114.0+.');
         }
       }
     }),

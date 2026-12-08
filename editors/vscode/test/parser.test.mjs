@@ -319,3 +319,41 @@ test('resolveTargetPath handles UNC, empty, and dot-prefixed Windows paths', () 
   assert.equal(resolveTargetPath('.\\src\\a.ts', root), path.resolve(root, 'src', 'a.ts'));
   assert.equal(resolveTargetPath('\\\\srv\\share\\a.ts', root), path.normalize('\\\\srv\\share\\a.ts'));
 });
+
+test('supports --compliance-report, --cra-pack, and AP-AGENT-EXPLOIT-001..004 diagnostics', () => {
+  assert.deepEqual(
+    buildScanArgs('/repo', { complianceReportPath: '/repo/compliance.html', craPackDir: '/repo/cra-pack' }),
+    ['scan', '--json', '--fail-on', 'none', '--compliance-report', '/repo/compliance.html', '--cra-pack', '/repo/cra-pack', '/repo'],
+  );
+  assert.equal(isUnsupportedPqcFlagError("error: unexpected argument '--cra-pack' found"), true);
+  assert.equal(isUnsupportedPqcFlagError("error: unexpected argument '--compliance-report' found"), true);
+
+  const payload = JSON.stringify({
+    security_findings: [
+      {
+        rule_id: 'AP-AGENT-EXPLOIT-001',
+        file: 'scripts/run.sh',
+        line: 3,
+        severity: 'high',
+        cwe: 'CWE-693/CWE-284',
+        title: 'Guardrail bypass',
+        message: 'Explicit bypass flag',
+      },
+      {
+        rule_id: 'AP-AGENT-EXPLOIT-002',
+        file: 'scripts/eval.sh',
+        line: 8,
+        severity: 'critical',
+        cwe: 'CWE-94/CWE-427',
+        title: 'Host tampering',
+        message: 'LD_PRELOAD injection',
+      },
+    ],
+  });
+  const res = parseScanOutput(payload, '/ws');
+  assert.equal(res.parseError, undefined);
+  assert.equal(res.summary.securityIssues, 2);
+  assert.equal(res.summary.agentExploits, 2);
+  assert.equal(res.summary.mcpGuardrails, 0);
+  assert.ok(res.diagnostics.every((d) => d.category === 'agent-exploit' && d.severity === 'error'));
+});
