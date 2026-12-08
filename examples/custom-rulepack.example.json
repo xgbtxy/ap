@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "pack_name": "custom-org-baseline",
+  "rules": [
+    {
+      "id": "ORG-PY-UNSAFE-YAML",
+      "languages": ["python"],
+      "severity": "high",
+      "cwe": "CWE-502",
+      "title": "Unsafe PyYAML deserialization without SafeLoader",
+      "remediation": "Replace `yaml.load(...)` with `yaml.safe_load(...)` or explicitly pass `Loader=yaml.SafeLoader`.",
+      "pattern": "\\byaml\\.load\\s*\\(",
+      "require_absent": "\\bSafeLoader\\b",
+      "exclude_paths": ["tests/*", "scripts/dev/*"]
+    },
+    {
+      "id": "ORG-TS-DANGEROUS-HTML",
+      "languages": ["typescript", "javascript"],
+      "severity": "medium",
+      "cwe": "CWE-79",
+      "title": "Unescaped innerHTML or dangerouslySetInnerHTML assignment",
+      "remediation": "Sanitize untrusted markup with DOMPurify.sanitize(...) before rendering HTML.",
+      "pattern": "\\bdangerouslySetInnerHTML\\b|\\.innerHTML\\s*=",
+      "require_absent": "\\bDOMPurify\\.sanitize\\s*\\(",
+      "exclude_paths": ["*.stories.tsx", "tests/*"]
+    }
+  ]
+}
