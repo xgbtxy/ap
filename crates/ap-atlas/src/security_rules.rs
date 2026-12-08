@@ -1,0 +1,3035 @@
+use crate::surface::{
+    collect_c_cpp_comment_and_string_ranges, collect_rust_comment_string_and_test_ranges,
+    ExcludeMatcher,
+};
+use crate::surface_diff::is_test_rel_path;
+use regex::{Regex, RegexBuilder};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::Read;
+use std::path::Path;
+use std::sync::OnceLock;
+use tree_sitter::{Node, Parser};
+
+pub const MAX_SCANNABLE_FILE_BYTES: u64 = 2 * 1024 * 1024;
+pub const RULEPACK_REGEX_SIZE_LIMIT: usize = 1 << 20;
+pub const MAX_RULEPACK_RULES: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SeverityLevel {
+    Low = 1,
+    Medium = 2,
+    High = 3,
+    Critical = 4,
+}
+
+impl SeverityLevel {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "critical" => Some(Self::Critical),
+            "high" => Some(Self::High),
+            "medium" => Some(Self::Medium),
+            "low" => Some(Self::Low),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Critical => "critical",
+            Self::High => "high",
+            Self::Medium => "medium",
+            Self::Low => "low",
+        }
+    }
+
+    pub fn sarif_level(self) -> &'static str {
+        match self {
+            Self::Critical | Self::High => "error",
+            Self::Medium => "warning",
+            Self::Low => "note",
+        }
+    }
+
+    pub fn security_severity_score(self) -> &'static str {
+        match self {
+            Self::Critical => "9.5",
+            Self::High => "8.0",
+            Self::Medium => "5.5",
+            Self::Low => "3.0",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailOnThreshold {
+    None,
+    Level(SeverityLevel),
+}
+
+impl FailOnThreshold {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let low = raw.trim().to_ascii_lowercase();
+        if low.is_empty() || low == "none" {
+            return Ok(Self::None);
+        }
+        SeverityLevel::parse(&low)
+            .map(Self::Level)
+            .ok_or_else(|| {
+                format!(
+                    "invalid --fail-on `{raw}` (expected `critical`, `high`, `medium`, `low`, or `none`)"
+                )
+            })
+    }
+
+    pub fn triggers_on(self, sev_str: &str) -> bool {
+        match (self, SeverityLevel::parse(sev_str)) {
+            (Self::None, _) => false,
+            (Self::Level(min_lvl), Some(item_lvl)) => item_lvl >= min_lvl,
+            (Self::Level(_), None) => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RuleMetadata {
+    pub id: String,
+    pub languages: Vec<String>,
+    pub severity: String,
+    pub cwe: String,
+    pub title: String,
+    pub remediation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SecurityFinding {
+    pub rule_id: String,
+    pub language: String,
+    pub severity: String,
+    pub cwe: String,
+    pub title: String,
+    pub file: String,
+    pub line: usize,
+    pub snippet: String,
+    pub message: String,
+    pub remediation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RawRulePack {
+    schema_version: u32,
+    pack_name: String,
+    rules: Vec<RawCustomRule>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RawCustomRule {
+    id: String,
+    languages: Vec<String>,
+    severity: String,
+    cwe: String,
+    title: String,
+    remediation: String,
+    pattern: String,
+    #[serde(default)]
+    require_absent: Option<String>,
+    #[serde(default)]
+    exclude_paths: Vec<String>,
+}
+
+struct CompiledCustomRule {
+    meta: RuleMetadata,
+    norm_langs: HashSet<String>,
+    match_all_langs: bool,
+    pattern: Regex,
+    require_absent: Option<Regex>,
+    exclude_matcher: ExcludeMatcher,
+}
+
+#[derive(Default)]
+pub struct SecurityRuleEngine {
+    pub include_builtin: bool,
+    custom_rules: Vec<CompiledCustomRule>,
+}
+
+struct BuiltinSpec {
+    id: &'static str,
+    lang: &'static str,
+    severity: &'static str,
+    cwe: &'static str,
+    title: &'static str,
+    remediation: &'static str,
+}
+
+const BUILTIN_RULES: &[BuiltinSpec] = &[
+    BuiltinSpec {
+        id: "C-INT-TRUNC",
+        lang: "c",
+        severity: "high",
+        cwe: "CWE-190/CWE-197",
+        title: "Integer narrowing truncation or unsigned subtraction underflow into sink",
+        remediation: "Validate upper bounds before narrowing casts and verify minuend >= subtrahend before unsigned subtraction.",
+    },
+    BuiltinSpec {
+        id: "C-PREFIX-CMP",
+        lang: "c",
+        severity: "high",
+        cwe: "CWE-185",
+        title: "Prefix string/memory comparison using single-operand length without boundary check",
+        remediation: "Verify equal lengths or explicit trailing NUL/delimiter boundary before accepting strncmp/memcmp matches.",
+    },
+    BuiltinSpec {
+        id: "C-AEAD-RESIDUAL",
+        lang: "c",
+        severity: "high",
+        cwe: "CWE-347/CWE-226",
+        title: "AEAD decryption failure path omits plaintext buffer zeroization",
+        remediation: "Zeroize output plaintext buffer with explicit_bzero, OPENSSL_cleanse, or sodium_memzero before returning on authentication failure.",
+    },
+    BuiltinSpec {
+        id: "C-UNBOUNDED-COPY",
+        lang: "c",
+        severity: "high",
+        cwe: "CWE-120",
+        title: "Unbounded C buffer copy or unvalidated UI display buffer write",
+        remediation: "Replace strcpy/strcat/sprintf/gets with bounded copies and validate printable ASCII and NUL boundaries before rendering.",
+    },
+    BuiltinSpec {
+        id: "RS-CAST-TRUNC",
+        lang: "rust",
+        severity: "high",
+        cwe: "CWE-197/CWE-681",
+        title: "Silent narrowing `as` cast on length, protocol, or financial expression",
+        remediation: "Replace narrowing `as u8/u16/u32/i16/i32` casts with `TryFrom`/`try_into()` or enforce explicit upper bounds.",
+    },
+    BuiltinSpec {
+        id: "RS-FFI-PANIC",
+        lang: "rust",
+        severity: "high",
+        cwe: "CWE-248/CWE-129",
+        title: "Non-test panic surface across FFI/input boundary via unreachable!() or unguarded [0] indexing",
+        remediation: "Return structured `Result::Err` instead of panicking across FFI/input boundaries, and use `.first()`/`.get(0)` or `.is_empty()` guards.",
+    },
+    BuiltinSpec {
+        id: "RS-REDIRECT-LEAK",
+        lang: "rust",
+        severity: "high",
+        cwe: "CWE-522/CWE-601",
+        title: "Rust HTTP client follows redirects while sending credentials without cross-origin stripping",
+        remediation: "Set `redirect::Policy::none()` or enforce same-origin host checks and strip Authorization/Cookie headers on redirect.",
+    },
+    BuiltinSpec {
+        id: "GO-UINT64-SIGNWRAP",
+        lang: "go",
+        severity: "high",
+        cwe: "CWE-195/CWE-681",
+        title: "Unchecked uint64-to-signed or narrowing integer conversion on protocol/budget value",
+        remediation: "Check against `math.MaxInt64`/`math.MaxUint32` (and >= 0 where needed) before casting.",
+    },
+    BuiltinSpec {
+        id: "GO-GRPC-NIL-DEREF",
+        lang: "go",
+        severity: "high",
+        cwe: "CWE-476",
+        title: "gRPC/Protobuf sub-message pointer dereference without nil guard",
+        remediation: "Guard protobuf sub-message pointers with explicit `== nil` checks or nil-safe `Get*()` chains.",
+    },
+    BuiltinSpec {
+        id: "GO-NONCT-SECRET",
+        lang: "go",
+        severity: "high",
+        cwe: "CWE-208",
+        title: "Non-constant-time comparison of secret, token, API key, or MAC value",
+        remediation: "Compare secret material using `subtle.ConstantTimeCompare` or `hmac.Equal`.",
+    },
+    BuiltinSpec {
+        id: "GO-P2P-UNBOUNDED-ALLOC",
+        lang: "go",
+        severity: "high",
+        cwe: "CWE-770",
+        title: "Unbounded slice/map allocation driven by external wire or RPC length",
+        remediation: "Enforce a strict protocol maximum cap on external counts/lengths before calling `make(...)`.",
+    },
+    BuiltinSpec {
+        id: "TS-LOWS-MALLEABLE",
+        lang: "ts",
+        severity: "high",
+        cwe: "CWE-347",
+        title: "ECDSA signature verification permits high-S malleable signatures (`lowS: false`)",
+        remediation: "Enforce canonical low-S signatures (`lowS: true`) or explicitly reject high-S signatures.",
+    },
+    BuiltinSpec {
+        id: "TS-URL-PATH-INJECT",
+        lang: "ts",
+        severity: "high",
+        cwe: "CWE-22/CWE-88",
+        title: "Unencoded template interpolation in URL path segment",
+        remediation: "Wrap interpolated URL path segments in `encodeURIComponent(...)` and validate against an allowlist.",
+    },
+    BuiltinSpec {
+        id: "PY-REDIRECT-LEAK",
+        lang: "py",
+        severity: "high",
+        cwe: "CWE-522/CWE-601",
+        title: "Python HTTP request sends credentials while allowing cross-origin redirects",
+        remediation: "Pass `allow_redirects=False` / `follow_redirects=False` or enforce explicit same-origin host validation.",
+    },
+];
+
+fn builtin_spec(id: &str) -> &'static BuiltinSpec {
+    BUILTIN_RULES
+        .iter()
+        .find(|r| r.id == id)
+        .expect("known builtin rule id")
+}
+
+pub fn ensure_no_symlink_traversal(path: &Path) -> Result<(), String> {
+    let mut acc = std::path::PathBuf::new();
+    for comp in path.components() {
+        acc.push(comp);
+        if matches!(
+            comp,
+            std::path::Component::Prefix(_) | std::path::Component::RootDir
+        ) {
+            continue;
+        }
+        if let Ok(sm) = fs::symlink_metadata(&acc) {
+            if sm.file_type().is_symlink() {
+                return Err(format!(
+                    "symlink traversal rejected at `{}`",
+                    acc.to_string_lossy()
+                ));
+            }
+        }
+    }
+    let final_meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("cannot stat `{}`: {e}", path.to_string_lossy()))?;
+    if final_meta.file_type().is_symlink() {
+        return Err(format!(
+            "symlink target rejected at `{}`",
+            path.to_string_lossy()
+        ));
+    }
+    Ok(())
+}
+
+pub fn normalize_rule_lang(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "c" | "cpp" | "c++" | "cxx" | "cc" | "h" | "hpp" => Some("c"),
+        "rust" | "rs" => Some("rust"),
+        "go" | "golang" => Some("go"),
+        "ts" | "tsx" | "typescript" | "js" | "jsx" | "javascript" | "mjs" | "cjs" => Some("ts"),
+        "py" | "python" => Some("py"),
+        "sol" | "solidity" => Some("sol"),
+        "vy" | "vyi" | "vyper" => Some("vy"),
+        "move" => Some("move"),
+        "*" | "all" | "any" => Some("*"),
+        _ => None,
+    }
+}
+
+pub fn lang_for_file_ext(ext: &str) -> Option<&'static str> {
+    match ext {
+        "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" | "tpp" => Some("c"),
+        "rs" => Some("rust"),
+        "go" => Some("go"),
+        "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => Some("ts"),
+        "py" => Some("py"),
+        "sol" => Some("sol"),
+        "vy" | "vyi" => Some("vy"),
+        "move" => Some("move"),
+        _ => None,
+    }
+}
+
+fn compile_bounded_regex(pattern: &str, field: &str, rule_id: &str) -> Result<Regex, String> {
+    RegexBuilder::new(pattern)
+        .size_limit(RULEPACK_REGEX_SIZE_LIMIT)
+        .dfa_size_limit(RULEPACK_REGEX_SIZE_LIMIT)
+        .build()
+        .map_err(|e| format!("rule `{rule_id}` invalid or oversized `{field}` regex: {e}"))
+}
+
+impl SecurityRuleEngine {
+    pub fn builtin_only() -> Self {
+        Self {
+            include_builtin: true,
+            custom_rules: Vec::new(),
+        }
+    }
+
+    pub fn from_options(
+        include_builtin: bool,
+        rulepack_path: Option<&Path>,
+    ) -> Result<Self, String> {
+        let mut engine = Self {
+            include_builtin,
+            custom_rules: Vec::new(),
+        };
+        if let Some(rp) = rulepack_path {
+            engine.load_rulepack_file(rp)?;
+        }
+        Ok(engine)
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.include_builtin || !self.custom_rules.is_empty()
+    }
+
+    pub fn load_rulepack_file(&mut self, path: &Path) -> Result<(), String> {
+        ensure_no_symlink_traversal(path)?;
+        let meta = fs::symlink_metadata(path)
+            .map_err(|e| format!("cannot read rulepack `{}`: {e}", path.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!(
+                "rulepack `{}` is not a regular file",
+                path.display()
+            ));
+        }
+        let file = fs::File::open(path)
+            .map_err(|e| format!("cannot open rulepack `{}`: {e}", path.display()))?;
+        let fmeta = file
+            .metadata()
+            .map_err(|e| format!("cannot stat open rulepack `{}`: {e}", path.display()))?;
+        if !fmeta.is_file() {
+            return Err(format!(
+                "rulepack `{}` is not a regular file",
+                path.display()
+            ));
+        }
+        let mut buf = Vec::new();
+        file.take(MAX_SCANNABLE_FILE_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("cannot read rulepack `{}`: {e}", path.display()))?;
+        if (buf.len() as u64) > MAX_SCANNABLE_FILE_BYTES {
+            return Err(format!(
+                "rulepack `{}` exceeds 2MB maximum size",
+                path.display()
+            ));
+        }
+        let raw = String::from_utf8(buf)
+            .map_err(|e| format!("rulepack `{}` is not valid UTF-8: {e}", path.display()))?;
+        self.load_rulepack_str(&raw)
+    }
+
+    pub fn load_rulepack_str(&mut self, json_text: &str) -> Result<(), String> {
+        if json_text.len() as u64 > MAX_SCANNABLE_FILE_BYTES {
+            return Err("rulepack JSON exceeds 2MB maximum size".to_string());
+        }
+        let parsed: RawRulePack =
+            serde_json::from_str(json_text).map_err(|e| format!("invalid rulepack JSON: {e}"))?;
+        if parsed.schema_version != 1 {
+            return Err(format!(
+                "unsupported rulepack schema_version {} (expected 1)",
+                parsed.schema_version
+            ));
+        }
+        let pack_name = parsed.pack_name.trim().to_string();
+        if pack_name.is_empty() {
+            return Err("rulepack `pack_name` must not be empty".to_string());
+        }
+        if parsed.rules.len() > MAX_RULEPACK_RULES
+            || self.custom_rules.len().saturating_add(parsed.rules.len()) > MAX_RULEPACK_RULES
+        {
+            return Err(format!(
+                "rulepack `{pack_name}` exceeds maximum rule count ({MAX_RULEPACK_RULES})"
+            ));
+        }
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        for raw_rule in parsed.rules {
+            let id = raw_rule.id.trim().to_string();
+            if id.is_empty() {
+                return Err("rulepack rule `id` must not be empty".to_string());
+            }
+            if !seen_ids.insert(id.clone()) {
+                return Err(format!(
+                    "duplicate rule id `{id}` in rulepack `{pack_name}`"
+                ));
+            }
+            let sev = SeverityLevel::parse(&raw_rule.severity).ok_or_else(|| {
+                format!(
+                    "rule `{id}` has invalid severity `{}` (expected critical|high|medium|low)",
+                    raw_rule.severity
+                )
+            })?;
+            if raw_rule.languages.is_empty() {
+                return Err(format!("rule `{id}` must specify at least one language"));
+            }
+            let mut norm_langs = HashSet::new();
+            let mut match_all_langs = false;
+            for l in &raw_rule.languages {
+                match normalize_rule_lang(l) {
+                    Some("*") => match_all_langs = true,
+                    Some(nl) => {
+                        norm_langs.insert(nl.to_string());
+                    }
+                    None => {
+                        return Err(format!("rule `{id}` specifies unsupported language `{l}`"));
+                    }
+                }
+            }
+            let cwe = raw_rule.cwe.trim().to_string();
+            let title = raw_rule.title.trim().to_string();
+            let remediation = raw_rule.remediation.trim().to_string();
+            if cwe.is_empty() || title.is_empty() || remediation.is_empty() {
+                return Err(format!(
+                    "rule `{id}` must provide non-empty `cwe`, `title`, and `remediation`"
+                ));
+            }
+            if raw_rule.pattern.trim().is_empty() {
+                return Err(format!("rule `{id}` `pattern` must not be empty"));
+            }
+            let pattern = compile_bounded_regex(&raw_rule.pattern, "pattern", &id)?;
+            let require_absent = match raw_rule
+                .require_absent
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(ra) => Some(compile_bounded_regex(ra, "require_absent", &id)?),
+                None => None,
+            };
+            let exclude_matcher = ExcludeMatcher::compile(&raw_rule.exclude_paths)
+                .map_err(|e| format!("rule `{id}` invalid `exclude_paths`: {e}"))?;
+
+            self.custom_rules.push(CompiledCustomRule {
+                meta: RuleMetadata {
+                    id,
+                    languages: raw_rule.languages,
+                    severity: sev.as_str().to_string(),
+                    cwe,
+                    title,
+                    remediation,
+                    pack: Some(pack_name.clone()),
+                },
+                norm_langs,
+                match_all_langs,
+                pattern,
+                require_absent,
+                exclude_matcher,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn active_rule_catalog(&self) -> Vec<RuleMetadata> {
+        let mut out = Vec::new();
+        if self.include_builtin {
+            for b in BUILTIN_RULES {
+                out.push(RuleMetadata {
+                    id: b.id.to_string(),
+                    languages: vec![b.lang.to_string()],
+                    severity: b.severity.to_string(),
+                    cwe: b.cwe.to_string(),
+                    title: b.title.to_string(),
+                    remediation: b.remediation.to_string(),
+                    pack: None,
+                });
+            }
+        }
+        for c in &self.custom_rules {
+            out.push(c.meta.clone());
+        }
+        out
+    }
+}
+
+pub fn is_security_test_or_generated_path(rel_path: &str) -> bool {
+    let norm = rel_path.replace('\\', "/");
+    let low = norm.to_ascii_lowercase();
+    if is_test_rel_path(&low) {
+        return true;
+    }
+    let generated_suffixes = [
+        ".pb.go",
+        "_pb2.py",
+        ".min.js",
+        ".bundle.js",
+        ".d.ts",
+        ".generated.ts",
+        ".generated.go",
+    ];
+    if generated_suffixes.iter().any(|s| low.ends_with(s)) {
+        return true;
+    }
+    let fname = low.rsplit('/').next().unwrap_or(&low);
+    if fname == "bench.rs"
+        || fname.ends_with("_bench.rs")
+        || fname.ends_with("_bench.go")
+        || fname.starts_with("bench_")
+        || fname.ends_with("_tests.rs")
+        || fname.ends_with("_tests.go")
+        || fname.ends_with("_tests.py")
+        || fname.ends_with("_tests.c")
+    {
+        return true;
+    }
+    let parts: Vec<&str> = low.split('/').collect();
+    for dir_seg in parts.iter().take(parts.len().saturating_sub(1)) {
+        if matches!(
+            *dir_seg,
+            "test"
+                | "tests"
+                | "__tests__"
+                | "spec"
+                | "specs"
+                | "testdata"
+                | "test-vectors"
+                | "fixtures"
+                | "fixture"
+                | "mocks"
+                | "mock"
+                | "bench"
+                | "benches"
+                | "fuzz"
+                | "e2e"
+                | "integration_tests"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn floor_char_boundary_idx(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn has_pair_dominance_cmp(window: &str, lhs: &str, rhs: &str) -> bool {
+    if lhs.is_empty() || rhs.is_empty() {
+        return false;
+    }
+    let check_ordered = |left: &str, right: &str| -> bool {
+        for idx in find_word_positions(window, left) {
+            let after = window[idx + left.len()..].trim_start_matches([' ', '\t']);
+            let rest_opt = after
+                .strip_prefix(">=")
+                .or_else(|| after.strip_prefix("<="))
+                .or_else(|| {
+                    (!after.starts_with(">>"))
+                        .then(|| after.strip_prefix('>'))
+                        .flatten()
+                })
+                .or_else(|| {
+                    (!after.starts_with("<<"))
+                        .then(|| after.strip_prefix('<'))
+                        .flatten()
+                });
+            if let Some(rest) = rest_opt {
+                let rhs_cand = rest.trim_start_matches([' ', '\t']);
+                if let Some(tail) = rhs_cand.strip_prefix(right) {
+                    if !tail.as_bytes().first().copied().is_some_and(is_ident_byte) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    };
+    check_ordered(lhs, rhs) || check_ordered(rhs, lhs)
+}
+
+fn find_c_goto_label_offset(tail: &str, label: &str) -> Option<usize> {
+    if label.is_empty() {
+        return None;
+    }
+    let mut line_off = 0usize;
+    for raw_ln in tail.split('\n') {
+        let trimmed = raw_ln.trim_start_matches([' ', '\t']);
+        if let Some(after_lbl) = trimmed.strip_prefix(label) {
+            if !after_lbl
+                .as_bytes()
+                .first()
+                .copied()
+                .is_some_and(is_ident_byte)
+            {
+                let colon_part = after_lbl.trim_start_matches([' ', '\t']);
+                if colon_part.starts_with(':') && !colon_part.starts_with("::") {
+                    return Some(line_off);
+                }
+            }
+        }
+        line_off = line_off.saturating_add(raw_ln.len() + 1);
+    }
+    None
+}
+
+fn remove_reassigned_non_strlen_vars(line: &str, strlen_vars: &mut HashMap<String, usize>) {
+    if strlen_vars.is_empty() {
+        return;
+    }
+    let keys: Vec<String> = strlen_vars.keys().cloned().collect();
+    for var in keys {
+        for idx in find_word_positions(line, &var) {
+            let after = line[idx + var.len()..].trim_start_matches([' ', '\t']);
+            let is_assign = (after.starts_with('=') && !after.starts_with("=="))
+                || after.starts_with("+=")
+                || after.starts_with("-=")
+                || after.starts_with("++")
+                || after.starts_with("--");
+            if is_assign {
+                strlen_vars.remove(&var);
+                break;
+            }
+        }
+    }
+}
+
+fn has_go_non_getter_deref(line: &str, var: &str) -> bool {
+    for idx in find_word_positions(line, var) {
+        let before = line[..idx].trim_end_matches([' ', '\t']);
+        if before
+            .strip_suffix('*')
+            .is_some_and(|head| !head.as_bytes().last().copied().is_some_and(is_ident_byte))
+        {
+            return true;
+        }
+        let after = &line[idx + var.len()..];
+        if let Some(field_part) = after.strip_prefix('.') {
+            let field: String = field_part
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if field.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                && !field.starts_with("Get")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_min_call_with_arg(window: &str, expr: &str) -> bool {
+    for idx in find_word_positions(window, "min") {
+        let after = window[idx + 3..].trim_start_matches([' ', '\t']);
+        if let Some(inside) = after.strip_prefix('(') {
+            let close = inside.find([')', '\n']).unwrap_or(inside.len());
+            if !find_word_positions(&inside[..close], expr).is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_ts_url_param_guard(window: &str, base_var: &str) -> bool {
+    if base_var.is_empty() {
+        return false;
+    }
+    for idx in find_word_positions(window, base_var) {
+        let before = window[..idx].trim_end_matches([' ', '\t']);
+        if let Some(pre_paren) = before.strip_suffix('(') {
+            let callee_part = pre_paren.trim_end_matches([' ', '\t']);
+            if callee_part.ends_with(".test") || callee_part.ends_with("Number.isInteger") {
+                return true;
+            }
+            let fn_ident: String = callee_part
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            if fn_ident.starts_with("isValid")
+                || fn_ident.starts_with("assertSafe")
+                || fn_ident.starts_with("validate")
+                || fn_ident.starts_with("sanitize")
+            {
+                return true;
+            }
+        }
+        let after = window[idx + base_var.len()..].trim_start_matches([' ', '\t']);
+        if let Some(inc_rest) = after.strip_prefix(".includes") {
+            let arg_part = inc_rest.trim_start_matches([' ', '\t']);
+            if arg_part.starts_with("(\"..\")")
+                || arg_part.starts_with("('..')")
+                || arg_part.starts_with("(\"/\")")
+                || arg_part.starts_with("('/')")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn find_word_positions(haystack: &str, needle: &str) -> Vec<usize> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let hb = haystack.as_bytes();
+    let nlen = needle.len();
+    haystack
+        .match_indices(needle)
+        .filter_map(|(idx, _)| {
+            let prev_ok = idx == 0 || !is_ident_byte(hb[idx - 1]);
+            let end = idx + nlen;
+            let next_ok = end >= hb.len() || !is_ident_byte(hb[end]);
+            (prev_ok && next_ok).then_some(idx)
+        })
+        .collect()
+}
+
+fn has_ident_bound_cmp(window: &str, ident: &str) -> bool {
+    if ident.is_empty() {
+        return false;
+    }
+    for idx in find_word_positions(window, ident) {
+        let after = window[idx + ident.len()..].trim_start_matches([' ', '\t']);
+        if after.starts_with("<=")
+            || after.starts_with(">=")
+            || (after.starts_with('<') && !after.starts_with("<<"))
+            || (after.starts_with('>') && !after.starts_with(">>"))
+        {
+            return true;
+        }
+        let before = window[..idx].trim_end_matches([' ', '\t']);
+        if before.ends_with("<=")
+            || before.ends_with(">=")
+            || (before.ends_with('<') && !before.ends_with("<<"))
+            || (before.ends_with('>')
+                && !before.ends_with(">>")
+                && !before.ends_with("->")
+                && !before.ends_with("=>"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_ident_eq_nil(window: &str, ident: &str) -> bool {
+    for idx in find_word_positions(window, ident) {
+        let after = window[idx + ident.len()..].trim_start_matches([' ', '\t']);
+        if let Some(rest) = after
+            .strip_prefix("==")
+            .or_else(|| after.strip_prefix("!="))
+        {
+            let rhs = rest.trim_start_matches([' ', '\t']);
+            if let Some(after_nil) = rhs.strip_prefix("nil") {
+                if !after_nil.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_rust_slice_guard(fn_prefix: &str, fn_full: &str, ident: &str, root_ident: &str) -> bool {
+    const GUARD_METHODS: &[&str] = &[
+        "is_empty",
+        "len",
+        "get",
+        "first",
+        "split_first",
+        "chunks",
+        "chunks_exact",
+        "windows",
+    ];
+    const MUT_POPULATE_METHODS: &[&str] = &["push", "extend", "resize"];
+
+    for target in [ident, root_ident] {
+        if target.is_empty() {
+            continue;
+        }
+        for idx in find_word_positions(fn_prefix, target) {
+            let after = fn_prefix[idx + target.len()..].trim_start();
+            if let Some(dot_rest) = after.strip_prefix('.') {
+                let mrest = dot_rest.trim_start();
+                for m in GUARD_METHODS {
+                    if let Some(post) = mrest.strip_prefix(m) {
+                        if post.trim_start().starts_with('(') {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        for idx in find_word_positions(fn_full, target) {
+            let after = fn_full[idx + target.len()..].trim_start();
+            if let Some(dot_rest) = after.strip_prefix('.') {
+                let mrest = dot_rest.trim_start();
+                for m in MUT_POPULATE_METHODS {
+                    if let Some(post) = mrest.strip_prefix(m) {
+                        if post.trim_start().starts_with('(') {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Validator helper call like `is_pyc(bytes)` / `validate_frame(&buf)` or `match root`
+    for idx in find_word_positions(fn_prefix, root_ident) {
+        let before = fn_prefix[..idx]
+            .trim_end()
+            .trim_end_matches("mut")
+            .trim_end()
+            .trim_end_matches('&')
+            .trim_end();
+        if let Some(pre_paren) = before.strip_suffix('(') {
+            let callee: String = pre_paren
+                .trim_end()
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            if callee.starts_with("is_")
+                || callee.starts_with("has_")
+                || callee.starts_with("check_")
+                || callee.starts_with("validate_")
+                || callee.starts_with("verify_")
+            {
+                return true;
+            }
+        }
+        if before.ends_with("match") {
+            return true;
+        }
+    }
+    fn_prefix.contains("1 =>") && fn_prefix.contains(&format!("{root_ident}[0]"))
+}
+
+fn line_is_allowed(lineno: usize, allowed_ranges: Option<&[(usize, usize)]>) -> bool {
+    match allowed_ranges {
+        None => true,
+        Some(ranges) => ranges.iter().any(|&(s, e)| lineno >= s && lineno <= e),
+    }
+}
+
+fn clip_line_snippet(raw_lines: &[&str], idx0: usize) -> String {
+    raw_lines
+        .get(idx0)
+        .map(|s| s.trim().chars().take(180).collect())
+        .unwrap_or_default()
+}
+
+fn indent_of(line: &str) -> usize {
+    line.len() - line.trim_start_matches([' ', '\t']).len()
+}
+
+fn top_decl_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"^(?:export\s+|pub(?:\([^)]*\))?\s+|async\s+|static\s+|inline\s+|extern\s+\x22C\x22\s+)*(?:fn|func|function|void|int|size_t|bool|char|unsigned|uint\d+_t|int\d+_t)\b",
+        )
+        .unwrap()
+    })
+}
+
+fn window_text(lines: &[String], idx0: usize, before: usize, after: usize) -> String {
+    if idx0 >= lines.len() {
+        return String::new();
+    }
+    let base_indent = indent_of(&lines[idx0]);
+    let decl_re = top_decl_re();
+    let mut lo = idx0;
+    let min_k = idx0.saturating_sub(before);
+    for k in (min_k..idx0).rev() {
+        let ln = &lines[k];
+        let st = ln.trim();
+        if ln.starts_with('}') || (st == "}" && indent_of(ln) < base_indent) {
+            break;
+        }
+        lo = k;
+        if decl_re.is_match(ln) {
+            break;
+        }
+    }
+    let mut hi = idx0 + 1;
+    let max_k = (idx0 + after + 1).min(lines.len());
+    for (k, ln) in lines.iter().enumerate().take(max_k).skip(idx0 + 1) {
+        let st = ln.trim();
+        if ln.starts_with('}') || (st == "}" && indent_of(ln) < base_indent) {
+            break;
+        }
+        if decl_re.is_match(ln) {
+            break;
+        }
+        hi = k + 1;
+    }
+    lines[lo..hi].join("\n")
+}
+
+fn mask_ranges_to_lines(source: &str, ranges: &[(usize, usize)]) -> Vec<String> {
+    if ranges.is_empty() {
+        return source
+            .split('\n')
+            .map(|l| l.trim_end_matches('\r').to_string())
+            .collect();
+    }
+    let mut bytes = source.as_bytes().to_vec();
+    let n = bytes.len();
+    for &(s, e) in ranges {
+        let lo = s.min(n);
+        let hi = e.min(n);
+        for b in &mut bytes[lo..hi] {
+            if *b != b'\n' && *b != b'\r' {
+                *b = b' ';
+            }
+        }
+    }
+    String::from_utf8_lossy(&bytes)
+        .split('\n')
+        .map(|l| l.trim_end_matches('\r').to_string())
+        .collect()
+}
+
+/// If `bytes[quote_idx] == b'\''` begins a valid Rust character literal (`'x'`, `'中'`,
+/// `'\n'`, `'\''`, `'\x7f'`, `'\u{10FFFF}'`), returns `Some(end_exclusive)`; returns `None`
+/// for Rust lifetimes (`'a`, `'static`, `'_`).
+fn rust_char_literal_end(bytes: &[u8], quote_idx: usize) -> Option<usize> {
+    if bytes.get(quote_idx) != Some(&b'\'') {
+        return None;
+    }
+    let b1 = *bytes.get(quote_idx + 1)?;
+    if b1 == b'\'' || b1 == b'\n' || b1 == b'\r' {
+        return None;
+    }
+    if b1 == b'\\' {
+        let mut j = quote_idx + 2;
+        if j >= bytes.len() || bytes[j] == b'\n' || bytes[j] == b'\r' {
+            return None;
+        }
+        j += 1; // consume escaped lead char (e.g. 'n', '\'', '\\', 'x', 'u')
+        let max_j = (quote_idx + 14).min(bytes.len());
+        while j < max_j {
+            let c = bytes[j];
+            if c == b'\n' || c == b'\r' {
+                return None;
+            }
+            if c == b'\'' {
+                return Some(j + 1);
+            }
+            j += 1;
+        }
+        return None;
+    }
+    let tail_str = std::str::from_utf8(bytes.get(quote_idx + 1..)?).ok()?;
+    let first_ch = tail_str.chars().next()?;
+    let close_idx = quote_idx + 1 + first_ch.len_utf8();
+    (bytes.get(close_idx) == Some(&b'\'')).then_some(close_idx + 1)
+}
+
+/// Strip `//`, `/* */` (or `#` for Python/Move/Vyper) comments while optionally masking
+/// non-empty string literal interiors with `_` so embedded log/code strings never false-positive.
+fn strip_comments_preserving_lines(
+    source: &str,
+    lang: &str,
+    mask_string_interiors: bool,
+) -> Vec<String> {
+    let bytes = source.as_bytes();
+    let n = bytes.len();
+    let mut out = Vec::with_capacity(n);
+    let mut i = 0usize;
+    let hash_comments = matches!(lang, "py" | "vy");
+    let is_rust_like = matches!(lang, "rust" | "move");
+
+    while i < n {
+        let b = bytes[i];
+        let nxt = if i + 1 < n { bytes[i + 1] } else { 0 };
+
+        if !hash_comments && b == b'/' && nxt == b'/' {
+            out.push(b' ');
+            out.push(b' ');
+            i += 2;
+            while i < n && bytes[i] != b'\n' {
+                out.push(if bytes[i] == b'\r' { b'\r' } else { b' ' });
+                i += 1;
+            }
+            continue;
+        }
+        if !hash_comments && b == b'/' && nxt == b'*' {
+            out.push(b' ');
+            out.push(b' ');
+            i += 2;
+            while i < n {
+                if i + 1 < n && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    out.push(b' ');
+                    out.push(b' ');
+                    i += 2;
+                    break;
+                }
+                out.push(if bytes[i] == b'\n' || bytes[i] == b'\r' {
+                    bytes[i]
+                } else {
+                    b' '
+                });
+                i += 1;
+            }
+            continue;
+        }
+        if hash_comments && b == b'#' {
+            while i < n && bytes[i] != b'\n' {
+                out.push(if bytes[i] == b'\r' { b'\r' } else { b' ' });
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'\'' && is_rust_like {
+            if let Some(end_idx) = rust_char_literal_end(bytes, i) {
+                out.extend_from_slice(&bytes[i..end_idx]);
+                i = end_idx;
+            } else {
+                out.push(b'\'');
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'"' || b == b'\'' || (b == b'`' && matches!(lang, "go" | "ts")) {
+            let quote = b;
+            out.push(quote);
+            i += 1;
+            while i < n {
+                let c = bytes[i];
+                if c == b'\\' && quote != b'`' && i + 1 < n {
+                    if mask_string_interiors && quote == b'"' {
+                        out.push(b'_');
+                        out.push(b'_');
+                    } else {
+                        out.push(c);
+                        out.push(bytes[i + 1]);
+                    }
+                    i += 2;
+                    continue;
+                }
+                if c == quote {
+                    out.push(quote);
+                    i += 1;
+                    break;
+                }
+                if c == b'\n' || c == b'\r' {
+                    out.push(c);
+                    if quote != b'`' {
+                        i += 1;
+                        break;
+                    }
+                } else if mask_string_interiors && quote != b'\'' {
+                    out.push(b'_');
+                } else {
+                    out.push(c);
+                }
+                i += 1;
+            }
+            continue;
+        }
+        out.push(b);
+        i += 1;
+    }
+
+    String::from_utf8_lossy(&out)
+        .split('\n')
+        .map(|l| l.trim_end_matches('\r').to_string())
+        .collect()
+}
+
+fn make_builtin_finding(
+    rule_id: &str,
+    rel_file: &str,
+    line: usize,
+    snippet: String,
+    message: String,
+) -> SecurityFinding {
+    let spec = builtin_spec(rule_id);
+    SecurityFinding {
+        rule_id: spec.id.to_string(),
+        language: spec.lang.to_string(),
+        severity: spec.severity.to_string(),
+        cwe: spec.cwe.to_string(),
+        title: spec.title.to_string(),
+        file: rel_file.to_string(),
+        line,
+        snippet,
+        message,
+        remediation: spec.remediation.to_string(),
+        pack: None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. C / C++ Scanners (4 rules)
+// ---------------------------------------------------------------------------
+
+fn scan_c_rules(
+    rel_file: &str,
+    source: &str,
+    raw_lines: &[&str],
+    allowed_ranges: Option<&[(usize, usize)]>,
+) -> Vec<SecurityFinding> {
+    static C_NARROW_CAST_RE: OnceLock<Regex> = OnceLock::new();
+    static C_SENSITIVE_INT_RE: OnceLock<Regex> = OnceLock::new();
+    static C_SINK_CTX_RE: OnceLock<Regex> = OnceLock::new();
+    static C_CAST_GUARD_RE: OnceLock<Regex> = OnceLock::new();
+    static C_SUB_SINK_RE: OnceLock<Regex> = OnceLock::new();
+    static C_SAFE_SUB_RE: OnceLock<Regex> = OnceLock::new();
+    static C_PREFIX_DIRECT_RE: OnceLock<Regex> = OnceLock::new();
+    static C_STRLEN_ASSIGN_RE: OnceLock<Regex> = OnceLock::new();
+    static C_PREFIX_VAR_RE: OnceLock<Regex> = OnceLock::new();
+    static C_PREFIX_GUARD_RE: OnceLock<Regex> = OnceLock::new();
+    static C_AEAD_CALL_RE: OnceLock<Regex> = OnceLock::new();
+    static C_AEAD_FAIL_RE: OnceLock<Regex> = OnceLock::new();
+    static C_ZEROIZE_RE: OnceLock<Regex> = OnceLock::new();
+    static C_GOTO_RE: OnceLock<Regex> = OnceLock::new();
+    static C_CLEAR_UI_RE: OnceLock<Regex> = OnceLock::new();
+    static C_PRINTABLE_RE: OnceLock<Regex> = OnceLock::new();
+    static C_UNBOUNDED_STR_RE: OnceLock<Regex> = OnceLock::new();
+    static C_STRLEN_CAP_RE: OnceLock<Regex> = OnceLock::new();
+
+    let narrow_re = C_NARROW_CAST_RE.get_or_init(|| {
+        Regex::new(r"\(\s*(uint8_t|uint16_t|int8_t|int16_t|int|short|u8|u16|s16|i16)\s*\)\s*\(?\s*([A-Za-z_][A-Za-z0-9_.\->]*)").unwrap()
+    });
+    let sens_int_re = C_SENSITIVE_INT_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|_)(?:len|length|size|sz|offset|off|count|cnt|idx|index|amount|amt|total|rem|remaining|cap|limit|bytes|pos|addr|val|value|cb|num|n|in_len|out_len|buf_len|msg_len|data_len|payload_len|tx_len|pkt_len)(?:$|_)").unwrap()
+    });
+    let sink_ctx_re = C_SINK_CTX_RE.get_or_init(|| {
+        Regex::new(r"\b(?:memcpy|memmove|memset|strncpy|snprintf|malloc|calloc|realloc|memcmp|read|write|recv|send)\s*\(|\[[^\]]+\]").unwrap()
+    });
+    let cast_guard_re = C_CAST_GUARD_RE.get_or_init(|| {
+        Regex::new(r"\b(?:UINT8_MAX|UINT16_MAX|INT_MAX|INT16_MAX|SHRT_MAX|UCHAR_MAX|USHRT_MAX|MIN|min)\b|(?:<=|<|>|>=)\s*(?:0x[fF]{2,4}\b|255\b|256\b|65535\b|65536\b|32767\b|32768\b|sizeof\s*\()|&\s*(?:0x[fF]{2,4}\b|255\b|65535\b)|>>\s*\d+").unwrap()
+    });
+    let sub_sink_re = C_SUB_SINK_RE.get_or_init(|| {
+        Regex::new(r"(?:\b(?:memcpy|memmove|memset|strncpy|memcmp|read|write|recv|send|malloc|calloc|realloc)\s*\([^;]*,\s*[^,;]*|\[\s*)\b([A-Za-z_][A-Za-z0-9_.\->]*)\s*-\s*([A-Za-z_][A-Za-z0-9_.\->]*)\b").unwrap()
+    });
+    let safe_sub_re = C_SAFE_SUB_RE.get_or_init(|| {
+        Regex::new(r"\b(?:__builtin_sub_overflow|ckd_sub|safe_sub|saturating_sub)\b").unwrap()
+    });
+    let prefix_direct_re = C_PREFIX_DIRECT_RE.get_or_init(|| {
+        Regex::new(r"\b(strncmp|memcmp|strncasecmp)\s*\(\s*([^,]+),\s*([^,]+),\s*(?:(?:strlen|strnlen)\s*\(([^)]+)\)|sizeof\s*\([^)]+\)\s*-\s*1)\s*\)").unwrap()
+    });
+    let strlen_assign_re = C_STRLEN_ASSIGN_RE.get_or_init(|| {
+        Regex::new(r"\b(?:size_t|int|uint32_t|uint16_t|unsigned)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:strlen|strnlen)\s*\(([^)]+)\)").unwrap()
+    });
+    let prefix_var_re = C_PREFIX_VAR_RE.get_or_init(|| {
+        Regex::new(r"\b(strncmp|memcmp|strncasecmp)\s*\(\s*([^,]+),\s*([^,]+),\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)").unwrap()
+    });
+    let prefix_guard_re = C_PREFIX_GUARD_RE.get_or_init(|| {
+        Regex::new(r"strlen\s*\([^)]+\)\s*(?:==|!=)\s*strlen\s*\(|\b\w*len\w*\s*(?:==|!=)\s*\w*len\w*\b|strlen\s*\([^)]+\)\s*(?:==|!=)\s*\b\w*len\w*\b|\b\w*len\w*\s*(?:==|!=)\s*strlen\s*\(|\[\s*(?:strlen\s*\([^)]+\)|[A-Za-z_]\w*)\s*\]\s*(?:==|!=)\s*(?:'\\0'|0\b|'/'|':'|'='|' ')").unwrap()
+    });
+    let aead_call_re = C_AEAD_CALL_RE.get_or_init(|| {
+        Regex::new(r"\b(?:[A-Za-z0-9_]*(?:aead|gcm|ccm|chacha20_?poly1305|aes_?gcm|xsalsa20|xchacha20)[A-Za-z0-9_]*(?:decrypt|open|verify)|EVP_DecryptFinal(?:_ex)?|mbedtls_(?:gcm|ccm|chachapoly)_auth_decrypt|cx_aead_decrypt)\s*\(").unwrap()
+    });
+    let aead_fail_re = C_AEAD_FAIL_RE.get_or_init(|| {
+        Regex::new(r"(?:!=\s*0|<\s*0|==\s*0|!\s*[A-Za-z_]\w*|\b(?:ret|rc|err|res|status|ok)\s*(?:!=|==|<))[^\n]*(?:\breturn\b|\bgoto\b|\bbreak\b|\{)").unwrap()
+    });
+    let zeroize_re = C_ZEROIZE_RE.get_or_init(|| {
+        Regex::new(r"\b(?:explicit_bzero|sodium_memzero|OPENSSL_cleanse|mbedtls_platform_zeroize|explicit_memset|memset_s|secure_zero|secure_memzero|zeroize|wipe_buffer|bzero|cx_zero)\s*\(|\bmemset\s*\([^,]+,\s*0\s*,").unwrap()
+    });
+    let goto_re =
+        C_GOTO_RE.get_or_init(|| Regex::new(r"\bgoto\s+([A-Za-z_][A-Za-z0-9_]*)\s*;").unwrap());
+    let clear_ui_re = C_CLEAR_UI_RE.get_or_init(|| {
+        Regex::new(r"\b(?:ui_display[A-Za-z0-9_]*|display_string|display_text|display_field|nbgl_useCase[A-Za-z0-9_]*|ux_flow[A-Za-z0-9_]*|clear_sign[A-Za-z0-9_]*|format_display[A-Za-z0-9_]*|render_text|show_text|ui_set_text|set_display[A-Za-z0-9_]*)\s*\(|\b(?:snprintf|strncpy|strlcpy|memcpy)\s*\(\s*(?:display|ui_|screen|clear_sign|label_buf|title_buf|text_buf)[A-Za-z0-9_]*").unwrap()
+    });
+    let printable_re = C_PRINTABLE_RE.get_or_init(|| {
+        Regex::new(r"\b(?:isprint|is_printable|is_printable_ascii|check_printable|validate_ascii|validate_utf8|validate_string|sanitize_string|sanitize_text|sanitize_display|memchr|strnlen)\b|0x20|0x7[eEfF]").unwrap()
+    });
+    let unbounded_str_re = C_UNBOUNDED_STR_RE
+        .get_or_init(|| Regex::new(r"\b(strcpy|strcat|sprintf|gets)\s*\(").unwrap());
+    let strlen_cap_re = C_STRLEN_CAP_RE.get_or_init(|| {
+        Regex::new(
+            r"strlen\s*\([^)]+\)\s*(?:<|<=|>=|>)\s*(?:sizeof\s*\(|max_|MAX_|buf_len|dst_len|cap)",
+        )
+        .unwrap()
+    });
+
+    // Use AST/lexical comment+string ranges for structural code checks, plus comment-only
+    // stripped lines (with string interiors masked to `_`) for `sizeof("lit") - 1` prefix checks.
+    let non_code_ranges = collect_c_cpp_comment_and_string_ranges(source);
+    let strict_code_lines = mask_ranges_to_lines(source, &non_code_ranges);
+    let clean_lines = strip_comments_preserving_lines(source, "c", true);
+
+    let mut findings = Vec::new();
+    let mut strlen_vars: HashMap<String, usize> = HashMap::new();
+
+    for (idx0, line) in clean_lines.iter().enumerate() {
+        let lineno = idx0 + 1;
+        if line.trim().is_empty() {
+            continue;
+        }
+        if line.starts_with('}') || top_decl_re().is_match(line) {
+            strlen_vars.clear();
+        }
+        if let Some(cap) = strlen_assign_re.captures(line) {
+            strlen_vars.insert(cap[1].to_string(), idx0);
+        } else {
+            remove_reassigned_non_strlen_vars(line, &mut strlen_vars);
+        }
+        if !line_is_allowed(lineno, allowed_ranges) {
+            continue;
+        }
+
+        let strict_line = strict_code_lines
+            .get(idx0)
+            .map(String::as_str)
+            .unwrap_or(line);
+
+        // 1. C-INT-TRUNC
+        let mut hit_trunc = false;
+        for cap in narrow_re.captures_iter(strict_line) {
+            let target_ty = &cap[1];
+            let var_expr = &cap[2];
+            if var_expr.chars().all(|c| !c.is_ascii_lowercase())
+                || matches!(var_expr, "NULL" | "true" | "false")
+            {
+                continue;
+            }
+            if !(sens_int_re.is_match(var_expr) || sink_ctx_re.is_match(strict_line)) {
+                continue;
+            }
+            let win = window_text(&strict_code_lines, idx0, 6, 0);
+            let var_guarded = has_ident_bound_cmp(&win, var_expr);
+            if !cast_guard_re.is_match(&win) && !var_guarded {
+                findings.push(make_builtin_finding(
+                    "C-INT-TRUNC",
+                    rel_file,
+                    lineno,
+                    clip_line_snippet(raw_lines, idx0),
+                    format!(
+                        "Narrowing cast `({target_ty}){var_expr}` without nearby upper-bound check"
+                    ),
+                ));
+                hit_trunc = true;
+                break;
+            }
+        }
+
+        if !hit_trunc {
+            for cap in sub_sink_re.captures_iter(strict_line) {
+                let lhs = &cap[1];
+                let rhs = &cap[2];
+                if lhs.chars().all(|c| !c.is_ascii_lowercase())
+                    && rhs.chars().all(|c| !c.is_ascii_lowercase())
+                {
+                    continue;
+                }
+                let win = window_text(&strict_code_lines, idx0, 6, 0);
+                let has_dom = safe_sub_re.is_match(&win) || has_pair_dominance_cmp(&win, lhs, rhs);
+                if !has_dom {
+                    findings.push(make_builtin_finding(
+                        "C-INT-TRUNC",
+                        rel_file,
+                        lineno,
+                        clip_line_snippet(raw_lines, idx0),
+                        format!(
+                            "Unsigned subtraction `{lhs} - {rhs}` enters memory/index sink without `{lhs} >= {rhs}` guard"
+                        ),
+                    ));
+                    break;
+                }
+            }
+        }
+
+        // 2. C-PREFIX-CMP
+        let direct_fn = prefix_direct_re.captures(line).map(|c| c[1].to_string());
+        let indirect_fn = if direct_fn.is_none() {
+            prefix_var_re.captures(line).and_then(|c| {
+                let len_var = &c[4];
+                strlen_vars
+                    .get(len_var)
+                    .filter(|&&assigned_at| idx0.saturating_sub(assigned_at) <= 6)
+                    .map(|_| c[1].to_string())
+            })
+        } else {
+            None
+        };
+        if let Some(fn_name) = direct_fn.or(indirect_fn) {
+            let win = window_text(&clean_lines, idx0, 5, 5);
+            if !prefix_guard_re.is_match(&win) {
+                findings.push(make_builtin_finding(
+                    "C-PREFIX-CMP",
+                    rel_file,
+                    lineno,
+                    clip_line_snippet(raw_lines, idx0),
+                    format!(
+                        "`{fn_name}` compares using single-operand length without equal-length or NUL/delimiter boundary check"
+                    ),
+                ));
+            }
+        }
+
+        // 3. C-AEAD-RESIDUAL
+        if aead_call_re.is_match(strict_line) {
+            let after_win = window_text(&strict_code_lines, idx0, 0, 12);
+            if aead_fail_re.is_match(&after_win) && !zeroize_re.is_match(&after_win) {
+                let mut zeroed_in_label = false;
+                if let Some(gcap) = goto_re.captures(&after_win) {
+                    let end_tail = (idx0 + 60).min(strict_code_lines.len());
+                    let tail = strict_code_lines[idx0..end_tail].join("\n");
+                    if let Some(lbl_start) = find_c_goto_label_offset(&tail, &gcap[1]) {
+                        let sub_end = floor_char_boundary_idx(&tail, lbl_start.saturating_add(600));
+                        if lbl_start <= sub_end && zeroize_re.is_match(&tail[lbl_start..sub_end]) {
+                            zeroed_in_label = true;
+                        }
+                    }
+                }
+                if !zeroed_in_label {
+                    findings.push(make_builtin_finding(
+                        "C-AEAD-RESIDUAL",
+                        rel_file,
+                        lineno,
+                        clip_line_snippet(raw_lines, idx0),
+                        "AEAD decryption failure branch exits without zeroizing output plaintext buffer".to_string(),
+                    ));
+                }
+            }
+        }
+
+        // 4. C-UNBOUNDED-COPY
+        if clear_ui_re.is_match(strict_line) {
+            let win = window_text(&strict_code_lines, idx0, 15, 6);
+            if !printable_re.is_match(&win) {
+                findings.push(make_builtin_finding(
+                    "C-UNBOUNDED-COPY",
+                    rel_file,
+                    lineno,
+                    clip_line_snippet(raw_lines, idx0),
+                    "UI display buffer rendering lacks NUL or printable-ASCII validation in surrounding scope".to_string(),
+                ));
+            }
+        } else if let Some(ucap) = unbounded_str_re.captures(strict_line) {
+            let win = window_text(&strict_code_lines, idx0, 5, 0);
+            if !strlen_cap_re.is_match(&win) {
+                findings.push(make_builtin_finding(
+                    "C-UNBOUNDED-COPY",
+                    rel_file,
+                    lineno,
+                    clip_line_snippet(raw_lines, idx0),
+                    format!(
+                        "Unbounded C copy `{}(...)` without prior length-vs-capacity check",
+                        &ucap[1]
+                    ),
+                ));
+            }
+        }
+    }
+
+    findings
+}
+
+// ---------------------------------------------------------------------------
+// 2. Rust Scanners (3 rules, Tree-sitter AST + cfg(test) / comment / string skip)
+// ---------------------------------------------------------------------------
+
+struct RustFnContext {
+    start_line: usize,
+    end_line: usize,
+    is_ffi_or_exported: bool,
+    has_raw_untrusted_param: bool,
+    slice_params: HashSet<String>,
+    fixed_buf_vars: HashSet<String>,
+}
+
+fn collect_rust_fn_contexts_and_comment_test_ranges(
+    source: &str,
+) -> (Vec<RustFnContext>, Vec<(usize, usize)>) {
+    let mut parser = Parser::new();
+    if parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .is_err()
+    {
+        return (Vec::new(), Vec::new());
+    }
+    let Some(tree) = parser.parse(source, None) else {
+        return (Vec::new(), Vec::new());
+    };
+    let src = source.as_bytes();
+    let mut comment_and_test_ranges = Vec::new();
+    let mut fn_contexts = Vec::new();
+
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "line_comment" | "block_comment" => {
+                let s = node.start_byte();
+                let e = node.end_byte();
+                if s < e {
+                    comment_and_test_ranges.push((s, e));
+                }
+            }
+            _ => {
+                let mut cur = node.walk();
+                for ch in node.children(&mut cur) {
+                    stack.push(ch);
+                }
+            }
+        }
+    }
+
+    let mut mod_stack: Vec<(Node, bool)> = vec![(tree.root_node(), false)];
+    while let Some((parent, parent_is_ffi)) = mod_stack.pop() {
+        let mut cur = parent.walk();
+        let mut pending_test_attr_sb: Option<usize> = None;
+        let mut pending_ffi_attr = false;
+
+        for ch in parent.children(&mut cur) {
+            match ch.kind() {
+                "attribute_item" => {
+                    let raw = ch.utf8_text(src).unwrap_or("");
+                    let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+                    if compact.contains("cfg(test)")
+                        || compact.contains("#[test]")
+                        || compact.contains("#[test(")
+                        || compact.contains("::test]")
+                        || compact.contains("::test(")
+                    {
+                        pending_test_attr_sb.get_or_insert(ch.start_byte());
+                    }
+                    if compact.contains("no_mangle")
+                        || compact.contains("export_name")
+                        || compact.contains("wasm_bindgen")
+                        || compact.contains("napi")
+                        || compact.contains("pyfunction")
+                    {
+                        pending_ffi_attr = true;
+                    }
+                }
+                "mod_item" => {
+                    if let Some(asb) = pending_test_attr_sb.take() {
+                        comment_and_test_ranges.push((asb, ch.end_byte()));
+                        pending_ffi_attr = false;
+                        continue;
+                    }
+                    pending_ffi_attr = false;
+                    if let Some(body) = ch.child_by_field_name("body") {
+                        mod_stack.push((body, parent_is_ffi));
+                    }
+                }
+                "impl_item" | "trait_item" => {
+                    pending_test_attr_sb = None;
+                    pending_ffi_attr = false;
+                    if let Some(body) = ch.child_by_field_name("body") {
+                        mod_stack.push((body, parent_is_ffi));
+                    }
+                }
+                "foreign_mod_item" => {
+                    pending_test_attr_sb = None;
+                    pending_ffi_attr = false;
+                    if let Some(body) = ch.child_by_field_name("body") {
+                        mod_stack.push((body, true));
+                    }
+                }
+                "function_item" => {
+                    if let Some(asb) = pending_test_attr_sb.take() {
+                        comment_and_test_ranges.push((asb, ch.end_byte()));
+                        pending_ffi_attr = false;
+                        continue;
+                    }
+                    let fn_text = ch.utf8_text(src).unwrap_or("");
+                    let hdr_end = fn_text.find('{').unwrap_or(fn_text.len());
+                    let hdr = &fn_text[..hdr_end];
+                    let is_ffi = parent_is_ffi
+                        || pending_ffi_attr
+                        || hdr.contains("extern \"C\"")
+                        || hdr.contains("extern \"system\"")
+                        || hdr.contains("extern \"cdecl\"");
+                    pending_ffi_attr = false;
+
+                    let mut has_raw_untrusted_param = is_ffi;
+                    let mut slice_params = HashSet::new();
+                    let mut fixed_buf_vars = HashSet::new();
+
+                    if let Some(params) = ch.child_by_field_name("parameters") {
+                        let mut pcur = params.walk();
+                        for pnode in params.children(&mut pcur) {
+                            if pnode.kind() != "parameter" {
+                                continue;
+                            }
+                            let pat_txt = pnode
+                                .child_by_field_name("pattern")
+                                .and_then(|n| n.utf8_text(src).ok())
+                                .unwrap_or("")
+                                .trim()
+                                .trim_start_matches("mut ")
+                                .trim_start_matches('&')
+                                .trim();
+                            let ty_txt = pnode
+                                .child_by_field_name("type")
+                                .and_then(|n| n.utf8_text(src).ok())
+                                .unwrap_or("");
+                            let ty_compact: String =
+                                ty_txt.chars().filter(|c| !c.is_whitespace()).collect();
+                            if ty_compact.contains("*const")
+                                || ty_compact.contains("*mut")
+                                || ty_compact.contains("&[u8]")
+                                || ty_compact.contains("&mut[u8]")
+                                || ty_compact.contains("Vec<u8>")
+                            {
+                                has_raw_untrusted_param = true;
+                            }
+                            if !pat_txt.is_empty()
+                                && pat_txt
+                                    .chars()
+                                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                            {
+                                if ty_compact.contains('[') && ty_compact.contains(';') {
+                                    fixed_buf_vars.insert(pat_txt.to_string());
+                                } else if ((ty_compact.contains("&[")
+                                    || ty_compact.contains("&mut["))
+                                    && !ty_compact.contains(";"))
+                                    || ty_compact.contains("Vec<")
+                                {
+                                    slice_params.insert(pat_txt.to_string());
+                                }
+                            }
+                        }
+                    }
+
+                    fn_contexts.push(RustFnContext {
+                        start_line: ch.start_position().row + 1,
+                        end_line: ch.end_position().row + 1,
+                        is_ffi_or_exported: is_ffi,
+                        has_raw_untrusted_param,
+                        slice_params,
+                        fixed_buf_vars,
+                    });
+
+                    if let Some(body) = ch.child_by_field_name("body") {
+                        mod_stack.push((body, is_ffi));
+                    }
+                }
+                "line_comment" | "block_comment" => {}
+                _ => {
+                    pending_test_attr_sb = None;
+                    pending_ffi_attr = false;
+                }
+            }
+        }
+    }
+
+    (fn_contexts, comment_and_test_ranges)
+}
+
+fn scan_rust_rules(
+    rel_file: &str,
+    source: &str,
+    raw_lines: &[&str],
+    allowed_ranges: Option<&[(usize, usize)]>,
+) -> Vec<SecurityFinding> {
+    static RS_CONST_DECL_RE: OnceLock<Regex> = OnceLock::new();
+    static RS_CAST_RE: OnceLock<Regex> = OnceLock::new();
+    static RS_SENSITIVE_EXPR_RE: OnceLock<Regex> = OnceLock::new();
+    static RS_UNTRUSTED_LEN_RE: OnceLock<Regex> = OnceLock::new();
+    static RS_CAST_INLINE_SAFE_RE: OnceLock<Regex> = OnceLock::new();
+    static RS_CAST_BOUND_RE: OnceLock<Regex> = OnceLock::new();
+    static RS_FIXED_BUF_LET_RE: OnceLock<Regex> = OnceLock::new();
+    static RS_NONEMPTY_LET_RE: OnceLock<Regex> = OnceLock::new();
+    static RS_LOCAL_VEC_LET_RE: OnceLock<Regex> = OnceLock::new();
+    static RS_FFI_PANIC_MACRO_RE: OnceLock<Regex> = OnceLock::new();
+    static RS_UNREACHABLE_RE: OnceLock<Regex> = OnceLock::new();
+    static RS_ZERO_INDEX_RE: OnceLock<Regex> = OnceLock::new();
+    static RS_HTTP_FILE_HINT_RE: OnceLock<Regex> = OnceLock::new();
+    static RS_REDIRECT_POLICY_RE: OnceLock<Regex> = OnceLock::new();
+    static RS_HTTP_CLIENT_RE: OnceLock<Regex> = OnceLock::new();
+    static RS_CRED_HEADER_RE: OnceLock<Regex> = OnceLock::new();
+    static RS_REDIRECT_SAFE_RE: OnceLock<Regex> = OnceLock::new();
+
+    let const_decl_re =
+        RS_CONST_DECL_RE.get_or_init(|| Regex::new(r"^(?:pub\s+)?(?:const|static)\b").unwrap());
+    let cast_re = RS_CAST_RE.get_or_init(|| {
+        Regex::new(r"([A-Za-z_][A-Za-z0-9_.]*(?:\(\))?)\s+as\s+(u8|u16|u32|i8|i16|i32)\b").unwrap()
+    });
+    let sens_expr_re = RS_SENSITIVE_EXPR_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[._])(?:amount|amt|fee|value|val|bal|balance|sat|sats|msat|wei|lamport|cltv|expiry|delta|locktime|timelock|timeout|height|block|calldata|offset|off|nonce|epoch|cap|limit|budget|total|rem|remaining|gas|weight|vsize|payload|payload_len|data_len|msg_len|path_len|pkt_len|frame_len|copy_size|max_size|alloc_size|total_len|byte_len)(?:$|[._])").unwrap()
+    });
+    let untrusted_len_re = RS_UNTRUSTED_LEN_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[._])(?:input|in_[A-Za-z0-9_]*|data|payload|pkt|packet|msg|message|frame|body|calldata|wire|buf|buffer|bytes|raw|req|request|resp|response|stream|chunk|slice|header|ext|user|untrusted)\.(?:len|count|size)\(\)$").unwrap()
+    });
+    let inline_safe_re = RS_CAST_INLINE_SAFE_RE.get_or_init(|| {
+        Regex::new(r"&\s*(?:0x[fF]{2,8}\b|255\b|65535\b)|>>\s*\d+|\bas\s+u(?:8|16|32|64)\s*\)\s*<<|\b(?:saturating_|wrapping_)").unwrap()
+    });
+    let cast_bound_re = RS_CAST_BOUND_RE.get_or_init(|| {
+        Regex::new(r"\b(?:try_into|TryFrom)\b|\b(?:u8|u16|u32|i8|i16|i32)::MAX\b|(?:<=|<|>|>=)\s*(?:0x[fF]{2,8}\b|255\b|256\b|65535\b|65536\b)|\.(?:clamp|min)\s*\(").unwrap()
+    });
+    let fixed_buf_let_re = RS_FIXED_BUF_LET_RE.get_or_init(|| {
+        Regex::new(r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*\[[^;\]]+;\s*[1-9A-Za-z_][^;\]]*\]|=\s*(?:vec!)?\[[^;\]]+;\s*[1-9A-Za-z_]|=\s*(?:Vec|String)::with_capacity\s*\()").unwrap()
+    });
+    let nonempty_let_re = RS_NONEMPTY_LET_RE.get_or_init(|| {
+        Regex::new(r"\b(?:let\s+(?:mut\s+)?|Some\s*\(\s*)([A-Za-z_][A-Za-z0-9_]*)\s*\)?\s*=\s*[^\n;]*\.(?:captures|chunks_exact|windows|split)\s*\(").unwrap()
+    });
+    let local_vec_let_re = RS_LOCAL_VEC_LET_RE.get_or_init(|| {
+        Regex::new(r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*Vec<[^>\n]+>\s*)?=\s*(?:Vec::new\s*\(\s*\)|vec!\s*\[\s*\])").unwrap()
+    });
+    let ffi_panic_macro_re =
+        RS_FFI_PANIC_MACRO_RE.get_or_init(|| Regex::new(r"\b(?:unreachable|panic)!\s*\(").unwrap());
+    let unreachable_re =
+        RS_UNREACHABLE_RE.get_or_init(|| Regex::new(r"\bunreachable!\s*\(").unwrap());
+    let zero_index_re = RS_ZERO_INDEX_RE.get_or_init(|| {
+        Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\[\s*0\s*\]").unwrap()
+    });
+    let http_file_hint_re = RS_HTTP_FILE_HINT_RE.get_or_init(|| {
+        Regex::new(
+            r"\b(?:reqwest|ureq|hyper|tower_http|FollowRedirect|ClientBuilder|redirect::Policy)\b",
+        )
+        .unwrap()
+    });
+    let redirect_policy_re = RS_REDIRECT_POLICY_RE.get_or_init(|| {
+        Regex::new(r"\bredirect::Policy::(?:limited|default|custom)\s*\(|\bPolicy::(?:limited|default|custom)\s*\(|\bfollow_redirects\s*\(\s*true\s*\)").unwrap()
+    });
+    let http_client_re = RS_HTTP_CLIENT_RE.get_or_init(|| {
+        Regex::new(r"\b(?:reqwest::Client::(?:new|builder)|ClientBuilder::new|ureq::(?:AgentBuilder::new|builder))\s*\(").unwrap()
+    });
+    let cred_header_re = RS_CRED_HEADER_RE.get_or_init(|| {
+        Regex::new(r#"(?i)\b(?:bearer_auth|basic_auth|AUTHORIZATION|PROXY_AUTHORIZATION|COOKIE)\b|["'](?:authorization|cookie|x-api-key|proxy-authorization)["']"#).unwrap()
+    });
+    let redirect_safe_re = RS_REDIRECT_SAFE_RE.get_or_init(|| {
+        Regex::new(r"\bPolicy::none\s*\(|\bredirects\s*\(\s*0\s*\)|\bmax_redirects\s*\(\s*0\s*\)|(?:host_str|host\(\)|same_origin|cross_origin)[^\n]*(?:stop|error|remove|strip|AUTHORIZATION)").unwrap()
+    });
+
+    let non_code_and_test = collect_rust_comment_string_and_test_ranges(source);
+    let code_lines = mask_ranges_to_lines(source, &non_code_and_test);
+    let (mut fn_contexts, comment_and_test) =
+        collect_rust_fn_contexts_and_comment_test_ranges(source);
+    let lines_with_strings = mask_ranges_to_lines(source, &comment_and_test);
+
+    // Pick innermost enclosing function per 1-based line
+    fn_contexts.sort_by_key(|f| f.end_line.saturating_sub(f.start_line));
+
+    let file_has_http = lines_with_strings
+        .iter()
+        .any(|l| http_file_hint_re.is_match(l));
+
+    let mut findings = Vec::new();
+    let mut global_fixed_bufs: HashSet<String> = HashSet::new();
+    let mut global_nonempty_vars: HashSet<String> = HashSet::new();
+    let mut global_local_vecs: HashMap<String, usize> = HashMap::new();
+
+    for (idx0, line) in code_lines.iter().enumerate() {
+        let lineno = idx0 + 1;
+        let stripped = line.trim();
+        let line_ws = lines_with_strings
+            .get(idx0)
+            .map(String::as_str)
+            .unwrap_or(line);
+
+        if let Some(cap) = fixed_buf_let_re.captures(line) {
+            global_fixed_bufs.insert(cap[1].to_string());
+        }
+        if let Some(cap) = nonempty_let_re.captures(line) {
+            global_nonempty_vars.insert(cap[1].to_string());
+        }
+        if let Some(cap) = local_vec_let_re.captures(line) {
+            global_local_vecs.insert(cap[1].to_string(), lineno);
+        }
+
+        if stripped.is_empty() && line_ws.trim().is_empty() {
+            continue;
+        }
+        if !line_is_allowed(lineno, allowed_ranges) {
+            continue;
+        }
+
+        let fn_ctx = fn_contexts
+            .iter()
+            .find(|f| lineno >= f.start_line && lineno <= f.end_line);
+        let fn_start_idx = fn_ctx
+            .map(|f| f.start_line.saturating_sub(1))
+            .unwrap_or_else(|| idx0.saturating_sub(12));
+        let fn_prefix = code_lines[fn_start_idx..=idx0].join("\n");
+
+        // 5. RS-CAST-TRUNC
+        if !stripped.is_empty() && !const_decl_re.is_match(stripped) {
+            for cap in cast_re.captures_iter(line) {
+                let m_start = cap.get(0).map(|m| m.start()).unwrap_or(0);
+                let expr = &cap[1];
+                let target_ty = &cap[2];
+                let prefix_before = line[..m_start].trim_end();
+                if prefix_before.ends_with("::")
+                    || prefix_before.ends_with('$')
+                    || expr.chars().all(|c| !c.is_ascii_lowercase())
+                {
+                    continue;
+                }
+                let base_var = expr
+                    .split('.')
+                    .next()
+                    .unwrap_or(expr)
+                    .trim_end_matches("()");
+                if global_fixed_bufs.contains(base_var)
+                    || fn_ctx
+                        .map(|f| f.fixed_buf_vars.contains(base_var))
+                        .unwrap_or(false)
+                {
+                    continue;
+                }
+                if !(sens_expr_re.is_match(expr) || untrusted_len_re.is_match(expr)) {
+                    continue;
+                }
+                if inline_safe_re.is_match(line) {
+                    continue;
+                }
+                let fn_before = code_lines[fn_start_idx..idx0].join("\n");
+                let var_bounded = has_ident_bound_cmp(&fn_before, expr)
+                    || has_ident_bound_cmp(&fn_before, base_var);
+                if !cast_bound_re.is_match(&fn_prefix) && !var_bounded {
+                    findings.push(make_builtin_finding(
+                        "RS-CAST-TRUNC",
+                        rel_file,
+                        lineno,
+                        clip_line_snippet(raw_lines, idx0),
+                        format!(
+                            "Silent narrowing cast `{expr} as {target_ty}` without TryFrom or upper-bound guard"
+                        ),
+                    ));
+                    break;
+                }
+            }
+        }
+
+        // 6. RS-FFI-PANIC
+        let mut hit_panic = false;
+        if let Some(ctx) = fn_ctx {
+            if ctx.is_ffi_or_exported && ffi_panic_macro_re.is_match(line) {
+                findings.push(make_builtin_finding(
+                    "RS-FFI-PANIC",
+                    rel_file,
+                    lineno,
+                    clip_line_snippet(raw_lines, idx0),
+                    "Unwinding `panic!()`/`unreachable!()` across FFI/exported ABI boundary causes undefined behavior or abort".to_string(),
+                ));
+                hit_panic = true;
+            } else if ctx.has_raw_untrusted_param && unreachable_re.is_match(line) {
+                // Exclude nested exhaustive match refinements on string/byte literals
+                let near_prev = window_text(&lines_with_strings, idx0, 6, 0);
+                let is_literal_refinement = near_prev.contains("match ")
+                    && (near_prev.contains("\" =>") || near_prev.contains("' =>"));
+                if !is_literal_refinement {
+                    findings.push(make_builtin_finding(
+                        "RS-FFI-PANIC",
+                        rel_file,
+                        lineno,
+                        clip_line_snippet(raw_lines, idx0),
+                        "Production `unreachable!()` reachable from raw byte/pointer input parameter can panic on malformed input".to_string(),
+                    ));
+                    hit_panic = true;
+                }
+            }
+        } else if unreachable_re.is_match(line) {
+            findings.push(make_builtin_finding(
+                "RS-FFI-PANIC",
+                rel_file,
+                lineno,
+                clip_line_snippet(raw_lines, idx0),
+                "Production `unreachable!()` can panic on unexpected input".to_string(),
+            ));
+            hit_panic = true;
+        }
+
+        if !hit_panic && !stripped.is_empty() {
+            for cap in zero_index_re.captures_iter(line) {
+                let ident = &cap[1];
+                let root_ident = ident.split('.').next().unwrap_or(ident);
+                if root_ident.chars().all(|c| !c.is_ascii_lowercase())
+                    || global_fixed_bufs.contains(root_ident)
+                    || global_nonempty_vars.contains(root_ident)
+                {
+                    continue;
+                }
+                let is_local_unpopulated_vec = global_local_vecs
+                    .get(root_ident)
+                    .map(|&decl_line| {
+                        let min_ln = fn_ctx.map(|c| c.start_line).unwrap_or(1);
+                        decl_line >= min_ln
+                    })
+                    .unwrap_or(false);
+                let is_tracked_slice = fn_ctx
+                    .map(|ctx| {
+                        !ctx.fixed_buf_vars.contains(root_ident)
+                            && (ctx.slice_params.contains(root_ident) || is_local_unpopulated_vec)
+                    })
+                    .unwrap_or(is_local_unpopulated_vec);
+                if !is_tracked_slice {
+                    continue;
+                }
+                // Check if derived from chunks_exact / windows / captures / split or populated/guarded anywhere in enclosing fn prefix
+                if fn_prefix.contains("chunks_exact(")
+                    || fn_prefix.contains(".windows(")
+                    || fn_prefix.contains("Captures")
+                    || fn_prefix.contains("replace_all(")
+                {
+                    continue;
+                }
+                let fn_end_idx = fn_ctx
+                    .map(|f| f.end_line.min(code_lines.len()))
+                    .unwrap_or_else(|| (idx0 + 1).min(code_lines.len()));
+                let fn_full = code_lines[fn_start_idx..fn_end_idx].join("\n");
+                let is_guarded = has_rust_slice_guard(&fn_prefix, &fn_full, ident, root_ident);
+                // Also ensure private internal CLI arg forwarding `cmd: &[String]` -> `Command::new(&cmd[0])` isn't flagged unless pub/FFI
+                let is_private_cmd_helper = fn_ctx
+                    .map(|ctx| {
+                        !ctx.is_ffi_or_exported
+                            && line.contains("Command::new")
+                            && !code_lines[ctx.start_line.saturating_sub(1)]
+                                .trim_start()
+                                .starts_with("pub ")
+                    })
+                    .unwrap_or(false);
+                if !is_guarded && !is_private_cmd_helper {
+                    findings.push(make_builtin_finding(
+                        "RS-FFI-PANIC",
+                        rel_file,
+                        lineno,
+                        clip_line_snippet(raw_lines, idx0),
+                        format!(
+                            "Unguarded slice indexing `{ident}[0]` without `.is_empty()`/`.len()`/`.get()` guard"
+                        ),
+                    ));
+                    break;
+                }
+            }
+        }
+
+        // 7. RS-REDIRECT-LEAK
+        if file_has_http && !line_ws.trim().is_empty() {
+            if redirect_policy_re.is_match(line_ws) {
+                let win = window_text(&lines_with_strings, idx0, 15, 15);
+                if !redirect_safe_re.is_match(&win) {
+                    findings.push(make_builtin_finding(
+                        "RS-REDIRECT-LEAK",
+                        rel_file,
+                        lineno,
+                        clip_line_snippet(raw_lines, idx0),
+                        "HTTP redirect policy allows redirects without cross-origin credential stripping or host check".to_string(),
+                    ));
+                }
+            } else if http_client_re.is_match(line_ws) {
+                let win = window_text(&lines_with_strings, idx0, 10, 25);
+                if cred_header_re.is_match(&win) && !redirect_safe_re.is_match(&win) {
+                    findings.push(make_builtin_finding(
+                        "RS-REDIRECT-LEAK",
+                        rel_file,
+                        lineno,
+                        clip_line_snippet(raw_lines, idx0),
+                        "HTTP client sends Authorization/Cookie credentials with default redirects enabled (missing `Policy::none()`)".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+
+    findings
+}
+
+// ---------------------------------------------------------------------------
+// 3. Go Scanners (4 rules)
+// ---------------------------------------------------------------------------
+
+fn scan_go_rules(
+    rel_file: &str,
+    source: &str,
+    raw_lines: &[&str],
+    allowed_ranges: Option<&[(usize, usize)]>,
+) -> Vec<SecurityFinding> {
+    static GO_CAST_RE: OnceLock<Regex> = OnceLock::new();
+    static GO_SENSITIVE_VAL_RE: OnceLock<Regex> = OnceLock::new();
+    static GO_CAST_GUARD_RE: OnceLock<Regex> = OnceLock::new();
+    static GO_GRPC_CHAIN_RE: OnceLock<Regex> = OnceLock::new();
+    static GO_GRPC_DIRECT_SUB_RE: OnceLock<Regex> = OnceLock::new();
+    static GO_GRPC_ASSIGN_GET_RE: OnceLock<Regex> = OnceLock::new();
+    static GO_CT_SAFE_RE: OnceLock<Regex> = OnceLock::new();
+    static GO_SECRET_IDENT_RE: OnceLock<Regex> = OnceLock::new();
+    static GO_EQ_OP_RE: OnceLock<Regex> = OnceLock::new();
+    static GO_BYTES_EQ_RE: OnceLock<Regex> = OnceLock::new();
+    static GO_MAKE_ALLOC_RE: OnceLock<Regex> = OnceLock::new();
+    static GO_WIRE_LEN_RE: OnceLock<Regex> = OnceLock::new();
+
+    let cast_re = GO_CAST_RE.get_or_init(|| {
+        Regex::new(
+            r"\b(int64|int|int32|uint32|uint16|uint8)\s*\(\s*([A-Za-z_][A-Za-z0-9_.\(\)]*)\s*\)",
+        )
+        .unwrap()
+    });
+    let sens_val_re = GO_SENSITIVE_VAL_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:amount|amt|fee|budget|cltv|expiry|delta|locktime|timelock|timeout|height|block|sat|sats|msat|wei|bal|balance|cap|limit|total|rem|remaining|size|sz|count|cnt|num|offset|idx|port|nonce|gas|weight|quota|rate|duration|timestamp|u64|uint64|val|value)").unwrap()
+    });
+    let cast_guard_re = GO_CAST_GUARD_RE.get_or_init(|| {
+        Regex::new(r"\bmath\.Max(?:Int64|Int32|Int|Uint32|Uint16|Uint8)\b|0x7fffffff|0xffffffff|\b(?:safeCast|SafeInt64|CheckedCast)\b").unwrap()
+    });
+    let grpc_chain_re = GO_GRPC_CHAIN_RE.get_or_init(|| {
+        Regex::new(
+            r"\b(req|in|msg|pbReq|request)\.(Get[A-Z][A-Za-z0-9_]*\(\))\.([A-Z][A-Za-z0-9_]*)",
+        )
+        .unwrap()
+    });
+    let grpc_direct_re = GO_GRPC_DIRECT_SUB_RE.get_or_init(|| {
+        Regex::new(r"\b(req|in|pbReq|request)\.([A-Z][A-Za-z0-9_]*)\.([A-Z][A-Za-z0-9_]*)").unwrap()
+    });
+    let grpc_assign_re = GO_GRPC_ASSIGN_GET_RE.get_or_init(|| {
+        Regex::new(r"\b([a-zA-Z_][A-Za-z0-9_]*)\s*:=\s*(?:req|in|msg|pbReq|request)\.(Get[A-Z][A-Za-z0-9_]*)\(\)").unwrap()
+    });
+    let ct_safe_re = GO_CT_SAFE_RE
+        .get_or_init(|| Regex::new(r"\b(?:subtle\.ConstantTimeCompare|hmac\.Equal)\b").unwrap());
+    let secret_ident_re = GO_SECRET_IDENT_RE.get_or_init(|| {
+        Regex::new(r"(?i)\b[A-Za-z0-9_.]*(?:token|secret|macaroon|apikey|api_key|password|passwd|pwd|hmac|digest|preimage|bearer|credential|authkey|auth_key|sessionid|session_id|signingkey|signing_key|sharedkey|shared_key|webhooksig|webhook_sig|expectedsig|expected_sig)[A-Za-z0-9_]*\b").unwrap()
+    });
+    let eq_op_re = GO_EQ_OP_RE.get_or_init(|| {
+        Regex::new(r#"([A-Za-z0-9_.()]+)\s*(==|!=)\s*([A-Za-z0-9_.()"'`]+)"#).unwrap()
+    });
+    let bytes_eq_re = GO_BYTES_EQ_RE.get_or_init(|| {
+        Regex::new(r"\b(?:bytes\.Equal|strings\.EqualFold)\s*\(([^,]+),\s*([^)]+)\)").unwrap()
+    });
+    let make_alloc_re = GO_MAKE_ALLOC_RE.get_or_init(|| {
+        Regex::new(r"\bmake\s*\(\s*(?:\[\s*\][A-Za-z0-9_.*\[\]]+|map\[[^\]]+\][A-Za-z0-9_.*\[\]]+)\s*,\s*(?:0\s*,\s*)?([^,)]+)\)").unwrap()
+    });
+    let wire_len_re = GO_WIRE_LEN_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:\b(?:req|in|msg|pkt|wire|hdr|header|frame|payload|body)\.[A-Za-z0-9_().]+|^(?:count|num[A-Za-z0-9_]*|length|size|sz|total|cap[A-Za-z0-9_]*|items|entries|nItems|nBytes|nTx|allocLen|bufLen|msgLen|pktLen|payloadLen|frameLen|readLen)$)").unwrap()
+    });
+
+    let clean_lines = strip_comments_preserving_lines(source, "go", true);
+    let mut findings = Vec::new();
+    let mut grpc_sub_vars: HashMap<String, usize> = HashMap::new();
+
+    for (idx0, line) in clean_lines.iter().enumerate() {
+        let lineno = idx0 + 1;
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(cap) = grpc_assign_re.captures(line) {
+            grpc_sub_vars.insert(cap[1].to_string(), idx0);
+        }
+        if !line_is_allowed(lineno, allowed_ranges) {
+            continue;
+        }
+
+        // 8. GO-UINT64-SIGNWRAP
+        for cap in cast_re.captures_iter(line) {
+            let target_ty = &cap[1];
+            let arg = &cap[2];
+            if arg.starts_with("len(") || arg.starts_with("cap(") || arg.starts_with("time.") {
+                continue;
+            }
+            if !sens_val_re.is_match(arg) {
+                continue;
+            }
+            let win = window_text(&clean_lines, idx0, 6, 0);
+            let var_guarded = has_ident_bound_cmp(&win, arg);
+            if !cast_guard_re.is_match(&win) && !var_guarded {
+                findings.push(make_builtin_finding(
+                    "GO-UINT64-SIGNWRAP",
+                    rel_file,
+                    lineno,
+                    clip_line_snippet(raw_lines, idx0),
+                    format!(
+                        "Unchecked `{target_ty}({arg})` may wrap signedness or truncate uint64 value"
+                    ),
+                ));
+                break;
+            }
+        }
+
+        // 9. GO-GRPC-NIL-DEREF
+        let mut hit_nil = false;
+        if let Some(cap) = grpc_chain_re.captures(line) {
+            let root_obj = &cap[1];
+            let getter = &cap[2];
+            let field = &cap[3];
+            if !field.starts_with("Get") {
+                let win = window_text(&clean_lines, idx0, 6, 0);
+                let sub_name = getter
+                    .strip_prefix("Get")
+                    .and_then(|s| s.strip_suffix("()"))
+                    .unwrap_or(getter);
+                let guarded = has_ident_eq_nil(&win, &format!("{root_obj}.{getter}"))
+                    || has_ident_eq_nil(&win, &format!("{root_obj}.{sub_name}"))
+                    || win.contains(&format!("{root_obj}.{getter} == nil"))
+                    || win.contains(&format!("{root_obj}.{getter} != nil"));
+                if !guarded {
+                    findings.push(make_builtin_finding(
+                        "GO-GRPC-NIL-DEREF",
+                        rel_file,
+                        lineno,
+                        clip_line_snippet(raw_lines, idx0),
+                        format!(
+                            "Chained protobuf dereference `{root_obj}.{getter}.{field}` without nil check"
+                        ),
+                    ));
+                    hit_nil = true;
+                }
+            }
+        }
+        if !hit_nil {
+            if let Some(cap) = grpc_direct_re.captures(line) {
+                let root_obj = &cap[1];
+                let sub_field = &cap[2];
+                let leaf = &cap[3];
+                if !sub_field.starts_with("Get") && !leaf.starts_with("Get") {
+                    let win = window_text(&clean_lines, idx0, 6, 0);
+                    let guarded = has_ident_eq_nil(&win, &format!("{root_obj}.{sub_field}"));
+                    if !guarded {
+                        findings.push(make_builtin_finding(
+                            "GO-GRPC-NIL-DEREF",
+                            rel_file,
+                            lineno,
+                            clip_line_snippet(raw_lines, idx0),
+                            format!(
+                                "Direct protobuf sub-message access `{root_obj}.{sub_field}.{leaf}` without nil guard"
+                            ),
+                        ));
+                        hit_nil = true;
+                    }
+                }
+            }
+        }
+        if !hit_nil {
+            for (var, &assigned_idx) in &grpc_sub_vars {
+                if idx0 > assigned_idx
+                    && idx0 - assigned_idx <= 5
+                    && has_go_non_getter_deref(line, var)
+                {
+                    let between = clean_lines[assigned_idx..=idx0].join("\n");
+                    if !has_ident_eq_nil(&between, var) {
+                        findings.push(make_builtin_finding(
+                            "GO-GRPC-NIL-DEREF",
+                            rel_file,
+                            lineno,
+                            clip_line_snippet(raw_lines, idx0),
+                            format!(
+                                "Protobuf getter result `{var}` dereferenced without nil check"
+                            ),
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 10. GO-NONCT-SECRET
+        if !ct_safe_re.is_match(line) {
+            let mut hit_ct = false;
+            if let Some(bcap) = bytes_eq_re.captures(line) {
+                if secret_ident_re.is_match(&bcap[1]) || secret_ident_re.is_match(&bcap[2]) {
+                    findings.push(make_builtin_finding(
+                        "GO-NONCT-SECRET",
+                        rel_file,
+                        lineno,
+                        clip_line_snippet(raw_lines, idx0),
+                        "Non-constant-time `bytes.Equal`/`strings.EqualFold` on secret, token, or MAC value".to_string(),
+                    ));
+                    hit_ct = true;
+                }
+            }
+            if !hit_ct {
+                for ecap in eq_op_re.captures_iter(line) {
+                    let lhs = &ecap[1];
+                    let op = &ecap[2];
+                    let rhs = &ecap[3];
+                    if matches!(lhs, "\"\"" | "``" | "nil" | "0" | "true" | "false")
+                        || matches!(rhs, "\"\"" | "``" | "nil" | "0" | "true" | "false")
+                        || lhs.starts_with("len(")
+                        || rhs.starts_with("len(")
+                    {
+                        continue;
+                    }
+                    if secret_ident_re.is_match(lhs) || secret_ident_re.is_match(rhs) {
+                        findings.push(make_builtin_finding(
+                            "GO-NONCT-SECRET",
+                            rel_file,
+                            lineno,
+                            clip_line_snippet(raw_lines, idx0),
+                            format!(
+                                "Secret/token compared with non-constant-time `{op}` instead of `subtle.ConstantTimeCompare`"
+                            ),
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 11. GO-P2P-UNBOUNDED-ALLOC
+        if let Some(mcap) = make_alloc_re.captures(line) {
+            let len_expr = mcap[1].trim();
+            if !len_expr.chars().all(|c| c.is_ascii_digit())
+                && !len_expr.starts_with("len(")
+                && wire_len_re.is_match(len_expr)
+            {
+                let win = window_text(&clean_lines, idx0, 6, 0);
+                let guarded =
+                    has_ident_bound_cmp(&win, len_expr) || has_min_call_with_arg(&win, len_expr);
+                if !guarded {
+                    findings.push(make_builtin_finding(
+                        "GO-P2P-UNBOUNDED-ALLOC",
+                        rel_file,
+                        lineno,
+                        clip_line_snippet(raw_lines, idx0),
+                        format!(
+                            "`make(..., {len_expr})` allocates using external length without nearby upper bound"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    findings
+}
+
+// ---------------------------------------------------------------------------
+// 4. TypeScript / JavaScript Scanners (2 rules)
+// ---------------------------------------------------------------------------
+
+fn scan_ts_rules(
+    rel_file: &str,
+    source: &str,
+    raw_lines: &[&str],
+    allowed_ranges: Option<&[(usize, usize)]>,
+) -> Vec<SecurityFinding> {
+    static TS_LOWS_RE: OnceLock<Regex> = OnceLock::new();
+    static TS_LOWS_GUARD_RE: OnceLock<Regex> = OnceLock::new();
+    static TS_TEMPLATE_URL_RE: OnceLock<Regex> = OnceLock::new();
+    static TS_URL_HINT_RE: OnceLock<Regex> = OnceLock::new();
+    static TS_HTTP_SINK_RE: OnceLock<Regex> = OnceLock::new();
+    static TS_PATH_INTERP_RE: OnceLock<Regex> = OnceLock::new();
+    static TS_SAFE_INTERP_RE: OnceLock<Regex> = OnceLock::new();
+
+    let lows_re = TS_LOWS_RE.get_or_init(|| {
+        Regex::new(r"(?i)\blowS\s*[:=]\s*false\b|\ballowMalleable\s*[:=]\s*true\b|(?:ecdsa|secp256k1|verify|signature)[^{;\n]*\bstrict\s*:\s*false\b").unwrap()
+    });
+    let lows_guard_re = TS_LOWS_GUARD_RE.get_or_init(|| {
+        Regex::new(
+            r"\b(?:assertLowS|checkLowS|isLowS|hasLowS|normalizeS|enforceLowS|requireLowS)\s*\(",
+        )
+        .unwrap()
+    });
+    let tpl_url_re = TS_TEMPLATE_URL_RE.get_or_init(|| Regex::new(r"`([^`]*\$\{[^`]+)`").unwrap());
+    let url_hint_re = TS_URL_HINT_RE.get_or_init(|| {
+        Regex::new(r"(?i)https?://|/(?:api|v\d+|realms|users|accounts|orgs|repos|projects|tenants|tokens|auth|oauth|admin)/|\$\{\s*(?:baseUrl|apiUrl|origin|host|endpoint|serverUrl|url)\s*\}/").unwrap()
+    });
+    let http_sink_re = TS_HTTP_SINK_RE.get_or_init(|| {
+        Regex::new(r"\b(?:fetch|axios(?:\.\w+)?|new\s+URL|got(?:\.\w+)?|ky(?:\.\w+)?|request)\s*\(")
+            .unwrap()
+    });
+    let path_interp_re =
+        TS_PATH_INTERP_RE.get_or_init(|| Regex::new(r"/\$\{\s*([^}]+?)\s*\}").unwrap());
+    let safe_interp_re = TS_SAFE_INTERP_RE.get_or_init(|| {
+        Regex::new(r"^(?:encodeURIComponent\s*\(|Number\s*\(|parseInt\s*\(|Math\.|baseUrl|apiUrl|origin|host|endpoint|prefix|version)").unwrap()
+    });
+
+    let clean_lines = strip_comments_preserving_lines(source, "ts", false);
+    let mut findings = Vec::new();
+
+    for (idx0, line) in clean_lines.iter().enumerate() {
+        let lineno = idx0 + 1;
+        if line.trim().is_empty() || !line_is_allowed(lineno, allowed_ranges) {
+            continue;
+        }
+
+        // 12. TS-LOWS-MALLEABLE
+        if lows_re.is_match(line) {
+            let win = window_text(&clean_lines, idx0, 5, 5);
+            if !lows_guard_re.is_match(&win) {
+                findings.push(make_builtin_finding(
+                    "TS-LOWS-MALLEABLE",
+                    rel_file,
+                    lineno,
+                    clip_line_snippet(raw_lines, idx0),
+                    "ECDSA verification disables low-S canonicalization (`lowS: false`), permitting malleable signatures".to_string(),
+                ));
+            }
+        }
+
+        // 13. TS-URL-PATH-INJECT
+        for tcap in tpl_url_re.captures_iter(line) {
+            let tpl = &tcap[1];
+            if !(url_hint_re.is_match(tpl) || http_sink_re.is_match(line)) {
+                continue;
+            }
+            let mut reported = false;
+            for pcap in path_interp_re.captures_iter(tpl) {
+                let expr = pcap[1].trim();
+                if safe_interp_re.is_match(expr) {
+                    continue;
+                }
+                let win = window_text(&clean_lines, idx0, 6, 0);
+                let base_var: String = expr
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                let guarded = has_ts_url_param_guard(&win, &base_var);
+                if !guarded {
+                    findings.push(make_builtin_finding(
+                        "TS-URL-PATH-INJECT",
+                        rel_file,
+                        lineno,
+                        clip_line_snippet(raw_lines, idx0),
+                        format!(
+                            "Unencoded URL path interpolation `${{{expr}}}` without `encodeURIComponent` or allowlist validation"
+                        ),
+                    ));
+                    reported = true;
+                    break;
+                }
+            }
+            if reported {
+                break;
+            }
+        }
+    }
+
+    findings
+}
+
+// ---------------------------------------------------------------------------
+// 5. Python Scanner (1 rule: PY-REDIRECT-LEAK via Tree-sitter Python AST)
+// ---------------------------------------------------------------------------
+
+fn py_unquote_lower(raw: &str) -> String {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches(['b', 'B', 'r', 'R', 'u', 'U', 'f', 'F']);
+    let unq = trimmed
+        .strip_prefix("\"\"\"")
+        .and_then(|s| s.strip_suffix("\"\"\""))
+        .or_else(|| {
+            trimmed
+                .strip_prefix("'''")
+                .and_then(|s| s.strip_suffix("'''"))
+        })
+        .or_else(|| trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+        })
+        .unwrap_or(trimmed);
+    unq.trim().to_ascii_lowercase()
+}
+
+fn py_is_sensitive_header_name(s: &str) -> bool {
+    matches!(
+        s,
+        "authorization" | "cookie" | "x-api-key" | "proxy-authorization"
+    )
+}
+
+fn py_dict_has_sensitive_header(node: Node, src: &[u8]) -> bool {
+    if node.kind() != "dictionary" {
+        return false;
+    }
+    let mut cur = node.walk();
+    for ch in node.children(&mut cur) {
+        if ch.kind() == "pair" {
+            if let Some(k) = ch.child_by_field_name("key") {
+                if k.kind() == "string" {
+                    let key_s = py_unquote_lower(k.utf8_text(src).unwrap_or(""));
+                    if py_is_sensitive_header_name(&key_s) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn py_collect_scope_tokens(scope: Node, src: &[u8], out: &mut HashSet<String>) {
+    let mut stack = vec![scope];
+    while let Some(n) = stack.pop() {
+        match n.kind() {
+            "identifier" => {
+                if let Ok(s) = n.utf8_text(src) {
+                    out.insert(s.to_ascii_lowercase());
+                }
+            }
+            "string" => {
+                if let Ok(s) = n.utf8_text(src) {
+                    out.insert(py_unquote_lower(s));
+                }
+            }
+            _ => {}
+        }
+        let mut cur = n.walk();
+        for ch in n.children(&mut cur) {
+            if n != scope && ch.kind() == "function_definition" {
+                continue;
+            }
+            stack.push(ch);
+        }
+    }
+}
+
+fn py_collect_sensitive_vars(scope: Node, src: &[u8]) -> HashSet<String> {
+    let mut vars = HashSet::new();
+    let mut stack = vec![scope];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "assignment" {
+            let rhs_opt = n.child_by_field_name("right");
+            let lhs_opt = n.child_by_field_name("left");
+            if let (Some(lhs), Some(rhs)) = (lhs_opt, rhs_opt) {
+                if py_dict_has_sensitive_header(rhs, src) && lhs.kind() == "identifier" {
+                    if let Ok(name) = lhs.utf8_text(src) {
+                        vars.insert(name.to_string());
+                    }
+                }
+            }
+        }
+        let mut cur = n.walk();
+        for ch in n.children(&mut cur) {
+            if n != scope && ch.kind() == "function_definition" {
+                continue;
+            }
+            stack.push(ch);
+        }
+    }
+    vars
+}
+
+fn scan_python_rules(
+    rel_file: &str,
+    source: &str,
+    raw_lines: &[&str],
+    allowed_ranges: Option<&[(usize, usize)]>,
+) -> Vec<SecurityFinding> {
+    let mut parser = Parser::new();
+    if parser
+        .set_language(&tree_sitter_python::LANGUAGE.into())
+        .is_err()
+    {
+        return Vec::new();
+    }
+    let Some(tree) = parser.parse(source, None) else {
+        return Vec::new();
+    };
+    let src = source.as_bytes();
+    let root = tree.root_node();
+
+    let mut scopes = vec![root];
+    let mut walk_stack = vec![root];
+    while let Some(n) = walk_stack.pop() {
+        if n.kind() == "function_definition" {
+            scopes.push(n);
+        }
+        let mut cur = n.walk();
+        for ch in n.children(&mut cur) {
+            walk_stack.push(ch);
+        }
+    }
+
+    let mut findings = Vec::new();
+    let mut seen_lines: HashSet<usize> = HashSet::new();
+
+    for scope in scopes {
+        let mut tokens = HashSet::new();
+        py_collect_scope_tokens(scope, src, &mut tokens);
+        let has_origin_guard = [
+            "same_origin",
+            "rebuild_auth",
+            "strip_auth",
+            "check_origin",
+            "validate_redirect",
+        ]
+        .iter()
+        .any(|g| tokens.contains(*g))
+            || (tokens.contains("urlparse")
+                && (tokens.contains("netloc")
+                    || tokens.contains("hostname")
+                    || tokens.contains("host")));
+        if has_origin_guard {
+            continue;
+        }
+        let sensitive_vars = py_collect_sensitive_vars(scope, src);
+
+        let mut cstack = vec![scope];
+        while let Some(n) = cstack.pop() {
+            if n.kind() == "call" {
+                let lineno = n.start_position().row + 1;
+                if !seen_lines.contains(&lineno) && line_is_allowed(lineno, allowed_ranges) {
+                    if let (Some(fn_node), Some(args_node)) = (
+                        n.child_by_field_name("function"),
+                        n.child_by_field_name("arguments"),
+                    ) {
+                        if fn_node.kind() == "attribute" {
+                            let obj_txt = fn_node
+                                .child_by_field_name("object")
+                                .and_then(|o| o.utf8_text(src).ok())
+                                .unwrap_or("");
+                            let obj_low = obj_txt.to_ascii_lowercase();
+                            let method = fn_node
+                                .child_by_field_name("attribute")
+                                .and_then(|a| a.utf8_text(src).ok())
+                                .unwrap_or("");
+                            let is_http_method = matches!(
+                                method,
+                                "get" | "post" | "put" | "delete" | "patch" | "head" | "request"
+                            );
+                            let is_requests_like = is_http_method
+                                && (obj_low.contains("requests")
+                                    || obj_low.contains("session")
+                                    || obj_low.contains("sess"));
+                            let is_httpx_like = (is_http_method
+                                || matches!(method, "Client" | "AsyncClient"))
+                                && obj_low.contains("httpx");
+
+                            if is_requests_like || is_httpx_like {
+                                let mut has_creds = false;
+                                let mut allow_redirects: Option<bool> = None;
+                                let mut follow_redirects: Option<bool> = None;
+
+                                let mut acur = args_node.walk();
+                                for arg in args_node.children(&mut acur) {
+                                    if arg.kind() != "keyword_argument" {
+                                        continue;
+                                    }
+                                    let kw_name = arg
+                                        .child_by_field_name("name")
+                                        .and_then(|k| k.utf8_text(src).ok())
+                                        .unwrap_or("");
+                                    let Some(val_node) = arg.child_by_field_name("value") else {
+                                        continue;
+                                    };
+                                    let val_txt = val_node.utf8_text(src).unwrap_or("").trim();
+                                    match kw_name {
+                                        "auth" if val_txt != "None" => has_creds = true,
+                                        "headers" => {
+                                            if py_dict_has_sensitive_header(val_node, src)
+                                                || (val_node.kind() == "identifier"
+                                                    && sensitive_vars.contains(val_txt))
+                                            {
+                                                has_creds = true;
+                                            }
+                                        }
+                                        "allow_redirects" => {
+                                            allow_redirects = match val_txt {
+                                                "False" => Some(false),
+                                                "True" => Some(true),
+                                                _ => None,
+                                            };
+                                        }
+                                        "follow_redirects" => {
+                                            follow_redirects = match val_txt {
+                                                "False" => Some(false),
+                                                "True" => Some(true),
+                                                _ => None,
+                                            };
+                                        }
+                                        _ => {}
+                                    }
+                                }
+
+                                if has_creds {
+                                    if is_requests_like && allow_redirects != Some(false) {
+                                        seen_lines.insert(lineno);
+                                        findings.push(make_builtin_finding(
+                                            "PY-REDIRECT-LEAK",
+                                            rel_file,
+                                            lineno,
+                                            clip_line_snippet(raw_lines, lineno.saturating_sub(1)),
+                                            format!(
+                                                "`{obj_txt}.{method}` sends auth/cookie headers with redirects enabled (missing `allow_redirects=False`)"
+                                            ),
+                                        ));
+                                    } else if is_httpx_like && follow_redirects == Some(true) {
+                                        seen_lines.insert(lineno);
+                                        findings.push(make_builtin_finding(
+                                            "PY-REDIRECT-LEAK",
+                                            rel_file,
+                                            lineno,
+                                            clip_line_snippet(raw_lines, lineno.saturating_sub(1)),
+                                            format!(
+                                                "`{obj_txt}.{method}` sends auth/cookie headers with `follow_redirects=True` and no origin guard"
+                                            ),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut cur = n.walk();
+            for ch in n.children(&mut cur) {
+                if n != scope && ch.kind() == "function_definition" {
+                    continue;
+                }
+                cstack.push(ch);
+            }
+        }
+    }
+
+    findings.sort_by_key(|f| f.line);
+    findings
+}
+
+// ---------------------------------------------------------------------------
+// 6. Custom `--rulepack` Evaluation & Unified Entry Point
+// ---------------------------------------------------------------------------
+
+fn scan_custom_rules(
+    rel_file: &str,
+    file_lang: &str,
+    source: &str,
+    raw_lines: &[&str],
+    allowed_ranges: Option<&[(usize, usize)]>,
+    rules: &[CompiledCustomRule],
+) -> Vec<SecurityFinding> {
+    if rules.is_empty() {
+        return Vec::new();
+    }
+    let applicable: Vec<&CompiledCustomRule> = rules
+        .iter()
+        .filter(|r| {
+            (r.match_all_langs || r.norm_langs.contains(file_lang))
+                && !r.exclude_matcher.is_excluded_opts(rel_file, false)
+        })
+        .collect();
+    if applicable.is_empty() {
+        return Vec::new();
+    }
+
+    let clean_lines = match file_lang {
+        "rust" => {
+            let (_, comment_and_test) = collect_rust_fn_contexts_and_comment_test_ranges(source);
+            mask_ranges_to_lines(source, &comment_and_test)
+        }
+        _ => strip_comments_preserving_lines(source, file_lang, false),
+    };
+
+    let mut findings = Vec::new();
+    for (idx0, line) in clean_lines.iter().enumerate() {
+        let lineno = idx0 + 1;
+        if line.trim().is_empty() || !line_is_allowed(lineno, allowed_ranges) {
+            continue;
+        }
+        for rule in &applicable {
+            if !rule.pattern.is_match(line) {
+                continue;
+            }
+            if let Some(ref absent_re) = rule.require_absent {
+                let win = window_text(&clean_lines, idx0, 5, 5);
+                if absent_re.is_match(&win) {
+                    continue;
+                }
+            }
+            findings.push(SecurityFinding {
+                rule_id: rule.meta.id.clone(),
+                language: file_lang.to_string(),
+                severity: rule.meta.severity.clone(),
+                cwe: rule.meta.cwe.clone(),
+                title: rule.meta.title.clone(),
+                file: rel_file.to_string(),
+                line: lineno,
+                snippet: clip_line_snippet(raw_lines, idx0),
+                message: rule.meta.title.clone(),
+                remediation: rule.meta.remediation.clone(),
+                pack: rule.meta.pack.clone(),
+            });
+        }
+    }
+    findings
+}
+
+pub fn scan_text_security_rules(
+    rel_file: &str,
+    ext: &str,
+    source: &str,
+    allowed_ranges: Option<&[(usize, usize)]>,
+    engine: &SecurityRuleEngine,
+) -> Vec<SecurityFinding> {
+    if !engine.is_active() || source.is_empty() {
+        return Vec::new();
+    }
+    if source.len() as u64 > MAX_SCANNABLE_FILE_BYTES {
+        return Vec::new();
+    }
+    if is_security_test_or_generated_path(rel_file) {
+        return Vec::new();
+    }
+    let Some(lang) = lang_for_file_ext(ext) else {
+        return Vec::new();
+    };
+    let raw_lines: Vec<&str> = source
+        .split('\n')
+        .map(|l| l.trim_end_matches('\r'))
+        .collect();
+
+    let mut out = Vec::new();
+    if engine.include_builtin {
+        match lang {
+            "c" => out.extend(scan_c_rules(rel_file, source, &raw_lines, allowed_ranges)),
+            "rust" => out.extend(scan_rust_rules(
+                rel_file,
+                source,
+                &raw_lines,
+                allowed_ranges,
+            )),
+            "go" => out.extend(scan_go_rules(rel_file, source, &raw_lines, allowed_ranges)),
+            "ts" => out.extend(scan_ts_rules(rel_file, source, &raw_lines, allowed_ranges)),
+            "py" => out.extend(scan_python_rules(
+                rel_file,
+                source,
+                &raw_lines,
+                allowed_ranges,
+            )),
+            _ => {}
+        }
+    }
+    if !engine.custom_rules.is_empty() {
+        out.extend(scan_custom_rules(
+            rel_file,
+            lang,
+            source,
+            &raw_lines,
+            allowed_ranges,
+            &engine.custom_rules,
+        ));
+    }
+    out.sort_by(|a, b| {
+        a.file
+            .cmp(&b.file)
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.rule_id.cmp(&b.rule_id))
+    });
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scan_one(rel: &str, ext: &str, code: &str) -> Vec<SecurityFinding> {
+        let eng = SecurityRuleEngine::builtin_only();
+        scan_text_security_rules(rel, ext, code, None, &eng)
+    }
+
+    #[test]
+    fn catalog_exposes_all_14_deterministic_rules() {
+        let eng = SecurityRuleEngine::builtin_only();
+        let cat = eng.active_rule_catalog();
+        assert_eq!(cat.len(), 14);
+        let ids: Vec<&str> = cat.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "C-INT-TRUNC",
+                "C-PREFIX-CMP",
+                "C-AEAD-RESIDUAL",
+                "C-UNBOUNDED-COPY",
+                "RS-CAST-TRUNC",
+                "RS-FFI-PANIC",
+                "RS-REDIRECT-LEAK",
+                "GO-UINT64-SIGNWRAP",
+                "GO-GRPC-NIL-DEREF",
+                "GO-NONCT-SECRET",
+                "GO-P2P-UNBOUNDED-ALLOC",
+                "TS-LOWS-MALLEABLE",
+                "TS-URL-PATH-INJECT",
+                "PY-REDIRECT-LEAK",
+            ]
+        );
+    }
+
+    #[test]
+    fn c_four_rules_positive_and_negative_controls() {
+        // 1. C-INT-TRUNC
+        let vuln_trunc = "void copy_pkt(uint8_t *dst, const uint8_t *src, size_t payload_len, size_t offset) {\n    uint16_t n = (uint16_t)payload_len;\n    memcpy(dst, src, payload_len - offset);\n}\n";
+        let hits = scan_one("src/pkt.c", "c", vuln_trunc);
+        assert!(hits
+            .iter()
+            .any(|h| h.rule_id == "C-INT-TRUNC" && h.line == 2));
+        assert!(hits
+            .iter()
+            .any(|h| h.rule_id == "C-INT-TRUNC" && h.line == 3));
+
+        let safe_trunc = "void copy_pkt(uint8_t *dst, const uint8_t *src, size_t payload_len, size_t offset) {\n    if (payload_len > UINT16_MAX || offset > payload_len) return;\n    uint16_t n = (uint16_t)payload_len;\n    memcpy(dst, src, payload_len - offset);\n}\n";
+        assert!(scan_one("src/pkt.c", "c", safe_trunc)
+            .iter()
+            .all(|h| h.rule_id != "C-INT-TRUNC"));
+
+        // 2. C-PREFIX-CMP
+        let vuln_prefix = "int is_admin(const char *role, const char *expected) {\n    return strncmp(role, expected, strlen(expected)) == 0;\n}\n";
+        assert!(scan_one("src/auth.c", "c", vuln_prefix)
+            .iter()
+            .any(|h| h.rule_id == "C-PREFIX-CMP"));
+
+        let safe_prefix = "int is_admin(const char *role, const char *expected) {\n    if (strlen(role) != strlen(expected)) return 0;\n    return strncmp(role, expected, strlen(expected)) == 0;\n}\n";
+        assert!(scan_one("src/auth.c", "c", safe_prefix)
+            .iter()
+            .all(|h| h.rule_id != "C-PREFIX-CMP"));
+
+        // 3. C-AEAD-RESIDUAL
+        let vuln_aead = "int open_msg(uint8_t *out, size_t out_len) {\n    int rc = aes_gcm_decrypt(out, out_len);\n    if (rc != 0) {\n        return -1;\n    }\n    return 0;\n}\n";
+        assert!(scan_one("src/crypto.c", "c", vuln_aead)
+            .iter()
+            .any(|h| h.rule_id == "C-AEAD-RESIDUAL"));
+
+        let safe_aead = "int open_msg(uint8_t *out, size_t out_len) {\n    int rc = aes_gcm_decrypt(out, out_len);\n    if (rc != 0) {\n        explicit_bzero(out, out_len);\n        return -1;\n    }\n    return 0;\n}\n";
+        assert!(scan_one("src/crypto.c", "c", safe_aead)
+            .iter()
+            .all(|h| h.rule_id != "C-AEAD-RESIDUAL"));
+
+        // 4. C-UNBOUNDED-COPY (plus comment & test-path exclusion)
+        let vuln_copy = "void set_name(char *dst, const char *src) {\n    // strcpy(dst, src);\n    strcpy(dst, src);\n}\n";
+        let copy_hits = scan_one("src/str.c", "c", vuln_copy);
+        assert_eq!(copy_hits.len(), 1);
+        assert_eq!(copy_hits[0].rule_id, "C-UNBOUNDED-COPY");
+        assert_eq!(copy_hits[0].line, 3);
+        assert!(scan_one("tests/test_str.c", "c", vuln_copy).is_empty());
+
+        let safe_copy = "void set_name(char *dst, const char *src) {\n    if (strlen(src) < sizeof(dst_buf)) {\n        strcpy(dst, src);\n    }\n}\n";
+        assert!(scan_one("src/str.c", "c", safe_copy)
+            .iter()
+            .all(|h| h.rule_id != "C-UNBOUNDED-COPY"));
+    }
+
+    #[test]
+    fn rust_three_rules_positive_negative_and_cfg_test_skip() {
+        // 5. RS-CAST-TRUNC
+        let vuln_cast = "pub fn encode_frame(payload: &[u8], amount: u64) -> (u16, u32) {\n    let n = payload.len() as u16;\n    let a = amount as u32;\n    (n, a)\n}\n";
+        let cast_hits = scan_one("src/codec.rs", "rs", vuln_cast);
+        assert_eq!(
+            cast_hits
+                .iter()
+                .filter(|h| h.rule_id == "RS-CAST-TRUNC")
+                .count(),
+            2
+        );
+
+        let safe_cast = "pub fn encode_frame(payload: &[u8], amount: u64) -> Result<(u16, u32), &'static str> {\n    if payload.len() > u16::MAX as usize || amount > u32::MAX as u64 { return Err(\"overflow\"); }\n    let buf = [0u8; 64];\n    let _cap = buf.len() as u32;\n    Ok((payload.len() as u16, amount as u32))\n}\n";
+        assert!(scan_one("src/codec.rs", "rs", safe_cast)
+            .iter()
+            .all(|h| h.rule_id != "RS-CAST-TRUNC"));
+
+        // 6. RS-FFI-PANIC (skips #[cfg(test)])
+        let vuln_ffi = "#[no_mangle]\npub extern \"C\" fn parse_abi(pkt: *const u8) -> u8 {\n    unreachable!()\n}\npub fn first_byte(packet: &[u8]) -> u8 {\n    packet[0]\n}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { let v: Vec<u8> = vec![]; let _ = v[0]; unreachable!(); }\n}\n";
+        let ffi_hits = scan_one("src/ffi.rs", "rs", vuln_ffi);
+        let ffi_lines: Vec<usize> = ffi_hits
+            .iter()
+            .filter(|h| h.rule_id == "RS-FFI-PANIC")
+            .map(|h| h.line)
+            .collect();
+        assert_eq!(ffi_lines, vec![3, 6]);
+
+        let safe_ffi = "pub fn first_byte(packet: &[u8]) -> Option<u8> {\n    if packet.is_empty() { return None; }\n    Some(packet[0])\n}\n";
+        assert!(scan_one("src/ffi.rs", "rs", safe_ffi)
+            .iter()
+            .all(|h| h.rule_id != "RS-FFI-PANIC"));
+
+        // 7. RS-REDIRECT-LEAK (and ignores non-HTTP ActivePolicy::default())
+        let vuln_redir = "use reqwest::redirect;\npub fn build_client(tok: &str) {\n    let c = reqwest::Client::builder().redirect(redirect::Policy::limited(5)).build().unwrap();\n    let _ = c.get(\"https://example.com\").bearer_auth(tok);\n}\n";
+        assert!(scan_one("src/http.rs", "rs", vuln_redir)
+            .iter()
+            .any(|h| h.rule_id == "RS-REDIRECT-LEAK"));
+
+        let safe_redir = "use reqwest::redirect;\npub fn build_client(tok: &str) {\n    let c = reqwest::Client::builder().redirect(redirect::Policy::none()).build().unwrap();\n    let _ = c.get(\"https://example.com\").bearer_auth(tok);\n}\npub fn local_policy() { let _ = ActivePolicy::default(); }\n";
+        assert!(scan_one("src/http.rs", "rs", safe_redir)
+            .iter()
+            .all(|h| h.rule_id != "RS-REDIRECT-LEAK"));
+    }
+
+    #[test]
+    fn go_four_rules_positive_and_negative_controls() {
+        // 8. GO-UINT64-SIGNWRAP
+        let vuln_go_cast =
+            "package p\nfunc calc(amount uint64) int64 {\n    return int64(amount)\n}\n";
+        assert!(scan_one("pkg/math.go", "go", vuln_go_cast)
+            .iter()
+            .any(|h| h.rule_id == "GO-UINT64-SIGNWRAP"));
+        let safe_go_cast = "package p\nimport \"math\"\nfunc calc(amount uint64) int64 {\n    if amount > math.MaxInt64 { return 0 }\n    return int64(amount)\n}\n";
+        assert!(scan_one("pkg/math.go", "go", safe_go_cast)
+            .iter()
+            .all(|h| h.rule_id != "GO-UINT64-SIGNWRAP"));
+
+        // 9. GO-GRPC-NIL-DEREF
+        let vuln_grpc =
+            "package p\nfunc handle(req * Req) string {\n    return req.GetMeta().TraceId\n}\n";
+        assert!(scan_one("pkg/rpc.go", "go", vuln_grpc)
+            .iter()
+            .any(|h| h.rule_id == "GO-GRPC-NIL-DEREF"));
+        let safe_grpc = "package p\nfunc handle(req *Req) string {\n    if req.GetMeta() == nil { return \"\" }\n    return req.GetMeta().TraceId\n}\n";
+        assert!(scan_one("pkg/rpc.go", "go", safe_grpc)
+            .iter()
+            .all(|h| h.rule_id != "GO-GRPC-NIL-DEREF"));
+
+        // 10. GO-NONCT-SECRET
+        let vuln_secret = "package p\nfunc verify(apiToken string, expected string) bool {\n    return apiToken == expected\n}\n";
+        assert!(scan_one("pkg/auth.go", "go", vuln_secret)
+            .iter()
+            .any(|h| h.rule_id == "GO-NONCT-SECRET"));
+        let safe_secret = "package p\nimport \"crypto/subtle\"\nfunc verify(apiToken []byte, expected []byte) bool {\n    if len(apiToken) == 0 { return false }\n    return subtle.ConstantTimeCompare(apiToken, expected) == 1\n}\n";
+        assert!(scan_one("pkg/auth.go", "go", safe_secret)
+            .iter()
+            .all(|h| h.rule_id != "GO-NONCT-SECRET"));
+
+        // 11. GO-P2P-UNBOUNDED-ALLOC
+        let vuln_alloc = "package p\nfunc readFrame(req *Frame) [][]byte {\n    return make([][]byte, req.Count)\n}\n";
+        assert!(scan_one("pkg/p2p.go", "go", vuln_alloc)
+            .iter()
+            .any(|h| h.rule_id == "GO-P2P-UNBOUNDED-ALLOC"));
+        let safe_alloc = "package p\nfunc readFrame(req *Frame) [][]byte {\n    if req.Count > maxItems { return nil }\n    return make([][]byte, req.Count)\n}\n";
+        assert!(scan_one("pkg/p2p.go", "go", safe_alloc)
+            .iter()
+            .all(|h| h.rule_id != "GO-P2P-UNBOUNDED-ALLOC"));
+    }
+
+    #[test]
+    fn ts_and_python_three_rules_positive_and_negative_controls() {
+        // 12. TS-LOWS-MALLEABLE
+        let vuln_lows = "export function checkSig(sig: Uint8Array, msg: Uint8Array, pub: Uint8Array) {\n  return secp256k1.verify(sig, msg, pub, { lowS: false });\n}\n";
+        assert!(scan_one("src/sig.ts", "ts", vuln_lows)
+            .iter()
+            .any(|h| h.rule_id == "TS-LOWS-MALLEABLE"));
+        let safe_lows = "export function checkSig(sig: Uint8Array, msg: Uint8Array, pub: Uint8Array) {\n  return secp256k1.verify(sig, msg, pub, { lowS: true });\n}\n";
+        assert!(scan_one("src/sig.ts", "ts", safe_lows)
+            .iter()
+            .all(|h| h.rule_id != "TS-LOWS-MALLEABLE"));
+
+        // 13. TS-URL-PATH-INJECT
+        let vuln_url = "export async function getUser(baseUrl: string, userId: string) {\n  return fetch(`${baseUrl}/api/v1/users/${userId}/profile`);\n}\n";
+        assert!(scan_one("src/api.ts", "ts", vuln_url)
+            .iter()
+            .any(|h| h.rule_id == "TS-URL-PATH-INJECT"));
+        let safe_url = "export async function getUser(baseUrl: string, userId: string) {\n  return fetch(`${baseUrl}/api/v1/users/${encodeURIComponent(userId)}/profile`);\n}\n";
+        assert!(scan_one("src/api.ts", "ts", safe_url)
+            .iter()
+            .all(|h| h.rule_id != "TS-URL-PATH-INJECT"));
+
+        // 14. PY-REDIRECT-LEAK
+        let vuln_py = "import requests\ndef fetch_data(url: str, tok: str):\n    hdrs = {'Authorization': f'Bearer {tok}'}\n    return requests.get(\n        url,\n        headers=hdrs,\n    )\n";
+        assert!(scan_one("app/client.py", "py", vuln_py)
+            .iter()
+            .any(|h| h.rule_id == "PY-REDIRECT-LEAK" && h.line == 4));
+        let safe_py = "import requests\ndef fetch_data(url: str, tok: str):\n    hdrs = {'Authorization': f'Bearer {tok}'}\n    return requests.get(url, headers=hdrs, allow_redirects=False)\n";
+        assert!(scan_one("app/client.py", "py", safe_py)
+            .iter()
+            .all(|h| h.rule_id != "PY-REDIRECT-LEAK"));
+    }
+
+    #[test]
+    fn custom_rulepack_enforces_schema_regex_size_limit_and_2mb_cap() {
+        let pack_json = r#"{
+            "schema_version": 1,
+            "pack_name": "pro-test-pack",
+            "rules": [
+                {
+                    "id": "PRO-PY-UNSAFE-YAML",
+                    "languages": ["python"],
+                    "severity": "high",
+                    "cwe": "CWE-502",
+                    "title": "Unsafe yaml.load without SafeLoader",
+                    "remediation": "Use yaml.safe_load or Loader=yaml.SafeLoader.",
+                    "pattern": "\\byaml\\.load\\s*\\(",
+                    "require_absent": "\\bSafeLoader\\b",
+                    "exclude_paths": ["legacy/*"]
+                }
+            ]
+        }"#;
+        let mut eng = SecurityRuleEngine::default();
+        eng.load_rulepack_str(pack_json).expect("valid rulepack");
+
+        let hits = scan_text_security_rules(
+            "app/cfg.py",
+            "py",
+            "import yaml\ndata = yaml.load(raw)\n",
+            None,
+            &eng,
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].rule_id, "PRO-PY-UNSAFE-YAML");
+        assert_eq!(hits[0].pack.as_deref(), Some("pro-test-pack"));
+
+        // require_absent suppresses guarded call
+        assert!(scan_text_security_rules(
+            "app/cfg.py",
+            "py",
+            "import yaml\ndata = yaml.load(raw, Loader=yaml.SafeLoader)\n",
+            None,
+            &eng,
+        )
+        .is_empty());
+
+        // exclude_paths skips matching path
+        assert!(scan_text_security_rules(
+            "legacy/cfg.py",
+            "py",
+            "import yaml\ndata = yaml.load(raw)\n",
+            None,
+            &eng,
+        )
+        .is_empty());
+
+        // Oversized >2MB source is skipped
+        let huge = "a".repeat((MAX_SCANNABLE_FILE_BYTES as usize) + 64);
+        assert!(scan_text_security_rules("app/huge.py", "py", &huge, None, &eng).is_empty());
+
+        // Anti-ReDoS compiled size_limit(1 << 20) rejects huge state-explosion regex
+        let redos_json = r#"{
+            "schema_version": 1,
+            "pack_name": "redos-pack",
+            "rules": [{
+                "id": "BAD-REDOS",
+                "languages": ["python"],
+                "severity": "high",
+                "cwe": "CWE-400",
+                "title": "Oversized DFA",
+                "remediation": "N/A",
+                "pattern": "\\w{800}{800}"
+            }]
+        }"#;
+        let mut bad_eng = SecurityRuleEngine::default();
+        assert!(bad_eng.load_rulepack_str(redos_json).is_err());
+
+        // Reject unsupported schema_version
+        let bad_ver = r#"{"schema_version": 2, "pack_name": "p", "rules": []}"#;
+        assert!(bad_eng.load_rulepack_str(bad_ver).is_err());
+
+        // Reject >256 rules in a single rulepack
+        let mut many_rules = Vec::new();
+        for i in 0..257 {
+            many_rules.push(format!(
+                r#"{{"id":"R-{i}","languages":["rust"],"severity":"low","cwe":"CWE-1","title":"t","remediation":"r","pattern":"foo"}}"#
+            ));
+        }
+        let oversized_pack = format!(
+            r#"{{"schema_version":1,"pack_name":"too-many","rules":[{}]}}"#,
+            many_rules.join(",")
+        );
+        assert!(bad_eng.load_rulepack_str(&oversized_pack).is_err());
+    }
+
+    #[test]
+    fn hardening_utf8_boundary_rust_lifetimes_and_c_strlen_scope_reset() {
+        // 1. UTF-8 multibyte identifiers around 600-byte goto cleanup tail never panic
+        let filler = format!("    int 变量_{} = 1;\n", "甲乙丙丁戊己庚辛壬癸".repeat(6));
+        let utf8_aead = format!(
+            "int dec(uint8_t *out, size_t len) {{\n    int rc = aes_gcm_decrypt(out, len);\n    if (rc != 0) goto cleanup;\n    return 0;\ncleanup:\n{}    explicit_bzero(out, len);\n    return -1;\n}}\n",
+            filler.repeat(3)
+        );
+        let hits = scan_one("src/utf8_aead.c", "c", &utf8_aead);
+        assert!(hits.iter().all(|h| h.rule_id != "C-AEAD-RESIDUAL"));
+
+        // 2. Rust lifetimes `'a` / `'static` do not swallow subsequent code in strip_comments_preserving_lines
+        let stripped = strip_comments_preserving_lines(
+            "pub fn parse<'a>(s: &'a str, sep: char) -> &'static str {\n    let ch = '\\'';\n    unsafe_sink(s); // trailing comment\n}\n",
+            "rust",
+            false,
+        );
+        assert!(stripped[2].contains("unsafe_sink(s);"));
+        assert!(!stripped[2].contains("trailing comment"));
+
+        // 3. C-PREFIX-CMP resets `strlen_vars` across `}` function boundaries and non-strlen reassignment
+        let cross_fn_c = "int f1(const char *a) {\n    size_t n = strlen(a);\n    return (int)n;\n}\nint f2(const char *x, const char *y, size_t n) {\n    return strncmp(x, y, n);\n}\nint f3(const char *x, const char *y) {\n    size_t k = strlen(x);\n    k = 4;\n    return strncmp(x, y, k);\n}\n";
+        assert!(scan_one("src/scope.c", "c", cross_fn_c)
+            .iter()
+            .all(|h| h.rule_id != "C-PREFIX-CMP"));
+    }
+}

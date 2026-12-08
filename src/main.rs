@@ -96,6 +96,11 @@ enum TopCmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Deterministic static security scanner (14 zero-FP CWE rules + Git-Diff + SARIF 2.1.0 + `--rulepack`)
+    Scan {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Run commands with UTF-8 lock, Bash-in-PowerShell auto-heal, port unlock & log compression
     Exec {
         #[arg(short = 'c', long = "cmd")]
@@ -342,6 +347,15 @@ fn dispatch_primitive(name: &str, tail_args: &[String]) -> Option<i32> {
             stats_kind = "atlas";
             Some(ap_atlas::run_cli(&sub_argv))
         }
+        "scan" => {
+            let mut scan_argv = Vec::with_capacity(tail_args.len() + 2);
+            scan_argv.push("atlas".to_string());
+            scan_argv.push("scan".to_string());
+            scan_argv.extend_from_slice(tail_args);
+            stats_kind = "atlas";
+            stats_sub = Some("scan");
+            Some(ap_atlas::run_cli(&scan_argv))
+        }
         "probe" => {
             if tail_args.first().map(String::as_str) == Some("archive-diff") {
                 let mut diff_argv = Vec::with_capacity(tail_args.len());
@@ -359,7 +373,7 @@ fn dispatch_primitive(name: &str, tail_args: &[String]) -> Option<i32> {
         _ => None,
     };
     if let Some(rc) = code {
-        if !is_help && !from_mcp {
+        if !is_help && !from_mcp && !cfg!(test) {
             let sub_action = stats_sub
                 .or_else(|| tail_args.first().map(String::as_str))
                 .unwrap_or("");
@@ -488,6 +502,13 @@ fn main() {
             sub_argv.extend(sub);
             ap_atlas::run_cli(&sub_argv)
         }
+        TopCmd::Scan { args: sub } => {
+            let mut sub_argv = Vec::with_capacity(sub.len() + 2);
+            sub_argv.push("atlas".to_string());
+            sub_argv.push("scan".to_string());
+            sub_argv.extend(sub);
+            ap_atlas::run_cli(&sub_argv)
+        }
         TopCmd::Exec { .. } => exec::run_cli(&args[1..]),
         TopCmd::Undo { .. } => undo::run_cli(&args[1..]),
         TopCmd::Status { dir, home } => install::cmd_status(dir.as_deref(), home.as_deref()),
@@ -564,5 +585,95 @@ mod tests {
             ],
         );
         assert_eq!(rc, Some(0));
+    }
+
+    #[test]
+    fn top_cli_scan_command_writes_sarif_and_enforces_fail_on_gate() {
+        let parsed = TopCli::try_parse_from([
+            "ap",
+            "scan",
+            ".",
+            "--sarif",
+            "out.sarif",
+            "--fail-on",
+            "high",
+        ])
+        .expect("ap scan parses");
+        match parsed.cmd {
+            TopCmd::Scan { args } => {
+                assert_eq!(args, vec![".", "--sarif", "out.sarif", "--fail-on", "high"]);
+            }
+            other => panic!("expected TopCmd::Scan, got {other:?}"),
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let sarif_path = tmp.path().join("report.sarif");
+
+        // 1. Clean code -> exit 0 & valid SARIF 2.1.0 with 0 results
+        std::fs::write(
+            src_dir.join("safe.rs"),
+            "pub fn safe_head(buf: &[u8]) -> Option<u8> {\n    if buf.is_empty() { return None; }\n    Some(buf[0])\n}\n",
+        )
+        .unwrap();
+        let rc_clean = dispatch_primitive(
+            "scan",
+            &[
+                tmp.path().to_string_lossy().to_string(),
+                "--sarif".to_string(),
+                sarif_path.to_string_lossy().to_string(),
+                "--fail-on".to_string(),
+                "high".to_string(),
+                "--json".to_string(),
+            ],
+        );
+        assert_eq!(rc_clean, Some(0));
+        let clean_sarif: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&sarif_path).unwrap()).unwrap();
+        assert_eq!(clean_sarif["version"], "2.1.0");
+        assert_eq!(
+            clean_sarif["runs"][0]["results"].as_array().unwrap().len(),
+            0
+        );
+
+        // 2. Vulnerable C + custom rulepack -> exit 1 on `--fail-on high` & SARIF records both
+        std::fs::write(
+            src_dir.join("vuln.c"),
+            "void copy_name(char *dst, const char *src) {\n    strcpy(dst, src);\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src_dir.join("loader.py"),
+            "import yaml\ndef parse_cfg(raw: str):\n    return yaml.load(raw)\n",
+        )
+        .unwrap();
+        let pack_path = tmp.path().join("custom.json");
+        std::fs::write(
+            &pack_path,
+            r#"{"schema_version":1,"pack_name":"ci-pack","rules":[{"id":"CI-YAML-LOAD","languages":["python"],"severity":"high","cwe":"CWE-502","title":"Unsafe yaml.load","remediation":"Use yaml.safe_load","pattern":"\\byaml\\.load\\s*\\(","require_absent":"\\bSafeLoader\\b"}]}"#,
+        )
+        .unwrap();
+
+        let rc_vuln = dispatch_primitive(
+            "scan",
+            &[
+                tmp.path().to_string_lossy().to_string(),
+                "--rulepack".to_string(),
+                pack_path.to_string_lossy().to_string(),
+                "--sarif".to_string(),
+                sarif_path.to_string_lossy().to_string(),
+                "--fail-on".to_string(),
+                "high".to_string(),
+                "--json".to_string(),
+            ],
+        );
+        assert_eq!(rc_vuln, Some(1));
+        let vuln_sarif: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&sarif_path).unwrap()).unwrap();
+        let results = vuln_sarif["runs"][0]["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().any(|r| r["ruleId"] == "C-UNBOUNDED-COPY"));
+        assert!(results.iter().any(|r| r["ruleId"] == "CI-YAML-LOAD"));
     }
 }

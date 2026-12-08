@@ -29,8 +29,8 @@
 - **Scoop（Windows 原生 Bucket）：** `scoop bucket add xgbtxy-ap https://github.com/xgbtxy/ap && scoop install xgbtxy-ap/ap` *（支持 `scoop update ap` 自动更新）*
 - **Homebrew（macOS/Linux 原生 Tap）：** `brew tap xgbtxy/ap https://github.com/xgbtxy/ap && brew install ap`
 - **Docker / GHCR MCP（`linux/amd64` + `linux/arm64`，38 个工具）：** `docker run -i --rm ghcr.io/xgbtxy/ap:latest`（挂载本地仓库可附加 `-v "$PWD:/workspace:ro"`）。
-- **Cargo：** `cargo install --git https://github.com/xgbtxy/ap --tag v2.109.0 --locked`
-- **发布二进制 + 校验和：** 从 [v2.109.0](https://github.com/xgbtxy/ap/releases/tag/v2.109.0) 下载，对照 `SHA256SUMS` 校验（`sha256sum -c SHA256SUMS --ignore-missing`，Windows 用 `Get-FileHash -Algorithm SHA256`）。
+- **Cargo：** `cargo install --git https://github.com/xgbtxy/ap --tag v2.110.0 --locked`
+- **发布二进制 + 校验和：** 从 [v2.110.0](https://github.com/xgbtxy/ap/releases/tag/v2.110.0) 下载，对照 `SHA256SUMS` 校验（`sha256sum -c SHA256SUMS --ignore-missing`，Windows 用 `Get-FileHash -Algorithm SHA256`）。
 - **Antigravity：** 复制自包含 [`plugin/`](./plugin/plugin.json) 包并运行 `plugin/install.ps1` / `plugin/install.sh`。
 
 **一行快装（跟随 `main`，未固定版本）：**
@@ -195,6 +195,19 @@ ap audit --maintainer
   - [Pi 运行时维护 (`docs/PI_RUNTIME.zh-CN.md`)](./docs/PI_RUNTIME.zh-CN.md) | [Pi Runtime Maintenance (`docs/PI_RUNTIME.md`)](./docs/PI_RUNTIME.md)
 
 </details>
+
+## 零 Token 确定性静态安全扫描（`ap scan`、SARIF 2.1.0 与 GitHub Action）
+
+无需消耗任何大模型 Token、**100% 本地离线零上传**，毫秒级完成跨 C/C++、Rust、Go、TypeScript/JavaScript 与 Python 的高置信度防御性静态安全扫描，支持全仓扫描或仅针对 PR 变更行精准门禁：
+
+```bash
+# 全仓或 Git 增量变更行扫描，原生导出 OASIS SARIF 2.1.0 并按 High 级别拦截 CI：
+ap scan . --sarif ap-scan.sarif --fail-on high
+ap scan . --diff-ref origin/main...HEAD --sarif pr.sarif --fail-on high
+```
+
+- **免费开源核（`MIT`）**：内置 14 条带上下文守卫与标准 CWE 映射的零误报安全规则（覆盖整数截断/下溢、前缀比较越界、AEAD 失败未清零、无界拷贝、Rust 窄化强转/FFI 恐慌/重定向凭据泄漏、Go 符号翻转/gRPC 空指针/非常量时间密钥比较/无界分配、TS 签名可塑性/URL 路径注入、Python 重定向凭据泄漏）、`GUARD-REGRESSION` 守卫移除检测、10 语言 AST 攻击面（`ap atlas surface --rules`）、SARIF 2.1.0 导出、自定义 JSON 规则包引擎（[`examples/custom-rulepack.example.json`](./examples/custom-rulepack.example.json)）与强制 `SHA256SUMS` 校验的官方 GitHub Action（[`action.yml`](./action.yml)）。
+- **Pro Rulepack 商业扩展包（`--rulepack`）**：通过 `ap scan . --rulepack ./pro-rules.json` 本地加载深度审计规则包，**源码零上传**（预留 Creem.io 结账入口，支持国际银行卡与支付宝 Alipay 直付，详见 **[docs/SECURITY_SCANNER.md](./docs/SECURITY_SCANNER.md)**）。
 
 ## 零依赖 Python 工具包
 

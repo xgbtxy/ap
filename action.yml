@@ -1,0 +1,143 @@
+name: "ap Security Scanner"
+description: "Zero-token deterministic static security scanner (14 CWE rules + Guard-Regression + Git-Diff + SARIF 2.1.0 + custom rulepacks) powered by ap."
+author: "xgbtxy"
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  path:
+    description: "Target repository or subdirectory path to scan."
+    required: false
+    default: "."
+  diff-ref:
+    description: "Optional Git diff ref or range (e.g. origin/main...HEAD or HEAD~1..HEAD) to scan only changed lines."
+    required: false
+    default: ""
+  diff-days:
+    description: "Optional lookback window in days (e.g. 7) to scan recent Git commits plus uncommitted changes."
+    required: false
+    default: ""
+  sarif-file:
+    description: "Output file path for the OASIS SARIF 2.1.0 report."
+    required: false
+    default: "ap-scan.sarif"
+  rulepack:
+    description: "Optional path to an external JSON rulepack (schema_version: 1, e.g. custom org baseline or Pro Rulepack)."
+    required: false
+    default: ""
+  fail-on:
+    description: "Minimum severity threshold that fails the workflow (critical, high, medium, low, or none)."
+    required: false
+    default: "high"
+  version:
+    description: "Release version of xgbtxy/ap to download (pinned default 2.110.0; pass latest to track newest release)."
+    required: false
+    default: "2.110.0"
+  upload-sarif:
+    description: "Set to 'true' to automatically upload the SARIF report to GitHub Code Scanning via github/codeql-action/upload-sarif@v3."
+    required: false
+    default: "false"
+
+outputs:
+  findings_count:
+    description: "Total number of findings (security rules + guard regressions) recorded in the SARIF report."
+    value: ${{ steps.scan.outputs.findings_count }}
+  sarif_file:
+    description: "Path to the generated SARIF 2.1.0 report file."
+    value: ${{ steps.scan.outputs.sarif_file }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Download and verify ap binary (SHA-256)
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        if [ "$(uname -s)" != "Linux" ] || [ "$(uname -m)" != "x86_64" ]; then
+          echo "::error::ap composite action prebuilt musl verification currently targets Linux x86_64 runners." >&2
+          exit 1
+        fi
+        ARCHIVE="ap-x86_64-unknown-linux-musl.tar.gz"
+        if [ -z "${INPUT_VERSION}" ] || [ "${INPUT_VERSION}" = "latest" ]; then
+          BASE_URL="https://github.com/xgbtxy/ap/releases/latest/download"
+        else
+          TAG="v${INPUT_VERSION#v}"
+          BASE_URL="https://github.com/xgbtxy/ap/releases/download/${TAG}"
+        fi
+        TMP_DL="$(mktemp -d)"
+        trap 'rm -rf "${TMP_DL}"' EXIT
+        curl -fsSL --retry 3 "${BASE_URL}/${ARCHIVE}" -o "${TMP_DL}/${ARCHIVE}"
+        curl -fsSL --retry 3 "${BASE_URL}/SHA256SUMS" -o "${TMP_DL}/SHA256SUMS"
+        (
+          cd "${TMP_DL}"
+          grep -E "^[0-9a-fA-F]{64}[[:space:]]+\*?${ARCHIVE}$" SHA256SUMS > SHA256SUMS.target || true
+          if [ ! -s SHA256SUMS.target ]; then
+            echo "::error::Could not find ${ARCHIVE} checksum entry in SHA256SUMS" >&2
+            exit 1
+          fi
+          sha256sum -c SHA256SUMS.target
+        )
+        INSTALL_DIR="${RUNNER_TEMP}/ap-scanner-bin"
+        mkdir -p "${INSTALL_DIR}"
+        tar -xzf "${TMP_DL}/${ARCHIVE}" -C "${INSTALL_DIR}"
+        chmod +x "${INSTALL_DIR}/ap"
+        echo "${INSTALL_DIR}" >> "${GITHUB_PATH}"
+
+    - name: Run ap scan
+      id: scan
+      shell: bash
+      env:
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_DIFF_REF: ${{ inputs.diff-ref }}
+        INPUT_DIFF_DAYS: ${{ inputs.diff-days }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+        INPUT_RULEPACK: ${{ inputs.rulepack }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+      run: |
+        set -euo pipefail
+        if [[ "${INPUT_SARIF_FILE}" == *$'\n'* ]] || [[ "${INPUT_SARIF_FILE}" == *$'\r'* ]] || [[ "${INPUT_SARIF_FILE}" == *".."* ]] || [[ ! "${INPUT_SARIF_FILE}" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+          echo "::error::Invalid sarif-file path: must match ^[A-Za-z0-9._/-]+$ without '..' or newlines." >&2
+          exit 2
+        fi
+        ARGS=("scan" "${INPUT_PATH}" "--sarif" "${INPUT_SARIF_FILE}" "--fail-on" "${INPUT_FAIL_ON}")
+        if [ -n "${INPUT_DIFF_REF}" ]; then
+          ARGS+=("--diff-ref" "${INPUT_DIFF_REF}")
+        fi
+        if [ -n "${INPUT_DIFF_DAYS}" ]; then
+          ARGS+=("--diff-days" "${INPUT_DIFF_DAYS}")
+        fi
+        if [ -n "${INPUT_RULEPACK}" ]; then
+          ARGS+=("--rulepack" "${INPUT_RULEPACK}")
+        fi
+        set +e
+        ap "${ARGS[@]}"
+        SCAN_RC=$?
+        set -e
+        if [ ! -f "${INPUT_SARIF_FILE}" ]; then
+          echo "::error::ap scan failed before producing SARIF output (exit=${SCAN_RC})" >&2
+          exit "${SCAN_RC}"
+        fi
+        COUNT="$(python3 -c 'import json, sys; d = json.load(open(sys.argv[1], encoding="utf-8")); print(len(d.get("runs", [{}])[0].get("results", [])))' "${INPUT_SARIF_FILE}")"
+        echo "findings_count=${COUNT}" >> "${GITHUB_OUTPUT}"
+        echo "sarif_file=${INPUT_SARIF_FILE}" >> "${GITHUB_OUTPUT}"
+        echo "AP_SCAN_EXIT_CODE=${SCAN_RC}" >> "${GITHUB_ENV}"
+
+    - name: Upload SARIF to GitHub Code Scanning
+      if: ${{ inputs.upload-sarif == 'true' && steps.scan.outputs.sarif_file != '' }}
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ steps.scan.outputs.sarif_file }}
+
+    - name: Enforce fail-on threshold
+      shell: bash
+      env:
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+      run: |
+        set -euo pipefail
+        if [ "${AP_SCAN_EXIT_CODE:-2}" -ne 0 ]; then
+          echo "::error::ap scan found security issues meeting or exceeding fail-on='${INPUT_FAIL_ON}' (exit=${AP_SCAN_EXIT_CODE:-2})." >&2
+          exit "${AP_SCAN_EXIT_CODE:-2}"
+        fi

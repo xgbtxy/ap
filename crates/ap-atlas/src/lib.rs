@@ -7,6 +7,8 @@ pub mod history;
 pub mod impact;
 pub mod locate;
 pub mod product;
+pub mod sarif;
+pub mod security_rules;
 pub mod surface;
 pub mod surface_diff;
 pub mod trace;
@@ -307,6 +309,52 @@ enum SubCmd {
         /// Scope surface scan & Guard-Regression detector to an explicit Git diff ref/range (e.g. `HEAD~10..HEAD` or `v1.0.0..HEAD`)
         #[arg(long = "diff-ref")]
         diff_ref: Option<String>,
+        /// Run deterministic zero-FP static security rules (14 CWE-mapped rules across C/C++, Rust, Go, TS/JS & Python)
+        #[arg(long)]
+        rules: bool,
+        /// Optional path to a custom JSON rulepack (`schema_version: 1`)
+        #[arg(long)]
+        rulepack: Option<String>,
+        /// Optional output path for OASIS SARIF 2.1.0 report (compatible with GitHub Code Scanning `upload-sarif`)
+        #[arg(long)]
+        sarif: Option<String>,
+        /// Exit with code 1 when findings reach or exceed threshold (`critical`, `high`, `medium`, `low`, or `none`)
+        #[arg(long = "fail-on", default_value = "none")]
+        fail_on: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Deterministic static security scanner (14 built-in CWE rules + Guard-Regression + SARIF 2.1.0 + `--rulepack`)
+    Scan {
+        #[arg(default_value = ".")]
+        root: String,
+        #[arg(long, default_value_t = 5000)]
+        max_files: usize,
+        #[arg(long, default_value_t = 12)]
+        max_per_axis: usize,
+        #[arg(long)]
+        include_vendor: bool,
+        /// Repeatable glob/substring/`re:<regex>` exclusion pattern(s)
+        #[arg(short = 'x', long = "exclude")]
+        exclude: Vec<String>,
+        /// Optional newline-delimited file of exclusion patterns
+        #[arg(long = "exclude-file")]
+        exclude_file: Option<String>,
+        /// Scope scan strictly to recent Git changes (`N` days ago + uncommitted)
+        #[arg(long = "diff-days")]
+        diff_days: Option<u32>,
+        /// Scope scan strictly to an explicit Git diff ref/range (e.g. `HEAD~1..HEAD` or `origin/main...HEAD`)
+        #[arg(long = "diff-ref")]
+        diff_ref: Option<String>,
+        /// Write OASIS SARIF 2.1.0 report to file
+        #[arg(long)]
+        sarif: Option<String>,
+        /// Load external JSON rulepack (`schema_version: 1`, e.g. Pro Rulepack or org baseline)
+        #[arg(long)]
+        rulepack: Option<String>,
+        /// Exit with code 1 when findings reach or exceed threshold (`critical`, `high`, `medium`, `low`, or `none`)
+        #[arg(long = "fail-on", default_value = "none")]
+        fail_on: String,
         #[arg(long)]
         json: bool,
     },
@@ -2448,6 +2496,137 @@ fn emit_err(as_json: bool, msg: &str) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_surface_or_scan_cmd(
+    root: String,
+    max_files: usize,
+    max_per_axis: usize,
+    include_vendor: bool,
+    include_binaries: bool,
+    exclude: Vec<String>,
+    exclude_file: Option<String>,
+    diff_days: Option<u32>,
+    diff_ref: Option<String>,
+    enable_rules: bool,
+    rulepack: Option<String>,
+    sarif_out: Option<String>,
+    fail_on: String,
+    scan_mode: bool,
+    json: bool,
+) -> i32 {
+    let root_p = PathBuf::from(&root);
+    if !root_p.exists() {
+        emit_err(json, &format!("[atlas] path not found: {root}"));
+        return 1;
+    }
+    let fail_threshold = match security_rules::FailOnThreshold::parse(&fail_on) {
+        Ok(t) => t,
+        Err(e) => {
+            emit_err(json, &format!("[atlas] {e}"));
+            return 2;
+        }
+    };
+    let mut merged_excludes = exclude;
+    if let Some(ref ef) = exclude_file {
+        match surface::load_exclude_file(Path::new(ef)) {
+            Ok(pats) => merged_excludes.extend(pats),
+            Err(e) => {
+                emit_err(
+                    json,
+                    &format!("[atlas] cannot read --exclude-file `{ef}`: {e}"),
+                );
+                return 2;
+            }
+        }
+    }
+    if matches!(diff_days, Some(0)) {
+        emit_err(json, "[atlas] --diff-days must be >= 1");
+        return 2;
+    }
+    let diff_spec = (diff_days.is_some()
+        || diff_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some())
+    .then_some(surface::SurfaceDiffSpec {
+        diff_days,
+        diff_ref,
+    });
+
+    let rp_clean = rulepack
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let want_rules = enable_rules || scan_mode || rp_clean.is_some();
+    let engine_opt = if want_rules {
+        match security_rules::SecurityRuleEngine::from_options(true, rp_clean.as_deref()) {
+            Ok(eng) => Some(eng),
+            Err(e) => {
+                emit_err(json, &format!("[atlas] {e}"));
+                return 2;
+            }
+        }
+    } else {
+        None
+    };
+
+    let map = match surface::try_build_surface_map_with_rules(
+        &root_p,
+        max_files,
+        max_per_axis,
+        include_vendor,
+        include_binaries,
+        &merged_excludes,
+        diff_spec.as_ref(),
+        engine_opt.as_ref(),
+    ) {
+        Ok(m) => m,
+        Err(e) => {
+            emit_err(json, &format!("[atlas] {e}"));
+            return 2;
+        }
+    };
+
+    let active_catalog = engine_opt
+        .as_ref()
+        .map(security_rules::SecurityRuleEngine::active_rule_catalog)
+        .unwrap_or_default();
+
+    if let Some(sarif_path_str) = sarif_out
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Err(e) = sarif::write_sarif_file(Path::new(sarif_path_str), &map, &active_catalog) {
+            emit_err(json, &format!("[atlas] {e}"));
+            return 2;
+        }
+    }
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&map).unwrap_or_default());
+    } else if scan_mode {
+        print!("{}", surface::render_scan_md(&map, active_catalog.len()));
+    } else {
+        print!("{}", surface::render_surface_md(&map));
+    }
+
+    let failed_by_rule = map
+        .security_findings
+        .iter()
+        .any(|f| fail_threshold.triggers_on(&f.severity));
+    let failed_by_guard_reg =
+        !map.guard_regressions.is_empty() && fail_threshold.triggers_on("high");
+
+    if failed_by_rule || failed_by_guard_reg {
+        1
+    } else {
+        0
+    }
+}
+
 pub fn run_cli(args: &[String]) -> i32 {
     let cli = match Cli::try_parse_from(args) {
         Ok(c) => c,
@@ -2688,61 +2867,61 @@ pub fn run_cli(args: &[String]) -> i32 {
             exclude_file,
             diff_days,
             diff_ref,
+            rules,
+            rulepack,
+            sarif,
+            fail_on,
             json,
         }) => {
-            let root_p = PathBuf::from(&root);
-            if !root_p.exists() {
-                emit_err(json, &format!("[atlas] path not found: {root}"));
-                return 1;
-            }
-            let mut merged_excludes = exclude;
-            if let Some(ref ef) = exclude_file {
-                match surface::load_exclude_file(Path::new(ef)) {
-                    Ok(pats) => merged_excludes.extend(pats),
-                    Err(e) => {
-                        emit_err(
-                            json,
-                            &format!("[atlas] cannot read --exclude-file `{ef}`: {e}"),
-                        );
-                        return 2;
-                    }
-                }
-            }
-            if matches!(diff_days, Some(0)) {
-                emit_err(json, "[atlas] --diff-days must be >= 1");
-                return 2;
-            }
-            let diff_spec = (diff_days.is_some()
-                || diff_ref
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .is_some())
-            .then_some(surface::SurfaceDiffSpec {
-                diff_days,
-                diff_ref,
-            });
-            let map = match surface::try_build_surface_map_with_options(
-                &root_p,
+            return run_surface_or_scan_cmd(
+                root,
                 max_files,
                 max_per_axis,
                 include_vendor,
                 include_binaries,
-                &merged_excludes,
-                diff_spec.as_ref(),
-            ) {
-                Ok(m) => m,
-                Err(e) => {
-                    emit_err(json, &format!("[atlas] {e}"));
-                    return 2;
-                }
-            };
-            if json {
-                println!("{}", serde_json::to_string_pretty(&map).unwrap_or_default());
-            } else {
-                print!("{}", surface::render_surface_md(&map));
-            }
-            return 0;
+                exclude,
+                exclude_file,
+                diff_days,
+                diff_ref,
+                rules,
+                rulepack,
+                sarif,
+                fail_on,
+                false,
+                json,
+            );
+        }
+        Some(SubCmd::Scan {
+            root,
+            max_files,
+            max_per_axis,
+            include_vendor,
+            exclude,
+            exclude_file,
+            diff_days,
+            diff_ref,
+            sarif,
+            rulepack,
+            fail_on,
+            json,
+        }) => {
+            return run_surface_or_scan_cmd(
+                root,
+                max_files,
+                max_per_axis,
+                include_vendor,
+                false,
+                exclude,
+                exclude_file,
+                diff_days,
+                diff_ref,
+                true,
+                rulepack,
+                sarif,
+                fail_on,
+                true,
+                json,
+            );
         }
         Some(SubCmd::Map {
             root,
@@ -2773,6 +2952,76 @@ pub fn run_cli(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atlas_scan_and_surface_rules_scope_to_git_diff_lines() {
+        let dir = std::env::temp_dir().join(format!(
+            "ap_atlas_cm003_diff_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+
+        let git = |args: &[&str]| {
+            let st = Command::new("git")
+                .current_dir(&dir)
+                .args(args)
+                .status()
+                .expect("git runs");
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "ci@example.com"]);
+        git(&["config", "user.name", "CI"]);
+
+        // Commit 1: historical unguarded strcpy on line 2
+        fs::write(
+            dir.join("src/legacy.c"),
+            "void old_fn(char *d, const char *s) {\n    strcpy(d, s);\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/api.ts"),
+            "export function okUrl(baseUrl: string, id: string) {\n  return fetch(`${baseUrl}/api/v1/items/${encodeURIComponent(id)}`);\n}\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "initial"]);
+
+        // Commit 2: add new TS-URL-PATH-INJECT on api.ts while legacy.c stays untouched
+        fs::write(
+            dir.join("src/api.ts"),
+            "export function okUrl(baseUrl: string, id: string) {\n  return fetch(`${baseUrl}/api/v1/items/${encodeURIComponent(id)}`);\n}\nexport function badUrl(baseUrl: string, rawId: string) {\n  return fetch(`${baseUrl}/api/v1/items/${rawId}`);\n}\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "add badUrl"]);
+
+        let sarif_out = dir.join("diff.sarif");
+        let rc = run_cli(&[
+            "atlas".to_string(),
+            "scan".to_string(),
+            dir.to_string_lossy().to_string(),
+            "--diff-ref".to_string(),
+            "HEAD~1..HEAD".to_string(),
+            "--sarif".to_string(),
+            sarif_out.to_string_lossy().to_string(),
+            "--fail-on".to_string(),
+            "high".to_string(),
+        ]);
+        assert_eq!(rc, 1);
+        let sarif_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&sarif_out).unwrap()).unwrap();
+        let results = sarif_json["runs"][0]["results"].as_array().unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["ruleId"], "TS-URL-PATH-INJECT");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn atlas_solidity_erc4626_map_deps_impact_locate_trace_variants_and_surface() {

@@ -27,11 +27,15 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run standalone crate isolation & end-to-end integration tests
         run: cargo test --workspace -- --test-threads=2 --nocapture
-      - name: Build LTO-optimized single binary & verify doctor + deterministic benchmarks
+      - name: Build LTO-optimized single binary & verify doctor + deterministic benchmarks + SARIF dogfood scan
         run: |
           cargo build --release --bin ap
           ./target/release/ap doctor
           ./target/release/ap bench --out bench/results.json
+          ./target/release/ap scan . --sarif ap-ci.sarif --fail-on high
+          if python3 -c "import sys" >/dev/null 2>&1; then PY_BIN=python3; else PY_BIN=python; fi
+          "$PY_BIN" -c 'import json; d = json.load(open("ap-ci.sarif", encoding="utf-8")); assert d.get("version") == "2.1.0" and "$schema" in d and isinstance(d.get("runs"), list) and len(d["runs"]) == 1 and len(d["runs"][0]["tool"]["driver"]["rules"]) >= 14 and isinstance(d["runs"][0].get("results"), list), d; print("SARIF 2.1.0 verified:", len(d["runs"][0]["tool"]["driver"]["rules"]), "rules,", len(d["runs"][0]["results"]), "findings")'
+          rm -f ap-ci.sarif
         shell: bash
 
   docker-mcp-smoke:

@@ -1,3 +1,4 @@
+pub use crate::security_rules::{FailOnThreshold, SecurityFinding, SecurityRuleEngine};
 pub use crate::surface_diff::{GuardRegression, SurfaceDiffSpec};
 use ignore::WalkBuilder;
 use regex::Regex;
@@ -100,6 +101,8 @@ pub struct SurfaceMap {
     pub items: Vec<SurfaceItem>,
     #[serde(default)]
     pub guard_regressions: Vec<GuardRegression>,
+    #[serde(default)]
+    pub security_findings: Vec<SecurityFinding>,
 }
 
 fn is_zero(v: &usize) -> bool {
@@ -2752,7 +2755,36 @@ pub fn try_build_surface_map_with_options(
     excludes: &[String],
     diff_spec: Option<&SurfaceDiffSpec>,
 ) -> Result<SurfaceMap, String> {
+    try_build_surface_map_with_rules(
+        root,
+        max_files,
+        max_per_axis,
+        include_vendor,
+        include_binaries,
+        excludes,
+        diff_spec,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn try_build_surface_map_with_rules(
+    root: &Path,
+    max_files: usize,
+    max_per_axis: usize,
+    include_vendor: bool,
+    include_binaries: bool,
+    excludes: &[String],
+    diff_spec: Option<&SurfaceDiffSpec>,
+    rule_engine: Option<&SecurityRuleEngine>,
+) -> Result<SurfaceMap, String> {
     let t0 = Instant::now();
+    let rules_active = rule_engine
+        .map(SecurityRuleEngine::is_active)
+        .unwrap_or(false);
+    if rules_active {
+        crate::security_rules::ensure_no_symlink_traversal(root)?;
+    }
     let rules = axis_rules();
     let matcher = ExcludeMatcher::compile(excludes)?;
     let mut acc = ScanAcc::new();
@@ -2763,6 +2795,7 @@ pub fn try_build_surface_map_with_options(
     let mut diff_scoped = false;
     let mut diff_ref: Option<String> = None;
     let mut guard_regressions: Vec<GuardRegression> = Vec::new();
+    let mut security_findings: Vec<SecurityFinding> = Vec::new();
 
     let hard_skip = [
         ".git",
@@ -2903,6 +2936,7 @@ pub fn try_build_surface_map_with_options(
 
             let post_text_opt = if let Some(ref rhs) = ctx.rhs_rev {
                 crate::surface_diff::read_git_blob_text(&ctx.git_cwd, &ctx.sub_prefix, rhs, rel)
+                    .filter(|s| (s.len() as u64) <= crate::security_rules::MAX_SCANNABLE_FILE_BYTES)
             } else {
                 resolve_contained_regular_file(rel).and_then(|disk_p| {
                     fs::symlink_metadata(&disk_p)
@@ -2911,35 +2945,56 @@ pub fn try_build_surface_map_with_options(
                             !m.file_type().is_symlink()
                                 && m.is_file()
                                 && m.len() > 0
-                                && m.len() <= 2 * 1024 * 1024
+                                && m.len() <= crate::security_rules::MAX_SCANNABLE_FILE_BYTES
                         })
                         .and_then(|_| fs::read(&disk_p).ok())
-                        .map(|raw| {
-                            let cap = raw.len().min(768_000);
-                            String::from_utf8_lossy(&raw[..cap]).into_owned()
-                        })
+                        .map(|raw| String::from_utf8_lossy(&raw).into_owned())
                 })
             };
 
             if let Some(ref post_text) = post_text_opt {
+                let surf_slice = if post_text.len() > 768_000 {
+                    let mut end = 768_000;
+                    while !post_text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    &post_text[..end]
+                } else {
+                    post_text.as_str()
+                };
                 let (allowed_ranges, post_scopes) =
-                    crate::surface_diff::compute_allowed_diff_lines(&ext, post_text, plan);
+                    crate::surface_diff::compute_allowed_diff_lines(&ext, surf_slice, plan);
                 if !allowed_ranges.is_empty() {
                     scan_text_into_filtered(
                         rel,
-                        post_text,
+                        surf_slice,
                         false,
                         Some(&allowed_ranges),
                         rules,
                         &mut acc,
                     );
                 }
+                if let Some(eng) = rule_engine.filter(|e| e.is_active()) {
+                    if plan.all_new {
+                        security_findings.extend(crate::security_rules::scan_text_security_rules(
+                            rel, &ext, post_text, None, eng,
+                        ));
+                    } else if !plan.added_ranges.is_empty() {
+                        security_findings.extend(crate::security_rules::scan_text_security_rules(
+                            rel,
+                            &ext,
+                            post_text,
+                            Some(&plan.added_ranges),
+                            eng,
+                        ));
+                    }
+                }
                 scanned_files += 1;
                 guard_regressions.extend(crate::surface_diff::detect_file_guard_regressions(
                     rel,
                     &ext,
                     plan,
-                    Some(post_text.as_str()),
+                    Some(surf_slice),
                     &post_scopes,
                     &ctx,
                     &matcher,
@@ -2990,11 +3045,37 @@ pub fn try_build_surface_map_with_options(
                     scanned_binaries += 1;
                     scanned_files += 1;
                 }
-            } else if let Ok(raw) = fs::read(root) {
-                let cap = raw.len().min(1_048_576);
-                let text = String::from_utf8_lossy(&raw[..cap]);
-                scan_text_into(&rel, &text, false, rules, &mut acc);
-                scanned_files += 1;
+            } else {
+                let meta = fs::symlink_metadata(root)
+                    .map_err(|e| format!("cannot stat `{}`: {e}", root.display()))?;
+                if meta.file_type().is_symlink() {
+                    return Err(format!("symlink target rejected at `{}`", root.display()));
+                }
+                if meta.len() <= crate::security_rules::MAX_SCANNABLE_FILE_BYTES {
+                    if let Ok(raw) = fs::read(root) {
+                        let cap = raw.len().min(1_048_576);
+                        let text = String::from_utf8_lossy(&raw[..cap]);
+                        scan_text_into(&rel, &text, false, rules, &mut acc);
+                        if let Some(eng) = rule_engine.filter(|e| e.is_active()) {
+                            let full_text = String::from_utf8_lossy(&raw);
+                            security_findings.extend(
+                                crate::security_rules::scan_text_security_rules(
+                                    &rel, &ext, &full_text, None, eng,
+                                ),
+                            );
+                        }
+                        scanned_files += 1;
+                    }
+                } else if !rules_active {
+                    if let Ok(file) = fs::File::open(root) {
+                        let mut raw = Vec::new();
+                        if file.take(1_048_576).read_to_end(&mut raw).is_ok() {
+                            let text = String::from_utf8_lossy(&raw);
+                            scan_text_into(&rel, &text, false, rules, &mut acc);
+                            scanned_files += 1;
+                        }
+                    }
+                }
             }
         }
     } else {
@@ -3028,7 +3109,10 @@ pub fn try_build_surface_map_with_options(
                 break;
             }
             let p = entry.path();
-            if !p.is_file() {
+            let Ok(sm) = fs::symlink_metadata(p) else {
+                continue;
+            };
+            if sm.file_type().is_symlink() || !sm.is_file() {
                 continue;
             }
             let rel = p
@@ -3088,14 +3172,19 @@ pub fn try_build_surface_map_with_options(
             if !is_scannable_text_ext(&ext, file_name) {
                 continue;
             }
-            let Ok(meta) = p.metadata() else { continue };
-            if meta.len() == 0 || meta.len() > 2 * 1024 * 1024 {
+            if sm.len() == 0 || sm.len() > crate::security_rules::MAX_SCANNABLE_FILE_BYTES {
                 continue;
             }
             let Ok(raw) = fs::read(p) else { continue };
             let cap = raw.len().min(768_000);
             let text = String::from_utf8_lossy(&raw[..cap]);
             scan_text_into(&rel, &text, false, rules, &mut acc);
+            if let Some(eng) = rule_engine.filter(|e| e.is_active()) {
+                let full_text = String::from_utf8_lossy(&raw);
+                security_findings.extend(crate::security_rules::scan_text_security_rules(
+                    &rel, &ext, &full_text, None, eng,
+                ));
+            }
             scanned_files += 1;
         }
     }
@@ -3284,6 +3373,18 @@ pub fn try_build_surface_map_with_options(
         });
     }
 
+    if !security_findings.is_empty() {
+        security_findings.sort_by(|a, b| {
+            a.file
+                .cmp(&b.file)
+                .then_with(|| a.line.cmp(&b.line))
+                .then_with(|| a.rule_id.cmp(&b.rule_id))
+        });
+        let mut seen_findings: HashSet<(String, usize, String)> = HashSet::new();
+        security_findings
+            .retain(|f| seen_findings.insert((f.file.clone(), f.line, f.rule_id.clone())));
+    }
+
     Ok(SurfaceMap {
         root: root.to_string_lossy().to_string(),
         elapsed_ms: (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0,
@@ -3298,6 +3399,7 @@ pub fn try_build_surface_map_with_options(
         axis_summaries,
         items: final_items,
         guard_regressions,
+        security_findings,
     })
 }
 
@@ -3368,6 +3470,76 @@ pub fn render_surface_md(map: &SurfaceMap) -> String {
         for gr in &map.guard_regressions {
             out.push(format!(
                 "- [GUARD_REGRESSION] `{}:{}` (`{}`) removed `{}` — `- {}`",
+                gr.file, gr.line, gr.enclosing_symbol, gr.removed_guard, gr.snippet
+            ));
+        }
+    }
+    if !map.security_findings.is_empty() {
+        out.push(format!(
+            "\n## Security Rule Findings ({})",
+            map.security_findings.len()
+        ));
+        for f in &map.security_findings {
+            out.push(format!(
+                "- [{}] `{}` ({}) `{}:{}` — {} | Fix: {}",
+                f.severity.to_ascii_uppercase(),
+                f.rule_id,
+                f.cwe,
+                f.file,
+                f.line,
+                f.message,
+                f.remediation
+            ));
+        }
+    }
+    format!("{}\n", out.join("\n"))
+}
+
+pub fn render_scan_md(map: &SurfaceMap, active_rules_count: usize) -> String {
+    let mut out = Vec::new();
+    out.push(format!(
+        "# AP SECURITY SCAN ({} files, {} active rules, {:.1}ms)",
+        map.scanned_files, active_rules_count, map.elapsed_ms
+    ));
+    out.push(format!("**Root**: `{}`", map.root));
+    if map.diff_scoped {
+        out.push(format!(
+            "**Diff Scope**: `{}`",
+            map.diff_ref.as_deref().unwrap_or("HEAD")
+        ));
+    }
+    out.push(format!(
+        "**Findings**: {} security rule hits, {} guard regressions",
+        map.security_findings.len(),
+        map.guard_regressions.len()
+    ));
+    if !map.security_findings.is_empty() {
+        out.push(format!(
+            "\n## Security Rule Findings ({})",
+            map.security_findings.len()
+        ));
+        for f in &map.security_findings {
+            out.push(format!(
+                "- [{}] `{}` ({}) `{}:{}` — {}\n  - Snippet: `{}`\n  - Remediation: {}",
+                f.severity.to_ascii_uppercase(),
+                f.rule_id,
+                f.cwe,
+                f.file,
+                f.line,
+                f.message,
+                f.snippet,
+                f.remediation
+            ));
+        }
+    }
+    if !map.guard_regressions.is_empty() {
+        out.push(format!(
+            "\n## Guard Regressions ({})",
+            map.guard_regressions.len()
+        ));
+        for gr in &map.guard_regressions {
+            out.push(format!(
+                "- [HIGH] `GUARD-REGRESSION` (CWE-284/CWE-693) `{}:{}` (`{}`) — removed `{}` (`- {}`)",
                 gr.file, gr.line, gr.enclosing_symbol, gr.removed_guard, gr.snippet
             ));
         }

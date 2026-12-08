@@ -29,8 +29,8 @@ No `Python`, no `Node`, no `Playwright`, no `Docker`, and **zero new commands to
 - **Scoop (Windows native bucket):** `scoop bucket add xgbtxy-ap https://github.com/xgbtxy/ap && scoop install xgbtxy-ap/ap` *(auto-updates via `scoop update ap`)*
 - **Homebrew (macOS/Linux native tap):** `brew tap xgbtxy/ap https://github.com/xgbtxy/ap && brew install ap`
 - **Docker / GHCR MCP (`linux/amd64` + `linux/arm64`, 38 tools):** `docker run -i --rm ghcr.io/xgbtxy/ap:latest` (add `-v "$PWD:/workspace:ro"` to inspect a local repository).
-- **Cargo:** `cargo install --git https://github.com/xgbtxy/ap --tag v2.109.0 --locked`
-- **Release binary + checksum:** download from [v2.109.0](https://github.com/xgbtxy/ap/releases/tag/v2.109.0), then verify against `SHA256SUMS` (`sha256sum -c SHA256SUMS --ignore-missing`, or `Get-FileHash -Algorithm SHA256` on Windows).
+- **Cargo:** `cargo install --git https://github.com/xgbtxy/ap --tag v2.110.0 --locked`
+- **Release binary + checksum:** download from [v2.110.0](https://github.com/xgbtxy/ap/releases/tag/v2.110.0), then verify against `SHA256SUMS` (`sha256sum -c SHA256SUMS --ignore-missing`, or `Get-FileHash -Algorithm SHA256` on Windows).
 - **Antigravity:** copy the self-contained [`plugin/`](./plugin/plugin.json) bundle and run `plugin/install.ps1` / `plugin/install.sh`.
 
 **Quick one-liner (tracks `main`, unpinned):**
@@ -196,6 +196,19 @@ ap audit --maintainer
   - [Pi Runtime Maintenance (`docs/PI_RUNTIME.md`)](./docs/PI_RUNTIME.md) | [Pi 运行时维护 (`docs/PI_RUNTIME.zh-CN.md`)](./docs/PI_RUNTIME.zh-CN.md)
 
 </details>
+
+## Zero-Token Deterministic Security Scanner (`ap scan`, SARIF 2.1.0 & GitHub Action)
+
+Run millisecond, zero-false-positive defensive static analysis at **0 LLM tokens** and **100% offline** across C/C++, Rust, Go, TypeScript/JavaScript, and Python — scoped to your full repo or strictly to Pull Request diff lines:
+
+```bash
+# Scan full workspace or recent Git diff, export OASIS SARIF 2.1.0 & gate CI on High findings:
+ap scan . --sarif ap-scan.sarif --fail-on high
+ap scan . --diff-ref origin/main...HEAD --sarif pr.sarif --fail-on high
+```
+
+- **Open-Source Core (`MIT`, Free)**: 14 CWE-mapped context-guarded security rules (`C-INT-TRUNC`, `C-PREFIX-CMP`, `C-AEAD-RESIDUAL`, `C-UNBOUNDED-COPY`, `RS-CAST-TRUNC`, `RS-FFI-PANIC`, `RS-REDIRECT-LEAK`, `GO-UINT64-SIGNWRAP`, `GO-GRPC-NIL-DEREF`, `GO-NONCT-SECRET`, `GO-P2P-UNBOUNDED-ALLOC`, `TS-LOWS-MALLEABLE`, `TS-URL-PATH-INJECT`, `PY-REDIRECT-LEAK`), `GUARD-REGRESSION` diff detection, 10-language AST attack surface (`ap atlas surface --rules`), native SARIF 2.1.0 export, custom JSON rulepack engine ([`examples/custom-rulepack.example.json`](./examples/custom-rulepack.example.json)), and official SHA-256-verified Composite GitHub Action ([`action.yml`](./action.yml)).
+- **Pro Rulepack (`--rulepack`, Commercial Extension)**: Load extended offline audit rulepacks via `ap scan . --rulepack ./pro-rules.json` with **zero source-code upload** (Creem.io checkout slot supporting international cards & Alipay: see **[docs/SECURITY_SCANNER.md](./docs/SECURITY_SCANNER.md)**).
 
 ## Zero-Dep Python Toolkits
 
