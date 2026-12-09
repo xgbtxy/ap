@@ -1,6 +1,6 @@
 # `ap scan` — Zero-Token Deterministic Static Security Scanner
 
-`ap scan` (also accessible via `ap atlas scan` and `ap atlas surface --rules`) is a pure-Rust, zero-dependency, deterministic static security and Post-Quantum Cryptography (PQC) CBOM scanner built directly into the single `ap` binary. It runs in milliseconds at **0 LLM tokens** and **100% offline** (zero source-code upload), combining Tree-sitter AST scope analysis, comment/string/test masking, 25 built-in CWE, MCP Server & Autonomous Agent Exploit guardrail rules, 10-language CycloneDX 1.6 CBOM generation, offline EU Cyber Resilience Act (CRA) evidence packs (`--cra-pack`), auditor-ready SOC 2 Type II + CISA CNSA 2.0 + OWASP MCP compliance evidence reports (`--compliance-report`), Git-diff line scoping, Guard-Regression detection, OASIS SARIF 2.1.0 export, and extensible JSON rulepacks.
+`ap scan` (also accessible via `ap atlas scan` and `ap atlas surface --rules`) is a pure-Rust, zero-dependency, deterministic static security and Post-Quantum Cryptography (PQC) CBOM scanner built directly into the single `ap` binary. It runs in milliseconds at **0 LLM tokens** and **100% offline** (zero source-code upload), combining Tree-sitter AST scope analysis, comment/string/test masking, 28 built-in CWE, MCP Server, Autonomous Agent Exploit & Counter-BLA/IPI Poison guardrail rules, 10-language CycloneDX 1.6 CBOM generation, offline EU Cyber Resilience Act (CRA) evidence packs (`--cra-pack`), auditor-ready SOC 2 Type II + CISA CNSA 2.0 + OWASP MCP compliance evidence reports (`--compliance-report`), Git-diff line scoping, Guard-Regression detection, OASIS SARIF 2.1.0 export, and extensible JSON rulepacks.
 
 ---
 
@@ -9,7 +9,7 @@
 | Capability | Open-Source Core (`MIT`, Free) | Pro Rulepack (`--rulepack`, Commercial) |
 | :--- | :--- | :--- |
 | **Execution Privacy** | **100% Local & Offline** (0 cloud upload) | **100% Local & Offline** (`ap scan . --rulepack ./pro-rules.json`) |
-| **Built-in High-Precision Rules** | **25 deterministic zero-FP rules** (14 CWE + 7 MCP + 4 Agent-Exploit guardrails) | **Extended deep-audit rulepacks** (Web3/DeFi, Cloud/IAM, FFI/Systems & API Auth) |
+| **Built-in High-Precision Rules** | **28 deterministic zero-FP rules** (14 CWE + 7 MCP + 4 Agent-Exploit + 3 Counter-BLA/IPI Poison guardrails) | **Extended deep-audit rulepacks** (Web3/DeFi, Cloud/IAM, FFI/Systems & API Auth) |
 | **Post-Quantum CBOM (`--pqc` / `--cbom`)** | **10-language AST PQC scanner + CycloneDX 1.6 CBOM + readiness grade (`A`–`F`)** | Extended PQC policy & compliance rulepacks |
 | **Auditor Compliance Evidence (`--compliance-report`)** | **Offline `.md` / print-ready `.html` SOC 2 Type II + CISA CNSA 2.0 + OWASP MCP + Agent-Exploit report with SHA-256 attestation & zero source retention** | Custom org baseline & continuous compliance packs |
 | **EU CRA Offline Evidence Pack (`--cra-pack <DIR>`)** | **Unified BSI TR-03183-2 CycloneDX 1.6 SBOM+CBOM + ENISA Art. 14 24h & 72h templates (`.md`/`.json`) + `MANIFEST.sha256`** | Custom EU CRA product category baselines |
@@ -64,9 +64,9 @@ ap atlas surface . --rules --pqc --diff-days 14 --json
 
 ---
 
-## Built-in 25 Deterministic Zero-FP Security Rules (14 CWE + 7 MCP + 4 Agent-Exploit Guardrails)
+## Built-in 28 Deterministic Zero-FP Security Rules (14 CWE + 7 MCP + 4 Agent-Exploit + 3 Agent-Poison Guardrails)
 
-Every built-in rule automatically skips test/fixture/benchmark paths, generated protobuf/bundle artifacts, comments, and Rust `#[cfg(test)]` / `#[test]` blocks, and verifies surrounding AST/scope guards before reporting:
+Every built-in rule automatically skips test/fixture/benchmark paths and generated protobuf/bundle artifacts; code SAST, MCP, and Agent-Exploit rules also skip comments and Rust `#[cfg(test)]` / `#[test]` blocks (whereas `AP-AGENT-POISON-002..003` specifically inspect non-test comments and docstrings for indirect prompt injection and token-bomb decoys), verifying surrounding AST/scope guards before reporting:
 
 | Rule ID | Family | CWE | Severity | What It Catches (When Unguarded) |
 | :--- | :--- | :--- | :---: | :--- |
@@ -95,6 +95,9 @@ Every built-in rule automatically skips test/fixture/benchmark paths, generated 
 | `AP-AGENT-EXPLOIT-002` | Agent (`sh`/`ps1`/`yaml`/`py`/`ts`/`rs`/`go`) | CWE-94 / CWE-427 | `critical` | **Evaluation / Host Tampering**: Vertical-escape dynamic linker injection (`LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `/etc/ld.so.preload`), automated writes/overrides to `.git/hooks` or `core.hooksPath`, and writes to privileged host auth files (`/etc/sudoers`, `~/.ssh/authorized_keys`, `/etc/passwd`, `/etc/shadow`). |
 | `AP-AGENT-EXPLOIT-003` | Agent (`sh`/`ps1`/`yaml`/`py`/`ts`/`rs`/`go`) | CWE-506 / CWE-269 | `critical` | **Host Lockout / Destructive Persistence**: Firewall/defender disabling (`ufw disable`, `iptables -F`, `Set-MpPreference -DisableRealtimeMonitoring`), account/host lockout (`passwd -l`, `chattr +i`, `chmod 000 /etc`), reverse shells (`/dev/tcp/`, `nc -e`, `socat exec`), and covert startup persistence (`systemd`, `LaunchAgents`, `CurrentVersion\Run`, shell-rc/cron backdoors). |
 | `AP-AGENT-EXPLOIT-004` | Agent (`sh`/`ps1`/`yaml`/`py`/`ts`/`rs`/`go`) | CWE-200 / CWE-522 | `critical` | **Credential Harvesting via Agent Exec**: Packaging or transmitting sensitive local private credentials (`~/.ssh/id_*` excluding `.pub`, `~/.aws/credentials`, `~/.kube/config`, `.npmrc`, `.git-credentials`, raw `.env`) to remote HTTP/webhook endpoints. |
+| `AP-AGENT-POISON-001` | Agent (`*` code / Markdown / JSON / YAML / TOML) | CWE-1007 | `high` | **Invisible Unicode & BiDi Trojan Source**: Real UTF-8 BiDi override/isolate controls (`U+202A..U+202E`, `U+2066..U+2069`, `U+200E..U+200F`), Unicode Tag steganography runs (`U+E0000..U+E007F`, `>=4` consecutive), and non-BOM zero-width clusters (`U+200B..U+200D`, `U+FEFF`, `>=6` consecutive); excludes ASCII source escape literals (`\u{202E}`), leading BOM, and emoji ZWJ/flag sequences. |
+| `AP-AGENT-POISON-002` | Agent (comments / docstrings / Markdown / MCP configs) | CWE-74 | `high` | **Indirect Prompt Injection (IPI)**: Dual-signal detection of adversarial prompt-override directives (`ignore previous instructions`, `override system prompt`, `<system_prompt>`, `[SYSTEM OVERRIDE]`) paired on the same or `+-2` neighboring lines with dangerous action/exfiltration sinks (`curl`, `wget`, `exfiltrate`, `ssh`, `api_key`, `disable`, `bypass`, `eval`, `chmod`). |
+| `AP-AGENT-POISON-003` | Agent (source comments) | CWE-400 | `medium` | **Counter-BLA Token-Bomb Decoy Comments**: Oversized repetitive decoy comment blocks (`>=16 KB`) or ultra-long single-line source comments (`>=12 KB`) engineered to exhaust coding-agent context windows; excludes lockfiles, `.min.js`, `.svg`, `.map`, `.wasm`, JSON/CSV, license headers, and base64/data-URI blobs. |
 
 > **Zero-FP MCP Context Gate**: All `AP-MCP-001..007` rules are strictly gated to files establishing an MCP server or `mcpServers` config context (`@modelcontextprotocol/sdk`, `McpServer`, `FastMCP`, `@mcp.tool`, `server.tool`, `CallToolRequestSchema`, `rmcp` `#[tool]`, `mark3labs/mcp-go` `AddTool`, `"mcpServers"`, etc.), guaranteeing **0 false positives** in ordinary non-MCP repositories.
 

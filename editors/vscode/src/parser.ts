@@ -59,7 +59,7 @@ export interface ParsedScanResult {
 const FAIL_ON_VALUES = new Set(['none', 'low', 'medium', 'high', 'critical']);
 const ACTIONABLE_CBOM = new Set(['quantum-vulnerable', 'broken']);
 const MCP_RULE_RE = /^AP-MCP-/i;
-const AGENT_EXPLOIT_RULE_RE = /^AP-AGENT-EXPLOIT-/i;
+const AGENT_EXPLOIT_RULE_RE = /^AP-AGENT-(?:EXPLOIT|POISON)-/i;
 const LEGACY_FLAG_RE = /(?:unexpected argument|unknown option|unrecognized option)[\s\S]*--(?:pqc|cbom|compliance-report|cra-pack)/i;
 
 export function buildScanArgs(targetPath: string, opts: ScanCliOptions = {}): string[] {

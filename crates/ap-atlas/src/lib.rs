@@ -312,7 +312,7 @@ enum SubCmd {
         /// Scope surface scan & Guard-Regression detector to an explicit Git diff ref/range (e.g. `HEAD~10..HEAD` or `v1.0.0..HEAD`)
         #[arg(long = "diff-ref")]
         diff_ref: Option<String>,
-        /// Run deterministic zero-FP static security rules (25 built-in CWE + MCP + Agent-Exploit guardrail rules)
+        /// Run deterministic zero-FP static security rules (28 built-in CWE + MCP + Agent-Exploit + Counter-BLA/IPI Poison guardrail rules)
         #[arg(long)]
         rules: bool,
         /// Discover cryptographic assets and classify Post-Quantum Cryptography (PQC) readiness
@@ -327,7 +327,7 @@ enum SubCmd {
         /// Optional output path for OASIS SARIF 2.1.0 report (compatible with GitHub Code Scanning `upload-sarif`)
         #[arg(long)]
         sarif: Option<String>,
-        /// Generate offline SOC 2 Type II + CISA CNSA 2.0 + OWASP MCP + Agent-Exploit compliance evidence report (`.html`/`.htm` for print-ready HTML5, `.md` or `-` for Markdown; implicitly enables PQC)
+        /// Generate offline SOC 2 Type II + CISA CNSA 2.0 + OWASP MCP + Agent-Exploit + Counter-BLA Poison compliance evidence report (`.html`/`.htm` for print-ready HTML5, `.md` or `-` for Markdown; implicitly enables PQC)
         #[arg(long = "compliance-report", value_name = "FILE")]
         compliance_report: Option<String>,
         /// Generate offline EU Cyber Resilience Act (CRA) evidence pack directory (`bom-cyclonedx-1.6.json`, ENISA Art. 14 24h & 72h `.md`/`.json`, `MANIFEST.sha256`; implicitly enables rules + PQC)
@@ -345,7 +345,7 @@ enum SubCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Deterministic static security & Post-Quantum CBOM scanner (25 built-in CWE/MCP/Agent-Exploit rules + Guard-Regression + CycloneDX 1.6 + SARIF 2.1.0 + `--compliance-report` + `--cra-pack`)
+    /// Deterministic static security & Post-Quantum CBOM scanner (28 built-in CWE/MCP/Agent-Exploit/Agent-Poison rules + Guard-Regression + CycloneDX 1.6 + SARIF 2.1.0 + `--compliance-report` + `--cra-pack`)
     Scan {
         #[arg(default_value = ".")]
         root: String,
@@ -376,7 +376,7 @@ enum SubCmd {
         /// Write OASIS SARIF 2.1.0 report to file
         #[arg(long)]
         sarif: Option<String>,
-        /// Generate offline SOC 2 Type II + CISA CNSA 2.0 + OWASP MCP + Agent-Exploit compliance evidence report (`.html`/`.htm` for print-ready HTML5, `.md` or `-` for Markdown; implicitly enables PQC)
+        /// Generate offline SOC 2 Type II + CISA CNSA 2.0 + OWASP MCP + Agent-Exploit + Counter-BLA Poison compliance evidence report (`.html`/`.htm` for print-ready HTML5, `.md` or `-` for Markdown; implicitly enables PQC)
         #[arg(long = "compliance-report", value_name = "FILE")]
         compliance_report: Option<String>,
         /// Generate offline EU Cyber Resilience Act (CRA) evidence pack directory (`bom-cyclonedx-1.6.json`, ENISA Art. 14 24h & 72h `.md`/`.json`, `MANIFEST.sha256`; implicitly enables rules + PQC)

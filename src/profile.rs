@@ -187,6 +187,8 @@ pub fn parse_model_profile_arg(raw: &str) -> Result<Option<ModelProfile>, String
 fn norm_stored_mcp(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "core" => "core",
+        "scoped" | "slim" | "subagent" => "scoped",
+        "audit" | "security" => "audit",
         "deferred" => "deferred",
         _ => "full",
     }
@@ -212,6 +214,9 @@ pub fn resolve_mcp_profile_for_harness(
     }
     if let Some(def_mcp) = cfg.and_then(|c| c.default_mcp_profile.as_deref()) {
         return norm_stored_mcp(def_mcp);
+    }
+    if matches!(harness, "antigravity-sdk" | "codex") && model_profile == ModelProfile::Auto {
+        return "deferred";
     }
     model_profile.knobs().recommended_mcp_profile
 }

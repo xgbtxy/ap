@@ -20,6 +20,7 @@ use crate::compliance::{
     self, civil_from_days, cnsa2_migration_target, escape_md_inline, sanitize_evidence_path,
     sanitize_org_name, sanitize_repo_label, sha256_hex, strip_controls, utc_rfc3339_now,
     ComplianceOptions, ComplianceReport, AGENT_EXPLOIT_GUARDRAIL_SPECS,
+    AGENT_POISON_GUARDRAIL_SPECS,
 };
 use crate::sarif::GUARD_REGRESSION_RULE_ID;
 use crate::security_rules::{RuleMetadata, SeverityLevel};
@@ -1673,17 +1674,21 @@ struct CraRiskSummary {
     medium_count: usize,
     low_count: usize,
     agent_exploit_count: usize,
+    agent_poison_count: usize,
     mcp_guardrail_count: usize,
     cwe_sast_count: usize,
     guard_regression_count: usize,
     agent_exploit_by_rule: BTreeMap<String, usize>,
+    agent_poison_by_rule: BTreeMap<String, usize>,
     mcp_by_rule: BTreeMap<String, usize>,
     cwe_inventory: Vec<String>,
     impacted_files: Vec<String>,
 }
 
 fn categorize_rule(rule_id: &str) -> &'static str {
-    if rule_id.starts_with("AP-AGENT-EXPLOIT-") {
+    if rule_id.starts_with("AP-AGENT-POISON-") {
+        "agent-poison"
+    } else if rule_id.starts_with("AP-AGENT-EXPLOIT-") {
         "agent-exploit"
     } else if rule_id.starts_with("AP-MCP-") {
         "mcp-guardrail"
@@ -1701,13 +1706,18 @@ fn collect_cra_risk_summary(map: &SurfaceMap, root_hints: &[&str]) -> CraRiskSum
     let mut cwe_set: BTreeSet<String> = BTreeSet::new();
     let mut file_set: BTreeSet<String> = BTreeSet::new();
     let mut agent_exploit_by_rule: BTreeMap<String, usize> = BTreeMap::new();
+    let mut agent_poison_by_rule: BTreeMap<String, usize> = BTreeMap::new();
     let mut mcp_by_rule: BTreeMap<String, usize> = BTreeMap::new();
 
     for (rid, _, _, _) in AGENT_EXPLOIT_GUARDRAIL_SPECS {
         agent_exploit_by_rule.insert(rid.to_string(), 0);
     }
+    for (rid, _, _, _) in AGENT_POISON_GUARDRAIL_SPECS {
+        agent_poison_by_rule.insert(rid.to_string(), 0);
+    }
 
     let mut agent_exploit_count = 0usize;
+    let mut agent_poison_count = 0usize;
     let mut mcp_guardrail_count = 0usize;
     let mut cwe_sast_count = 0usize;
 
@@ -1724,6 +1734,10 @@ fn collect_cra_risk_summary(map: &SurfaceMap, root_hints: &[&str]) -> CraRiskSum
             "agent-exploit" => {
                 agent_exploit_count += 1;
                 *agent_exploit_by_rule.entry(clean_rule.clone()).or_insert(0) += 1;
+            }
+            "agent-poison" => {
+                agent_poison_count += 1;
+                *agent_poison_by_rule.entry(clean_rule.clone()).or_insert(0) += 1;
             }
             "mcp-guardrail" => {
                 mcp_guardrail_count += 1;
@@ -1840,10 +1854,12 @@ fn collect_cra_risk_summary(map: &SurfaceMap, root_hints: &[&str]) -> CraRiskSum
         medium_count,
         low_count,
         agent_exploit_count,
+        agent_poison_count,
         mcp_guardrail_count,
         cwe_sast_count,
         guard_regression_count,
         agent_exploit_by_rule,
+        agent_poison_by_rule,
         mcp_by_rule,
         cwe_inventory: cwe_set.into_iter().collect(),
         impacted_files: file_set.into_iter().collect(),
@@ -1927,6 +1943,8 @@ fn build_enisa_24h_json(
             "low": risk.low_count,
             "agent_exploit_findings": risk.agent_exploit_count,
             "agent_exploit_by_rule": risk.agent_exploit_by_rule,
+            "agent_poison_findings": risk.agent_poison_count,
+            "agent_poison_by_rule": risk.agent_poison_by_rule,
             "mcp_guardrail_findings": risk.mcp_guardrail_count,
             "mcp_guardrail_by_rule": risk.mcp_by_rule,
             "cwe_sast_findings": risk.cwe_sast_count,
@@ -2043,6 +2061,7 @@ fn render_enisa_24h_md(
         risk.low_count
     ));
     out.push(format!("| **Agent Exploit Guardrails (`AP-AGENT-EXPLOIT-001..004`)** | `{}` | Sandbox bypass, host/eval tampering, host lockout/persistence, credential harvesting |", risk.agent_exploit_count));
+    out.push(format!("| **Counter-BLA & IPI Poison Guardrails (`AP-AGENT-POISON-001..003`)** | `{}` | Invisible Unicode/BiDi Trojan Source, indirect prompt injection, token-bomb decoy comments |", risk.agent_poison_count));
     out.push(format!("| **OWASP MCP Guardrails (`AP-MCP-001..007`)** | `{}` | Shell/SQL/FS/env/network/MIOU/Pluto checks |", risk.mcp_guardrail_count));
     out.push(format!("| **Static CWE SAST Rules** | `{}` | 14 built-in C/Rust/Go/TS/Python rules + custom rulepacks |", risk.cwe_sast_count));
     out.push(format!("| **Guard Regressions (`GUARD-REGRESSION`)** | `{}` | Removed auth/bounds guards in diff scope |", risk.guard_regression_count));
@@ -2138,6 +2157,11 @@ fn collect_interim_mitigations(risk: &CraRiskSummary, cbom_summary: &CbomSummary
     if risk.agent_exploit_count > 0 {
         mitigations.push(
             "Revoke autonomous execution privileges, remove guardrail/sandbox bypass flags (`--dangerously-skip-permissions`, `--no-verify`), audit `.git/hooks`/`LD_PRELOAD`/host persistence entries, and rotate any exposed SSH/cloud credentials.".to_string(),
+        );
+    }
+    if risk.agent_poison_count > 0 {
+        mitigations.push(
+            "Strip invisible BiDi/Unicode-Tag/zero-width characters, remove adversarial prompt-override payloads from comments/docs/MCP descriptions, and prune oversized Counter-BLA token-bomb decoy comments before agent ingestion.".to_string(),
         );
     }
     if risk.mcp_guardrail_count > 0 {
@@ -2245,6 +2269,7 @@ fn build_enisa_72h_json(
                 "guard_regressions": risk.guard_regression_count,
                 "mcp_guardrails": risk.mcp_guardrail_count,
                 "agent_exploit_guardrails": risk.agent_exploit_count,
+                "agent_poison_guardrails": risk.agent_poison_count,
                 "pqc_broken_assets": comp.cbom_summary.broken_crypto,
                 "pqc_quantum_vulnerable_assets": comp.cbom_summary.quantum_vulnerable,
             },
@@ -2278,6 +2303,7 @@ fn build_enisa_72h_json(
             },
             "owasp_mcp_guardrails_triggered": risk.mcp_guardrail_count,
             "agent_exploit_guardrails_triggered": risk.agent_exploit_count,
+            "agent_poison_guardrails_triggered": risk.agent_poison_count,
         }
     })
 }
@@ -2478,6 +2504,11 @@ fn render_enisa_72h_md(
         "| **Agent Exploit (`AP-AGENT-EXPLOIT-001..004`)** | Annex I Part I (2)(f)(g) — Integrity & Anti-Tampering | **{}** | `{}` |",
         if risk.agent_exploit_count == 0 { "PASS" } else { "FAIL" },
         risk.agent_exploit_count
+    ));
+    out.push(format!(
+        "| **Counter-BLA & IPI Poison (`AP-AGENT-POISON-001..003`)** | Annex I Part I (2)(f)(g) — Source & Prompt Supply-Chain Integrity | **{}** | `{}` |",
+        if risk.agent_poison_count == 0 { "PASS" } else { "FAIL" },
+        risk.agent_poison_count
     ));
     out.push(String::new());
 

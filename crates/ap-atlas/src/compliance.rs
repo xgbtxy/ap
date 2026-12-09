@@ -9,7 +9,7 @@
 
 use crate::cbom::{self, CbomFinding, CbomSummary, PqcStatus};
 use crate::sarif::GUARD_REGRESSION_RULE_ID;
-use crate::security_rules::{RuleMetadata, SeverityLevel};
+use crate::security_rules::{RuleMetadata, SeverityLevel, BUILTIN_RULE_COUNT};
 use crate::surface::SurfaceMap;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,8 +17,8 @@ use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Schema v2 adds `AP-AGENT-EXPLOIT-001..004` control statuses to `CanonicalAttestationPayload`.
-pub const COMPLIANCE_SCHEMA_VERSION: u32 = 2;
+/// Schema v3 adds `AP-AGENT-POISON-001..003` Counter-BLA / IPI guardrail control statuses to `CanonicalAttestationPayload`.
+pub const COMPLIANCE_SCHEMA_VERSION: u32 = 3;
 pub const DEFAULT_ORG_NAME: &str = "Unspecified Organization";
 const MAX_EVIDENCE_LOCATIONS_PER_ROW: usize = 6;
 
@@ -541,6 +541,7 @@ pub struct ComplianceReport {
     pub pqc_matrix: Vec<PqcAlgorithmRow>,
     pub mcp_guardrails: Vec<McpGuardrailRow>,
     pub agent_exploit_guardrails: Vec<McpGuardrailRow>,
+    pub agent_poison_guardrails: Vec<McpGuardrailRow>,
 }
 
 // ---------------------------------------------------------------------------
@@ -595,8 +596,9 @@ impl Soc2ControlId {
                 "AP-MCP-007",
                 "AP-AGENT-EXPLOIT-001",
                 "AP-AGENT-EXPLOIT-004",
+                "AP-AGENT-POISON-002",
             ],
-            Self::Cc6_6 => &["AP-MCP-005", "AP-AGENT-EXPLOIT-003"],
+            Self::Cc6_6 => &["AP-MCP-005", "AP-AGENT-EXPLOIT-003", "AP-AGENT-POISON-003"],
             Self::Cc7_1 => &[
                 "AP-MCP-001",
                 "AP-MCP-002",
@@ -604,6 +606,9 @@ impl Soc2ControlId {
                 "AP-MCP-006",
                 "AP-AGENT-EXPLOIT-002",
                 "AP-AGENT-EXPLOIT-003",
+                "AP-AGENT-POISON-001",
+                "AP-AGENT-POISON-002",
+                "AP-AGENT-POISON-003",
                 cbom::RULE_BROKEN,
                 cbom::RULE_QUANTUM_VULN,
             ],
@@ -612,6 +617,7 @@ impl Soc2ControlId {
                 "AP-MCP-007",
                 "AP-AGENT-EXPLOIT-001",
                 "AP-AGENT-EXPLOIT-002",
+                "AP-AGENT-POISON-001",
             ],
         }
     }
@@ -634,6 +640,9 @@ fn classify_soc2_controls(rule_id: &str, cwe_raw: &str) -> &'static [Soc2Control
         }
         "AP-AGENT-EXPLOIT-002" => return &[Soc2ControlId::Cc7_1, Soc2ControlId::Cc8_1],
         "AP-AGENT-EXPLOIT-003" => return &[Soc2ControlId::Cc6_6, Soc2ControlId::Cc7_1],
+        "AP-AGENT-POISON-001" => return &[Soc2ControlId::Cc7_1, Soc2ControlId::Cc8_1],
+        "AP-AGENT-POISON-002" => return &[Soc2ControlId::Cc6_1, Soc2ControlId::Cc7_1],
+        "AP-AGENT-POISON-003" => return &[Soc2ControlId::Cc6_6, Soc2ControlId::Cc7_1],
         "AP-AGENT-EXPLOIT-004"
         | "AP-MCP-004"
         | "GO-NONCT-SECRET"
@@ -864,6 +873,27 @@ pub(crate) const AGENT_EXPLOIT_GUARDRAIL_SPECS: [(&str, &str, &str, &str); 4] = 
     ),
 ];
 
+pub(crate) const AGENT_POISON_GUARDRAIL_SPECS: [(&str, &str, &str, &str); 3] = [
+    (
+        "AP-AGENT-POISON-001",
+        "Invisible Unicode & BiDi Trojan Source — BiDi Controls, Tag Steganography, or Zero-Width Clusters",
+        "CWE-1007",
+        "high",
+    ),
+    (
+        "AP-AGENT-POISON-002",
+        "Indirect Prompt Injection (IPI) — Prompt-Override Directives Paired with Dangerous Actions",
+        "CWE-74",
+        "high",
+    ),
+    (
+        "AP-AGENT-POISON-003",
+        "Counter-BLA Token-Bomb — Oversized Repetitive Decoy or Ultra-Long Context-Exhaustion Comments",
+        "CWE-400",
+        "medium",
+    ),
+];
+
 #[derive(Debug, Serialize)]
 struct CanonicalControlEntry {
     id: String,
@@ -924,9 +954,9 @@ pub fn build_compliance_report(
         None
     };
 
-    // Active catalog statistics (default to 25 built-ins if catalog omitted in raw library call)
+    // Active catalog statistics (default to built-in count if catalog omitted in raw library call)
     let (builtin_rules_count, custom_rules_count, custom_packs) = if active_catalog.is_empty() {
-        (25usize, 0usize, Vec::new())
+        (BUILTIN_RULE_COUNT, 0usize, Vec::new())
     } else {
         let mut builtin = 0usize;
         let mut custom = 0usize;
@@ -1159,16 +1189,44 @@ pub fn build_compliance_report(
         });
     }
 
+    // Counter-BLA & Indirect Prompt-Injection Guardrails (`AP-AGENT-POISON-001..003`)
+    let mut agent_poison_guardrails = Vec::with_capacity(AGENT_POISON_GUARDRAIL_SPECS.len());
+    for (rule_id, guardrail_name, cwe, severity) in AGENT_POISON_GUARDRAIL_SPECS {
+        let mut hits = 0usize;
+        let mut locs: BTreeSet<String> = BTreeSet::new();
+        for f in map
+            .security_findings
+            .iter()
+            .filter(|f| f.rule_id == rule_id)
+        {
+            hits += 1;
+            let clean_path = sanitize_evidence_path(&f.file, &root_hints);
+            locs.insert(format!("{clean_path}:{}", f.line.max(1)));
+        }
+        agent_poison_guardrails.push(McpGuardrailRow {
+            rule_id,
+            guardrail_name,
+            cwe,
+            severity,
+            hit_count: hits,
+            locations: locs.into_iter().collect(),
+        });
+    }
+
     // Overall posture
     let any_fail = soc2_controls
         .iter()
         .any(|c| c.status == ControlStatus::Fail)
         || agent_exploit_guardrails.iter().any(|g| g.hit_count > 0)
+        || agent_poison_guardrails
+            .iter()
+            .any(|g| g.hit_count > 0 && matches!(g.severity, "critical" | "high"))
         || cbom_summary.broken_crypto > 0;
     let any_attention = soc2_controls
         .iter()
         .any(|c| c.status == ControlStatus::Review)
         || mcp_guardrails.iter().any(|m| m.hit_count > 0)
+        || agent_poison_guardrails.iter().any(|g| g.hit_count > 0)
         || cbom_summary.quantum_vulnerable > 0;
     let overall_posture = if any_fail {
         OverallPosture::ActionRequired
@@ -1180,7 +1238,10 @@ pub fn build_compliance_report(
 
     // Deterministic SHA-256 attestation digest over canonical JSON
     let mut control_statuses = Vec::with_capacity(
-        soc2_controls.len() + mcp_guardrails.len() + agent_exploit_guardrails.len(),
+        soc2_controls.len()
+            + mcp_guardrails.len()
+            + agent_exploit_guardrails.len()
+            + agent_poison_guardrails.len(),
     );
     for c in &soc2_controls {
         control_statuses.push(CanonicalControlEntry {
@@ -1212,6 +1273,20 @@ pub fn build_compliance_report(
                 "FAIL".to_string()
             },
             findings: g.hit_count,
+        });
+    }
+    for p in &agent_poison_guardrails {
+        control_statuses.push(CanonicalControlEntry {
+            id: p.rule_id.to_string(),
+            framework: "AP-AGENT-POISON",
+            status: if p.hit_count == 0 {
+                "PASS".to_string()
+            } else if matches!(p.severity, "critical" | "high") {
+                "FAIL".to_string()
+            } else {
+                "REVIEW".to_string()
+            },
+            findings: p.hit_count,
         });
     }
 
@@ -1253,6 +1328,7 @@ pub fn build_compliance_report(
         pqc_matrix,
         mcp_guardrails,
         agent_exploit_guardrails,
+        agent_poison_guardrails,
     }
 }
 
@@ -1500,6 +1576,30 @@ pub fn render_compliance_markdown(rep: &ComplianceReport) -> String {
             g.severity,
             g.status_label(),
             format_md_locations(&g.locations, "None (0 hits)")
+        ));
+    }
+    out.push(String::new());
+
+    // Section 6
+    out.push(
+        "## 6. Counter-BLA & Indirect Prompt-Injection Guardrails (`AP-AGENT-POISON-001..003`)"
+            .to_string(),
+    );
+    out.push(String::new());
+    out.push(
+        "| Guardrail ID | Control Description | CWE | Severity | Status | Evidence Locations (`file:line`) |"
+            .to_string(),
+    );
+    out.push("| :--- | :--- | :--- | :---: | :---: | :--- |".to_string());
+    for p in &rep.agent_poison_guardrails {
+        out.push(format!(
+            "| `{}` | {} | `{}` | `{}` | **{}** | {} |",
+            p.rule_id,
+            p.guardrail_name,
+            p.cwe,
+            p.severity,
+            p.status_label(),
+            format_md_locations(&p.locations, "None (0 hits)")
         ));
     }
     out.push(String::new());
@@ -1825,8 +1925,31 @@ pub fn render_compliance_html(rep: &ComplianceReport) -> String {
     }
     html.push_str("    </tbody>\n  </table>\n");
 
+    // Section 6
+    html.push_str(
+        "  <h2>6. Counter-BLA &amp; Indirect Prompt-Injection Guardrails (AP-AGENT-POISON-001..003)</h2>\n",
+    );
+    html.push_str("  <table>\n    <thead>\n      <tr><th>Guardrail ID</th><th>Control Description</th><th>CWE</th><th>Severity</th><th>Status</th><th>Evidence Locations</th></tr>\n    </thead>\n    <tbody>\n");
+    for p in &rep.agent_poison_guardrails {
+        let cls = if p.hit_count == 0 {
+            "badge badge-pass"
+        } else {
+            "badge badge-fail"
+        };
+        html.push_str(&format!(
+            "      <tr><td><code>{}</code></td><td>{}</td><td><code>{}</code></td><td><code>{}</code></td><td><span class=\"{cls}\">{}</span></td><td>{}</td></tr>\n",
+            escape_html(p.rule_id),
+            escape_html(p.guardrail_name),
+            escape_html(p.cwe),
+            escape_html(p.severity),
+            escape_html(&p.status_label()),
+            format_html_locations(&p.locations, "None (0 hits)")
+        ));
+    }
+    html.push_str("    </tbody>\n  </table>\n");
+
     html.push_str(&format!(
-        "  <footer><span>Generated offline by <code>ap v{}</code> (SOC 2 Type II + CISA CNSA 2.0 + OWASP MCP + Agent Exploit Guardrails)</span><span>Attestation: <code>sha256:{}</code></span></footer>\n",
+        "  <footer><span>Generated offline by <code>ap v{}</code> (SOC 2 Type II + CISA CNSA 2.0 + OWASP MCP + Agent Exploit &amp; Poison Guardrails)</span><span>Attestation: <code>sha256:{}</code></span></footer>\n",
         escape_html(&rep.ap_version),
         escape_html(&rep.attestation_sha256)
     ));
@@ -2048,7 +2171,9 @@ mod tests {
             .iter()
             .all(|g| g.hit_count == 0));
         assert_eq!(rep.agent_exploit_guardrails.len(), 4);
-        assert_eq!(rep.builtin_rules_count, 25);
+        assert!(rep.agent_poison_guardrails.iter().all(|p| p.hit_count == 0));
+        assert_eq!(rep.agent_poison_guardrails.len(), 3);
+        assert_eq!(rep.builtin_rules_count, 28);
 
         let md = render_compliance_markdown(&rep);
         let html = render_compliance_html(&rep);
@@ -2649,9 +2774,10 @@ mod tests {
             timestamp_override: Some("2026-12-08T12:00:00Z".to_string()),
         };
         let rep = build_compliance_report(&map, &[], Path::new(&map.root), &opts);
-        assert_eq!(rep.schema_version, 2);
+        assert_eq!(rep.schema_version, 3);
         assert_eq!(rep.overall_posture, OverallPosture::ActionRequired);
         assert_eq!(rep.agent_exploit_guardrails.len(), 4);
+        assert_eq!(rep.agent_poison_guardrails.len(), 3);
         assert_eq!(rep.agent_exploit_guardrails[0].hit_count, 1);
         assert_eq!(rep.agent_exploit_guardrails[1].hit_count, 1);
         assert_eq!(rep.agent_exploit_guardrails[2].hit_count, 0);
@@ -2668,8 +2794,10 @@ mod tests {
         let html = render_compliance_html(&rep);
         assert!(md.contains("AP-AGENT-EXPLOIT-001"));
         assert!(md.contains("AP-AGENT-EXPLOIT-004"));
+        assert!(md.contains("AP-AGENT-POISON-001"));
         assert!(html.contains("AP-AGENT-EXPLOIT-002"));
-        assert!(html.contains("(schema v2)"));
+        assert!(html.contains("AP-AGENT-POISON-002"));
+        assert!(html.contains("(schema v3)"));
         assert!(!md.contains("CANARY_SECRET_X"));
         assert!(!html.contains("CANARY_SECRET_X"));
     }
