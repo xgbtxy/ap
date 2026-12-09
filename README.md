@@ -216,6 +216,7 @@ ap scan . --diff-ref origin/main...HEAD --sarif pr.sarif --fail-on high
 ```
 
 - **Open-Source Core (`MIT`, Free)**: 14 CWE-mapped context-guarded security rules (`C-INT-TRUNC`, `C-PREFIX-CMP`, `C-AEAD-RESIDUAL`, `C-UNBOUNDED-COPY`, `RS-CAST-TRUNC`, `RS-FFI-PANIC`, `RS-REDIRECT-LEAK`, `GO-UINT64-SIGNWRAP`, `GO-GRPC-NIL-DEREF`, `GO-NONCT-SECRET`, `GO-P2P-UNBOUNDED-ALLOC`, `TS-LOWS-MALLEABLE`, `TS-URL-PATH-INJECT`, `PY-REDIRECT-LEAK`), `GUARD-REGRESSION` diff detection, 10-language AST attack surface (`ap atlas surface --rules`), native SARIF 2.1.0 export, custom JSON rulepack engine ([`examples/custom-rulepack.example.json`](./examples/custom-rulepack.example.json)), and official SHA-256-verified Composite GitHub Action ([`action.yml`](./action.yml)).
+- **EU CRA CI Workflow Template (`--cra-pack`)**: Drop-in offline GitHub Action generating BSI TR-03183-2 CycloneDX 1.6 SBOM+CBOM, ENISA Art. 14 24h/72h templates, `MANIFEST.sha256`, and SARIF artifact upload ([`examples/eu-cra-compliance.yml`](./examples/eu-cra-compliance.yml)).
 - **Pro Rulepack (`--rulepack`, Commercial Extension)**: Load extended offline audit rulepacks via `ap scan . --rulepack ./pro-rules.json` with **zero source-code upload** (Creem.io checkout slot supporting international cards & Alipay: see **[docs/SECURITY_SCANNER.md](./docs/SECURITY_SCANNER.md)**).
 
 ## Zero-Dep Python Toolkits

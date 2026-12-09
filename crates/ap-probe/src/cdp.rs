@@ -24,6 +24,9 @@ pub struct CdpSession {
     profile_dir: Option<PathBuf>,
     stream: TcpStream,
     next_id: u64,
+    command_timeout: Duration,
+    page_load_seq: u64,
+    poisoned: bool,
     pub js_errors: Vec<String>,
     pub network_errors: Vec<String>,
     pub console_logs: Vec<String>,
@@ -75,6 +78,134 @@ fn ws_write_text(stream: &mut TcpStream, text: &str) -> Result<(), String> {
 }
 
 const MAX_CDP_WS_FRAME_BYTES: usize = 32 * 1024 * 1024;
+const DEFAULT_CDP_COMMAND_TIMEOUT_MS: u64 = 25_000;
+const MIN_CDP_COMMAND_TIMEOUT_MS: u64 = 1_000;
+const MAX_CDP_COMMAND_TIMEOUT_MS: u64 = 120_000;
+const CDP_LAUNCH_TIMEOUT_MS: u64 = 20_000;
+const CDP_NAVIGATE_READY_TIMEOUT_MS: u64 = 12_000;
+
+fn resolve_cdp_command_timeout_ms(raw_env: Option<&str>) -> Duration {
+    let ms = raw_env
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(MIN_CDP_COMMAND_TIMEOUT_MS, MAX_CDP_COMMAND_TIMEOUT_MS))
+        .unwrap_or(DEFAULT_CDP_COMMAND_TIMEOUT_MS);
+    Duration::from_millis(ms)
+}
+
+fn cdp_command_timeout() -> Duration {
+    resolve_cdp_command_timeout_ms(std::env::var("AP_CDP_TIMEOUT_MS").ok().as_deref())
+}
+
+fn is_timeout_io_err(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    ) || e.raw_os_error() == Some(10060)
+}
+
+fn should_wait_for_non_blank_url(url: &str) -> bool {
+    let low = url.trim().to_ascii_lowercase();
+    low.starts_with("http://") || low.starts_with("https://") || low.starts_with("file://")
+}
+
+struct StreamTimeoutGuard<'a> {
+    stream: &'a mut TcpStream,
+    restore_timeout: Duration,
+}
+
+impl<'a> StreamTimeoutGuard<'a> {
+    fn new(stream: &'a mut TcpStream, restore_timeout: Duration) -> Self {
+        Self {
+            stream,
+            restore_timeout,
+        }
+    }
+}
+
+impl Drop for StreamTimeoutGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.stream.set_nonblocking(false);
+        let _ = self.stream.set_read_timeout(Some(self.restore_timeout));
+        let _ = self.stream.set_write_timeout(Some(self.restore_timeout));
+    }
+}
+
+fn record_cdp_event(
+    page_load_seq: &mut u64,
+    js_errors: &mut Vec<String>,
+    network_errors: &mut Vec<String>,
+    console_logs: &mut Vec<String>,
+    network_events: &mut Vec<String>,
+    ev: &str,
+    params: &Value,
+) {
+    if ev == "Page.loadEventFired" {
+        *page_load_seq = page_load_seq.wrapping_add(1);
+        return;
+    }
+    if ev == "Runtime.exceptionThrown" {
+        let desc = params
+            .pointer("/exceptionDetails/exception/description")
+            .or_else(|| params.pointer("/exceptionDetails/text"))
+            .and_then(Value::as_str)
+            .unwrap_or("Uncaught JS exception");
+        js_errors.push(format!(
+            "[pageerror] {}",
+            desc.lines().next().unwrap_or(desc)
+        ));
+    } else if ev == "Runtime.consoleAPICalled" {
+        let kind = params.get("type").and_then(Value::as_str).unwrap_or("log");
+        if let Some(args) = params.get("args").and_then(Value::as_array) {
+            let parts: Vec<String> = args
+                .iter()
+                .filter_map(|a| a.get("value").or_else(|| a.get("description")))
+                .map(|x| x.to_string().trim_matches('"').to_string())
+                .collect();
+            if !parts.is_empty() {
+                let msg = parts.join(" ");
+                if console_logs.len() < 100 {
+                    console_logs.push(format!("[console.{kind}] {msg}"));
+                }
+                if kind == "error" {
+                    js_errors.push(format!("[console.error] {msg}"));
+                }
+            }
+        }
+    } else if ev == "Network.responseReceived" {
+        let status = params
+            .pointer("/response/status")
+            .and_then(Value::as_u64)
+            .unwrap_or(200);
+        let url = params
+            .pointer("/response/url")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let res_type = params
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("Other");
+        if !url.ends_with("/favicon.ico") && !url.starts_with("data:") {
+            if network_events.len() < 100 {
+                network_events.push(format!("[{status} {res_type}] {url}"));
+            }
+            if status >= 400 {
+                network_errors.push(format!("[network {status}] {url}"));
+            }
+        }
+    } else if ev == "Network.loadingFailed" {
+        let err_txt = params
+            .get("errorText")
+            .and_then(Value::as_str)
+            .unwrap_or("load failed");
+        let canceled = params
+            .get("canceled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !canceled && !err_txt.contains("ERR_ABORTED") {
+            network_errors.push(format!("[network failed] {err_txt}"));
+        }
+    }
+}
 
 fn ws_read_message<S: Read + Write>(stream: &mut S) -> Result<String, String> {
     let mut msg_bytes = Vec::new();
@@ -149,15 +280,18 @@ fn http_get_json(port: u16, path: &str) -> Result<Value, String> {
     http_get_json_host("127.0.0.1", port, path)
 }
 
-fn open_cdp_websocket(ws_url: &str) -> Result<TcpStream, String> {
+fn open_cdp_websocket_with_timeout(
+    ws_url: &str,
+    io_timeout: Duration,
+) -> Result<TcpStream, String> {
     let after_scheme = ws_url.strip_prefix("ws://").unwrap_or(ws_url);
     let (addr, ws_path) = after_scheme
         .split_once('/')
         .map(|(a, p)| (a, format!("/{p}")))
         .unwrap_or((after_scheme, "/".to_string()));
     let mut stream = TcpStream::connect(addr).map_err(|e| format!("connect CDP ws: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(8000)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(8000)));
+    let _ = stream.set_read_timeout(Some(io_timeout));
+    let _ = stream.set_write_timeout(Some(io_timeout));
 
     let hs = format!(
         "GET {ws_path} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
@@ -217,7 +351,7 @@ impl CdpSession {
             .map_err(|e| format!("spawn headless browser: {e}"))?;
         let job = crate::smoke::ProbeJobGuard::attach(&child);
 
-        let deadline = Instant::now() + Duration::from_millis(15000);
+        let deadline = Instant::now() + Duration::from_millis(CDP_LAUNCH_TIMEOUT_MS);
         let mut ws_url = String::new();
         let mut exited_early: Option<String> = None;
         while Instant::now() < deadline {
@@ -253,7 +387,8 @@ impl CdpSession {
             return Err(format!("{reason}; stderr={}", err_tail.trim()));
         }
 
-        let stream = match open_cdp_websocket(&ws_url) {
+        let command_timeout = cdp_command_timeout();
+        let stream = match open_cdp_websocket_with_timeout(&ws_url, command_timeout) {
             Ok(s) => s,
             Err(e) => {
                 kill_browser(&mut child, &profile_dir);
@@ -267,6 +402,9 @@ impl CdpSession {
             profile_dir: Some(profile_dir),
             stream,
             next_id: 1,
+            command_timeout,
+            page_load_seq: 0,
+            poisoned: false,
             js_errors: Vec::new(),
             network_errors: Vec::new(),
             console_logs: Vec::new(),
@@ -325,13 +463,17 @@ impl CdpSession {
 
     /// Attach to an already-running Chrome/Edge/Electron target WebSocket WITHOUT taking process ownership.
     pub fn attach(ws_url: &str) -> Result<Self, String> {
-        let stream = open_cdp_websocket(ws_url)?;
+        let command_timeout = cdp_command_timeout();
+        let stream = open_cdp_websocket_with_timeout(ws_url, command_timeout)?;
         let mut sess = Self {
             child: None,
             _job: None,
             profile_dir: None,
             stream,
             next_id: 1,
+            command_timeout,
+            page_load_seq: 0,
+            poisoned: false,
             js_errors: Vec::new(),
             network_errors: Vec::new(),
             console_logs: Vec::new(),
@@ -394,24 +536,153 @@ impl CdpSession {
     }
 
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.call_with_timeout(method, params, self.command_timeout)
+    }
+
+    pub fn call_with_timeout(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        if self.poisoned {
+            return Err("CDP websocket stream poisoned after incomplete frame read".to_string());
+        }
+        let effective_timeout = timeout.max(Duration::from_millis(1));
         let id = self.next_id;
         self.next_id += 1;
         let msg = json!({ "id": id, "method": method, "params": params }).to_string();
-        ws_write_text(&mut self.stream, &msg)?;
+
+        let restore_timeout = self.command_timeout;
+        let io = StreamTimeoutGuard::new(&mut self.stream, restore_timeout);
+        let _ = io.stream.set_write_timeout(Some(effective_timeout));
+        if let Err(e) = ws_write_text(io.stream, &msg) {
+            self.poisoned = true;
+            return Err(e);
+        }
+
+        let deadline = Instant::now() + effective_timeout;
         loop {
-            let raw = ws_read_message(&mut self.stream)?;
-            let Ok(v) = serde_json::from_str::<Value>(&raw) else {
-                continue;
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(format!(
+                    "CDP {method} timed out after {}ms",
+                    effective_timeout.as_millis()
+                ));
             };
-            if let Some(ev) = v.get("method").and_then(Value::as_str) {
-                self.record_event(ev, v.get("params").unwrap_or(&Value::Null));
-                continue;
+            if remaining.is_zero() {
+                return Err(format!(
+                    "CDP {method} timed out after {}ms",
+                    effective_timeout.as_millis()
+                ));
             }
-            if v.get("id").and_then(Value::as_u64) == Some(id) {
-                if let Some(err) = v.get("error") {
-                    return Err(format!("CDP {method} error: {err}"));
+            let _ = io.stream.set_read_timeout(Some(remaining));
+            let mut probe = [0u8; 1];
+            match io.stream.peek(&mut probe) {
+                Ok(0) => {
+                    self.poisoned = true;
+                    return Err("CDP websocket closed".to_string());
                 }
-                return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+                Ok(_) => {
+                    let frame_timeout = remaining.max(Duration::from_millis(50));
+                    let _ = io.stream.set_read_timeout(Some(frame_timeout));
+                    let raw = match ws_read_message(io.stream) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            self.poisoned = true;
+                            return Err(e);
+                        }
+                    };
+                    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+                        continue;
+                    };
+                    if let Some(ev) = v.get("method").and_then(Value::as_str) {
+                        record_cdp_event(
+                            &mut self.page_load_seq,
+                            &mut self.js_errors,
+                            &mut self.network_errors,
+                            &mut self.console_logs,
+                            &mut self.network_events,
+                            ev,
+                            v.get("params").unwrap_or(&Value::Null),
+                        );
+                        continue;
+                    }
+                    if v.get("id").and_then(Value::as_u64) == Some(id) {
+                        if let Some(err) = v.get("error") {
+                            return Err(format!("CDP {method} error: {err}"));
+                        }
+                        return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+                    }
+                }
+                Err(e) if is_timeout_io_err(&e) => {
+                    if Instant::now() >= deadline {
+                        return Err(format!(
+                            "CDP {method} timed out after {}ms: {e}",
+                            effective_timeout.as_millis()
+                        ));
+                    }
+                    continue;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(format!("ws read: {e}"));
+                }
+            }
+        }
+    }
+
+    /// Non-blocking drain of already-queued CDP events (e.g. stale `Page.loadEventFired` from a prior navigation).
+    fn drain_pending_events(&mut self) {
+        if self.poisoned {
+            return;
+        }
+        let restore_timeout = self.command_timeout;
+        let io = StreamTimeoutGuard::new(&mut self.stream, restore_timeout);
+        for _ in 0..64 {
+            if io.stream.set_nonblocking(true).is_err() {
+                break;
+            }
+            let mut probe = [0u8; 1];
+            let peek_res = io.stream.peek(&mut probe);
+            let _ = io.stream.set_nonblocking(false);
+            match peek_res {
+                Ok(0) => {
+                    self.poisoned = true;
+                    break;
+                }
+                Ok(_) => {
+                    let _ = io
+                        .stream
+                        .set_read_timeout(Some(Duration::from_millis(1000).min(restore_timeout)));
+                    match ws_read_message(io.stream) {
+                        Ok(raw) => {
+                            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                                if let Some(ev) = v.get("method").and_then(Value::as_str) {
+                                    record_cdp_event(
+                                        &mut self.page_load_seq,
+                                        &mut self.js_errors,
+                                        &mut self.network_errors,
+                                        &mut self.console_logs,
+                                        &mut self.network_events,
+                                        ev,
+                                        v.get("params").unwrap_or(&Value::Null),
+                                    );
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            self.poisoned = true;
+                            break;
+                        }
+                    }
+                }
+                Err(e) if is_timeout_io_err(&e) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    self.poisoned = true;
+                    break;
+                }
             }
         }
     }
@@ -419,116 +690,54 @@ impl CdpSession {
     /// Drain incoming CDP events (console logs, network responses, JS exceptions) for a bounded window without hanging.
     pub fn watch_events(&mut self, duration_ms: u64) {
         let bounded = duration_ms.min(15_000);
-        if bounded == 0 {
+        if bounded == 0 || self.poisoned {
             return;
         }
+        let restore_timeout = self.command_timeout;
+        let io = StreamTimeoutGuard::new(&mut self.stream, restore_timeout);
         let deadline = Instant::now() + Duration::from_millis(bounded);
-        let _ = self
-            .stream
-            .set_read_timeout(Some(Duration::from_millis(60)));
+        let _ = io.stream.set_read_timeout(Some(Duration::from_millis(60)));
         while Instant::now() < deadline {
             let mut probe = [0u8; 1];
-            match self.stream.peek(&mut probe) {
-                Ok(0) => break,
+            match io.stream.peek(&mut probe) {
+                Ok(0) => {
+                    self.poisoned = true;
+                    break;
+                }
                 Ok(_) => {
-                    let _ = self
+                    let _ = io
                         .stream
-                        .set_read_timeout(Some(Duration::from_millis(2000)));
-                    let frame = ws_read_message(&mut self.stream);
-                    let _ = self
-                        .stream
-                        .set_read_timeout(Some(Duration::from_millis(60)));
+                        .set_read_timeout(Some(Duration::from_millis(2000).min(restore_timeout)));
+                    let frame = ws_read_message(io.stream);
+                    let _ = io.stream.set_read_timeout(Some(Duration::from_millis(60)));
                     match frame {
                         Ok(raw) => {
                             if let Ok(v) = serde_json::from_str::<Value>(&raw) {
                                 if let Some(ev) = v.get("method").and_then(Value::as_str) {
-                                    self.record_event(ev, v.get("params").unwrap_or(&Value::Null));
+                                    record_cdp_event(
+                                        &mut self.page_load_seq,
+                                        &mut self.js_errors,
+                                        &mut self.network_errors,
+                                        &mut self.console_logs,
+                                        &mut self.network_events,
+                                        ev,
+                                        v.get("params").unwrap_or(&Value::Null),
+                                    );
                                 }
                             }
                         }
-                        Err(_) => break,
+                        Err(_) => {
+                            self.poisoned = true;
+                            break;
+                        }
                     }
                 }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    continue;
+                Err(e) if is_timeout_io_err(&e) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    self.poisoned = true;
+                    break;
                 }
-                Err(_) => break,
-            }
-        }
-        let _ = self
-            .stream
-            .set_read_timeout(Some(Duration::from_millis(8000)));
-    }
-
-    fn record_event(&mut self, ev: &str, params: &Value) {
-        if ev == "Runtime.exceptionThrown" {
-            let desc = params
-                .pointer("/exceptionDetails/exception/description")
-                .or_else(|| params.pointer("/exceptionDetails/text"))
-                .and_then(Value::as_str)
-                .unwrap_or("Uncaught JS exception");
-            self.js_errors.push(format!(
-                "[pageerror] {}",
-                desc.lines().next().unwrap_or(desc)
-            ));
-        } else if ev == "Runtime.consoleAPICalled" {
-            let kind = params.get("type").and_then(Value::as_str).unwrap_or("log");
-            if let Some(args) = params.get("args").and_then(Value::as_array) {
-                let parts: Vec<String> = args
-                    .iter()
-                    .filter_map(|a| a.get("value").or_else(|| a.get("description")))
-                    .map(|x| x.to_string().trim_matches('"').to_string())
-                    .collect();
-                if !parts.is_empty() {
-                    let msg = parts.join(" ");
-                    if self.console_logs.len() < 100 {
-                        self.console_logs.push(format!("[console.{kind}] {msg}"));
-                    }
-                    if kind == "error" {
-                        self.js_errors.push(format!("[console.error] {msg}"));
-                    }
-                }
-            }
-        } else if ev == "Network.responseReceived" {
-            let status = params
-                .pointer("/response/status")
-                .and_then(Value::as_u64)
-                .unwrap_or(200);
-            let url = params
-                .pointer("/response/url")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let res_type = params
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or("Other");
-            if !url.ends_with("/favicon.ico") && !url.starts_with("data:") {
-                if self.network_events.len() < 100 {
-                    self.network_events
-                        .push(format!("[{status} {res_type}] {url}"));
-                }
-                if status >= 400 {
-                    self.network_errors
-                        .push(format!("[network {status}] {url}"));
-                }
-            }
-        } else if ev == "Network.loadingFailed" {
-            let err_txt = params
-                .get("errorText")
-                .and_then(Value::as_str)
-                .unwrap_or("load failed");
-            let canceled = params
-                .get("canceled")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            if !canceled && !err_txt.contains("ERR_ABORTED") {
-                self.network_errors
-                    .push(format!("[network failed] {err_txt}"));
             }
         }
     }
@@ -618,6 +827,35 @@ impl CdpSession {
         })
     }
 
+    fn eval_js_sync_with_timeout(
+        &mut self,
+        expr: &str,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        let res = self.call_with_timeout(
+            "Runtime.evaluate",
+            json!({
+                "expression": expr,
+                "awaitPromise": false,
+                "returnByValue": true
+            }),
+            timeout,
+        )?;
+        if let Some(exc) = res.get("exceptionDetails") {
+            let txt = exc
+                .pointer("/exception/description")
+                .or_else(|| exc.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or("JS evaluation error");
+            return Err(txt.lines().next().unwrap_or(txt).to_string());
+        }
+        Ok(match res.pointer("/result/value") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Null) | None => String::new(),
+            Some(other) => other.to_string(),
+        })
+    }
+
     pub fn navigate(&mut self, url: &str) -> Result<String, String> {
         let _ = self.call(
             "Page.addScriptToEvaluateOnNewDocument",
@@ -625,22 +863,70 @@ impl CdpSession {
                 "source": "window.confirm = () => true; window.alert = (m) => { window.__lastAlert = String(m); };"
             }),
         );
+        self.drain_pending_events();
+        let load_seq_before = self.page_load_seq;
         self.call("Page.navigate", json!({ "url": url }))?;
-        let deadline = Instant::now() + Duration::from_millis(6000);
+
+        let expect_non_blank = should_wait_for_non_blank_url(url);
+        let ready_expr = if expect_non_blank {
+            "(() => { const h = String(location.href || ''); return h === 'about:blank' ? 'blank' : String(document.readyState || ''); })()"
+        } else {
+            "document.readyState"
+        };
+        let ready_start = Instant::now();
+        let ready_timeout =
+            Duration::from_millis(CDP_NAVIGATE_READY_TIMEOUT_MS).min(self.command_timeout);
+        let deadline = ready_start + ready_timeout;
+        let mut saw_interactive = false;
         while Instant::now() < deadline {
-            if let Ok(st) = self.eval_js("document.readyState") {
-                if st == "complete" || st == "interactive" {
-                    break;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let poll_timeout = remaining.min(Duration::from_millis(5000));
+            match self.eval_js_sync_with_timeout(ready_expr, poll_timeout) {
+                Ok(st) => {
+                    if st == "complete" {
+                        break;
+                    }
+                    if st == "interactive" {
+                        saw_interactive = true;
+                        if self.page_load_seq != load_seq_before
+                            || ready_start.elapsed() >= Duration::from_millis(2000)
+                        {
+                            break;
+                        }
+                    }
                 }
+                Err(e) if e.contains("CDP websocket closed") || e.contains("poisoned") => {
+                    return Err(e);
+                }
+                Err(_) => {}
+            }
+            if saw_interactive && self.page_load_seq != load_seq_before {
+                break;
             }
             thread::sleep(Duration::from_millis(60));
         }
         thread::sleep(Duration::from_millis(320));
-        self.dom_snapshot()
+        match self.dom_snapshot() {
+            Ok(dom) => Ok(dom),
+            Err(e)
+                if e.contains("Execution context was destroyed")
+                    || e.contains("Cannot find context") =>
+            {
+                thread::sleep(Duration::from_millis(150));
+                self.dom_snapshot()
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub fn dom_snapshot(&mut self) -> Result<String, String> {
-        self.eval_js("document.documentElement ? (document.documentElement.outerHTML + '\\n---TEXT---\\n' + (document.body ? document.body.innerText : '')) : ''")
+        self.eval_js_sync_with_timeout(
+            "document.documentElement ? (document.documentElement.outerHTML + '\\n---TEXT---\\n' + (document.body ? document.body.innerText : '')) : ''",
+            self.command_timeout,
+        )
     }
 
     pub fn fill(&mut self, selector: &str, value: &str) -> Result<String, String> {
@@ -782,7 +1068,7 @@ impl CdpSession {
             }
             return JSON.stringify({ viewport: `${vw}x${vh}`, textLen, visibleCtrls, issues });
         })()"#;
-        let raw = self.eval_js(js)?;
+        let raw = self.eval_js_sync_with_timeout(js, self.command_timeout)?;
         serde_json::from_str::<Value>(&raw).map_err(|e| format!("parse layout audit JSON: {e}"))
     }
 }
@@ -1734,5 +2020,261 @@ mod cdp_tests {
         oversize.extend_from_slice(&(64u64 * 1024 * 1024).to_be_bytes());
         let cap_err = ws_read_message(&mut std::io::Cursor::new(oversize));
         assert!(cap_err.is_err());
+    }
+
+    fn ws_server_send_text(stream: &mut TcpStream, text: &str) -> std::io::Result<()> {
+        let payload = text.as_bytes();
+        let mut frame = Vec::with_capacity(payload.len() + 10);
+        frame.push(0x81);
+        if payload.len() <= 125 {
+            frame.push(payload.len() as u8);
+        } else if payload.len() <= 65535 {
+            frame.push(126);
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        } else {
+            frame.push(127);
+            frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        }
+        frame.extend_from_slice(payload);
+        stream.write_all(&frame)
+    }
+
+    #[test]
+    fn cdp_timeout_config_deadline_and_recovery() {
+        // 1. Timeout configuration defaults above cold-start Windows CI stalls (25s) and clamps safely.
+        assert_eq!(
+            resolve_cdp_command_timeout_ms(None),
+            Duration::from_millis(DEFAULT_CDP_COMMAND_TIMEOUT_MS)
+        );
+        assert_eq!(
+            resolve_cdp_command_timeout_ms(Some("")),
+            Duration::from_millis(DEFAULT_CDP_COMMAND_TIMEOUT_MS)
+        );
+        assert_eq!(
+            resolve_cdp_command_timeout_ms(Some("not-a-number")),
+            Duration::from_millis(DEFAULT_CDP_COMMAND_TIMEOUT_MS)
+        );
+        assert_eq!(
+            resolve_cdp_command_timeout_ms(Some("18000")),
+            Duration::from_millis(18_000)
+        );
+        assert_eq!(
+            resolve_cdp_command_timeout_ms(Some("50")),
+            Duration::from_millis(MIN_CDP_COMMAND_TIMEOUT_MS)
+        );
+        assert_eq!(
+            resolve_cdp_command_timeout_ms(Some("999999")),
+            Duration::from_millis(MAX_CDP_COMMAND_TIMEOUT_MS)
+        );
+        // Windows WSAETIMEDOUT (10060) & standard timeout error matching
+        assert!(is_timeout_io_err(&std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "timeout"
+        )));
+        assert!(is_timeout_io_err(&std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "would block"
+        )));
+        assert!(is_timeout_io_err(&std::io::Error::from_raw_os_error(10060)));
+        assert!(!is_timeout_io_err(&std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "reset"
+        )));
+        // Non-blank waiting strictly limited to navigable document schemes
+        assert!(should_wait_for_non_blank_url("http://127.0.0.1:8080/"));
+        assert!(should_wait_for_non_blank_url("https://example.com/app"));
+        assert!(should_wait_for_non_blank_url("file:///tmp/index.html"));
+        assert!(!should_wait_for_non_blank_url("about:blank"));
+        assert!(!should_wait_for_non_blank_url("data:text/html,<h1>ok</h1>"));
+        assert!(!should_wait_for_non_blank_url("javascript:void(0)"));
+
+        // 2. Live loopback mock CDP WebSocket: delayed response + drain + event-flood deadline + recovery + silent deadlock + truncated frame poison.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (stop_flood_tx, stop_flood_rx) = std::sync::mpsc::channel::<()>();
+        let (release_stall_tx, release_stall_rx) = std::sync::mpsc::channel::<()>();
+        let (release_trunc_tx, release_trunc_rx) = std::sync::mpsc::channel::<()>();
+
+        let server = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = conn.set_write_timeout(Some(Duration::from_secs(5)));
+
+            // Complete RFC 6455 HTTP 101 handshake
+            let mut req = Vec::with_capacity(256);
+            let mut b = [0u8; 1];
+            while !req.ends_with(b"\r\n\r\n") {
+                conn.read_exact(&mut b).unwrap();
+                req.push(b[0]);
+            }
+            conn.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+            )
+            .unwrap();
+
+            // Request 1: emit interleaved events including Page.loadEventFired before returning result
+            let req1: Value = serde_json::from_str(&ws_read_message(&mut conn).unwrap()).unwrap();
+            let id1 = req1["id"].as_u64().unwrap();
+            let _ = ws_server_send_text(
+                &mut conn,
+                &json!({"method":"Page.frameStartedLoading","params":{}}).to_string(),
+            );
+            thread::sleep(Duration::from_millis(20));
+            let _ = ws_server_send_text(
+                &mut conn,
+                &json!({"method":"Page.loadEventFired","params":{}}).to_string(),
+            );
+            thread::sleep(Duration::from_millis(20));
+            let _ = ws_server_send_text(
+                &mut conn,
+                &json!({"id": id1, "result": {"frameId": "F1"}}).to_string(),
+            );
+            // Push a trailing stale loadEventFired right after response to test drain_pending_events()
+            let _ = ws_server_send_text(
+                &mut conn,
+                &json!({"method":"Page.loadEventFired","params":{}}).to_string(),
+            );
+
+            // Request 2: trickle unsolicited events without answering id2 until client signals timeout
+            let _req2 = ws_read_message(&mut conn).unwrap();
+            for _ in 0..100 {
+                if stop_flood_rx.try_recv().is_ok() {
+                    break;
+                }
+                let _ = ws_server_send_text(
+                    &mut conn,
+                    &json!({
+                        "method": "Runtime.consoleAPICalled",
+                        "params": {"type": "log", "args": [{"value": "tick"}]}
+                    })
+                    .to_string(),
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+
+            // Request 3: verify WebSocket framing remained intact after timeout and responds cleanly
+            let req3: Value = serde_json::from_str(&ws_read_message(&mut conn).unwrap()).unwrap();
+            let id3 = req3["id"].as_u64().unwrap();
+            let _ = ws_server_send_text(
+                &mut conn,
+                &json!({"id": id3, "result": {"result": {"value": "recovered"}}}).to_string(),
+            );
+
+            // Request 4: silent deadlock — hold socket open until client verifies timeout
+            let _req4 = ws_read_message(&mut conn).unwrap();
+            let _ = release_stall_rx.recv_timeout(Duration::from_secs(5));
+
+            // Request 5: truncated mid-frame payload (claims 16 bytes, sends only 2 then stalls) -> must poison session
+            let _req5 = ws_read_message(&mut conn).unwrap();
+            let _ = conn.write_all(&[0x81u8, 16u8, b'{', b'"']);
+            let _ = release_trunc_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let ws_url = format!("ws://127.0.0.1:{port}/devtools/page/test");
+        let stream = open_cdp_websocket_with_timeout(&ws_url, Duration::from_secs(2)).unwrap();
+        let mut sess = CdpSession {
+            child: None,
+            _job: None,
+            profile_dir: None,
+            stream,
+            next_id: 1,
+            command_timeout: Duration::from_secs(2),
+            page_load_seq: 0,
+            poisoned: false,
+            js_errors: Vec::new(),
+            network_errors: Vec::new(),
+            console_logs: Vec::new(),
+            network_events: Vec::new(),
+        };
+
+        // 2a. Interleaved events + delayed response succeeds and tracks Page.loadEventFired
+        let r1 = sess
+            .call_with_timeout(
+                "Page.navigate",
+                json!({"url": "http://127.0.0.1/"}),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        assert_eq!(r1["frameId"], "F1");
+        assert_eq!(sess.page_load_seq, 1);
+
+        // 2b. Non-blocking drain absorbs trailing stale loadEventFired before next navigation
+        thread::sleep(Duration::from_millis(30));
+        sess.drain_pending_events();
+        assert_eq!(sess.page_load_seq, 2);
+        assert_eq!(
+            sess.stream.read_timeout().unwrap(),
+            Some(Duration::from_secs(2))
+        );
+
+        // 2c. Unsolicited event trickle still enforces overall command deadline (no infinite loop)
+        let t_flood = Instant::now();
+        let err_flood = sess
+            .call_with_timeout("Runtime.evaluate", json!({}), Duration::from_millis(120))
+            .unwrap_err();
+        let _ = stop_flood_tx.send(());
+        assert!(
+            err_flood.contains("timed out"),
+            "expected deadline timeout on event flood, got: {err_flood}"
+        );
+        assert!(
+            t_flood.elapsed() < Duration::from_secs(2),
+            "event-flood timeout should finish promptly"
+        );
+        assert!(!sess.poisoned);
+        assert_eq!(
+            sess.stream.read_timeout().unwrap(),
+            Some(Duration::from_secs(2))
+        );
+
+        // 2d. Stream stays frame-aligned and recovers cleanly on the next synchronous eval
+        let recovered = sess
+            .eval_js_sync_with_timeout("'recovered'", Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(recovered, "recovered");
+
+        // 2e. Silent deadlock triggers bounded timeout error without poisoning framing
+        let err_silent = sess
+            .call_with_timeout("Page.navigate", json!({}), Duration::from_millis(120))
+            .unwrap_err();
+        let _ = release_stall_tx.send(());
+        assert!(
+            err_silent.contains("timed out"),
+            "expected timeout on silent peer, got: {err_silent}"
+        );
+        assert!(!sess.poisoned);
+        assert_eq!(
+            sess.stream.read_timeout().unwrap(),
+            Some(Duration::from_secs(2))
+        );
+
+        // 2f. Truncated mid-frame read poisons the session and fails fast on subsequent calls
+        let err_trunc = sess
+            .call_with_timeout("Runtime.evaluate", json!({}), Duration::from_millis(120))
+            .unwrap_err();
+        assert!(
+            err_trunc.contains("ws read"),
+            "expected ws read failure on truncated frame, got: {err_trunc}"
+        );
+        assert!(sess.poisoned);
+        assert_eq!(
+            sess.stream.read_timeout().unwrap(),
+            Some(Duration::from_secs(2))
+        );
+        let t_poison = Instant::now();
+        let err_poisoned = sess
+            .call_with_timeout("Runtime.evaluate", json!({}), Duration::from_secs(2))
+            .unwrap_err();
+        let _ = release_trunc_tx.send(());
+        assert!(
+            err_poisoned.contains("poisoned"),
+            "expected fast poisoned error, got: {err_poisoned}"
+        );
+        assert!(
+            t_poison.elapsed() < Duration::from_millis(200),
+            "poisoned session must fail fast"
+        );
+
+        server.join().unwrap();
     }
 }

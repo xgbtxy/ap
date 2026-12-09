@@ -1,0 +1,52 @@
+# Copy to .github/workflows/eu-cra-compliance.yml
+# Generates an offline EU Cyber Resilience Act (Regulation (EU) 2024/2847) evidence pack:
+#   - BSI TR-03183-2 CycloneDX 1.6 unified SBOM + PQC CBOM (bom-cyclonedx-1.6.json)
+#   - ENISA Article 14(2)(a) 24h early-warning & 14(2)(b) 72h notification templates (.md/.json)
+#   - Deterministic MANIFEST.sha256 + OASIS SARIF 2.1.0 report (0 LLM tokens, zero source upload)
+
+name: EU CRA Compliance Evidence Pack
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  eu-cra-evidence:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run ap offline EU CRA & security scan
+        id: cra
+        # For strict enterprise supply-chain pinning, replace @v2.114.0 with the full 40-char commit SHA.
+        uses: xgbtxy/ap@v2.114.0
+        with:
+          path: "."
+          org: ${{ github.repository_owner }}
+          sarif-file: "ap-cra.sarif"
+          cra-pack: "eu-cra-pack"
+          fail-on: "high"
+          upload-sarif: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+
+      - name: Verify EU CRA evidence manifest (SHA-256)
+        if: ${{ !cancelled() && hashFiles('eu-cra-pack/MANIFEST.sha256') != '' }}
+        run: (cd eu-cra-pack && sha256sum -c MANIFEST.sha256)
+
+      - name: Upload EU CRA evidence pack & SARIF artifact
+        if: ${{ !cancelled() && hashFiles('eu-cra-pack/MANIFEST.sha256') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: eu-cra-evidence-pack-${{ github.run_number }}
+          path: |
+            eu-cra-pack/
+            ap-cra.sarif
+          retention-days: 90
