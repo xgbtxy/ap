@@ -1469,6 +1469,10 @@ impl Sink {
 }
 
 fn read_text_file(p: &Path) -> Result<String, String> {
+    if let Ok(cached) = crate::workspace_cache::read_cached_bytes(p) {
+        let (txt, _, _) = crate::read::decode_any_bytes(&cached);
+        return Ok(txt);
+    }
     let meta = std::fs::metadata(p).map_err(|e| format!("{}: {e}", p.display()))?;
     if meta.is_dir() {
         return Err(format!("{}: Is a directory", p.display()));
@@ -2232,9 +2236,13 @@ fn hydrate_failed_output(raw: &mut RawOutcome, cwd: &Path) {
     {
         return;
     }
-    if let Some(h) =
-        ap_sieve::error_hydrate::hydrate_errors(&raw.output, cwd, STEP_HYDRATE_BUDGET, None)
-    {
+    let cache_reader = |p: &Path| crate::workspace_cache::read_cached_bytes(p).ok();
+    if let Some(h) = ap_sieve::error_hydrate::hydrate_errors(
+        &raw.output,
+        cwd,
+        STEP_HYDRATE_BUDGET,
+        Some(&cache_reader),
+    ) {
         if !raw.output.is_empty() && !raw.output.ends_with('\n') {
             raw.output.push('\n');
         }

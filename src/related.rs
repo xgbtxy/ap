@@ -88,22 +88,19 @@ fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-/// Whole-word occurrences of `word` in `line` (byte offsets).
+/// Whole-word occurrences of `word` in `line` (byte offsets, UTF-8 safe).
 fn word_hits(line: &str, word: &str) -> Vec<usize> {
+    if word.is_empty() {
+        return Vec::new();
+    }
     let lb = line.as_bytes();
     let mut out = Vec::new();
-    let mut from = 0;
-    while let Some(i) = line[from..].find(word) {
-        let s = from + i;
+    for (s, _) in line.match_indices(word) {
         let e = s + word.len();
         let before_ok = s == 0 || !is_word_byte(lb[s - 1]);
         let after_ok = e >= lb.len() || !is_word_byte(lb[e]);
         if before_ok && after_ok {
             out.push(s);
-        }
-        from = e.max(from + 1);
-        if from >= line.len() {
-            break;
         }
     }
     out
@@ -449,7 +446,10 @@ pub fn run_related(root: &Path, target: &str, max_bytes: usize) -> Result<Relate
             let lb = line.as_bytes();
             let qualified = w.iter().any(|&s| {
                 let e = s + term.len();
-                line[e..].starts_with("::") || line[e..].starts_with('.') || line[e..].starts_with('(')
+                let after = lb.get(e..).unwrap_or(&[]);
+                after.starts_with(b"::")
+                    || after.starts_with(b".")
+                    || after.starts_with(b"(")
                     || (s >= 2 && &lb[s - 2..s] == b"::")
                     || (s >= 1 && lb[s - 1] == b'.')
             });
@@ -580,5 +580,24 @@ mod tests {
         let md = render_related_md(&rep, 8800);
         assert!(md.len() <= 8800);
         assert!(std::str::from_utf8(md.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn related_unicode_prefixes_never_panic() {
+        let d = ws();
+        fs::write(
+            d.join("src/unicode_call.rs"),
+            "// 中文前缀 helper_fn 与 util\nlet x = \"é\".len(); 中::util(); /* 测 */ .util(); mod::helper_fn();\n",
+        )
+        .unwrap();
+        assert_eq!(word_hits("中文::helper_fn() 空", "helper_fn").len(), 1);
+        assert!(word_hits("中文字符", "").is_empty());
+        let rep = run_related(&d, "helper_fn", 8800).unwrap();
+        let imp: Vec<&str> = rep.importers.iter().map(|x| x.0.as_str()).collect();
+        assert!(imp.contains(&"src/unicode_call.rs"), "{imp:?}");
+        let rep_file = run_related(&d, "src/util.rs", 8800).unwrap();
+        let imp_f: Vec<&str> = rep_file.importers.iter().map(|x| x.0.as_str()).collect();
+        assert!(imp_f.contains(&"src/unicode_call.rs"), "{imp_f:?}");
+        let _ = fs::remove_dir_all(&d);
     }
 }

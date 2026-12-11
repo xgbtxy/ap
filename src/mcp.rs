@@ -521,64 +521,64 @@ pub(crate) fn mcp_tools_schema() -> Value {
     },
     {
         "name": "ap_guard_pack",
-        "description": "Deterministic deliverable/evidence bundle verifier: validates full 64-hex SHA-256 artifact manifests, scans secret/absolute-path leaks, and checks required headers.",
+        "description": "Bundle verifier: 64-hex SHA-256 manifests, secret/path leak scan, header checks, and AI surface audit.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "dir": { "type": "string", "description": "Bundle directory to verify" },
-                "max_lines": { "type": "integer", "description": "Optional max non-empty narrative lines budget" },
-                "require_headers": { "type": "array", "items": { "type": "string" }, "description": "Optional required header prefixes" },
-                "ai_surface": { "type": "boolean", "description": "Audit AI-agent, IDE extension & MCP trust-boundary surfaces instead of pack" }
+                "dir": { "type": "string", "description": "Bundle dir" },
+                "max_lines": { "type": "integer", "description": "Max narrative lines" },
+                "require_headers": { "type": "array", "items": { "type": "string" }, "description": "Required headers" },
+                "ai_surface": { "type": "boolean", "description": "Audit AI/MCP surfaces" }
             }
         }
     },
     {
         "name": "ap_diff_audit",
-        "description": "Semantic git diff self-audit: catches test-weakening cheating (deleted assertions), newly added debug leftovers (debugger/breakpoint/dbg!), and silent mass deletions.",
+        "description": "Git diff self-audit: detects deleted test assertions, debug leftovers (`dbg!`/`debugger`), and mass deletions.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "cwd": { "type": "string", "description": "Workspace directory (default: '.')" }
+                "cwd": { "type": "string", "description": "Workspace dir (default: '.')" }
             }
         }
     },
     {
         "name": "ap_verify",
-            "description": "Run final quality gate before finishing: checks 0 broken HTML #id <-> JS selector or fetch() <-> route contracts, 0 anti-slop violations (:any, @ts-ignore, empty catch {}), and runs project tests.",
+            "description": "Final quality gate: checks HTML/JS/route contracts, anti-slop violations, and runs project tests.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "cwd": { "type": "string", "description": "Workspace directory (default: '.')" },
-                    "deep": { "type": "boolean", "description": "Also run cross-file export/arity linker, API chaos/concurrency fuzzer, and AST mutation audit in 1 pass" }
+                    "cwd": { "type": "string", "description": "Workspace dir (default: '.')" },
+                    "deep": { "type": "boolean", "description": "Run linker, fuzzer & AST mutation audit" }
                 }
             }
         },
         {
             "name": "ap_exec",
-            "description": "Run shell/build/git/Python/Node cleanly: heals Windows PowerShell `&&`/curl/heredoc/GBK/BOM issues, frees ports (`free_port`), kills hung trees & compresses >1.8KB logs.",
+            "description": "Run shell/build/git/Python/Node: heals PowerShell/curl/GBK/BOM, frees ports, kills hung trees & compresses >1.8KB logs.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "cwd": { "type": "string", "description": "Workspace directory (default: '.')" },
-                    "command": { "type": "string", "description": "Shell command string (or script body when `lang` is set)" },
-                    "lang": { "type": "string", "description": "Direct interpreter via stdin ('py', 'js', 'mjs', 'pwsh', 'bash') — zero quoting layers" },
-                    "base64": { "type": "string", "description": "Optional base64 UTF-8 payload instead of `command`" },
-                    "timeout": { "type": "integer", "description": "Timeout in seconds (default: 120)" },
-                    "free_port": { "type": "integer", "description": "Optional local TCP port to free before running" },
-                    "scrub": { "type": "boolean", "description": "Scrub leaked secrets (API keys/tokens/PEM/URI creds) and defang indirect prompt-injection payloads from command output" }
+                    "cwd": { "type": "string", "description": "Workspace dir (default: '.')" },
+                    "command": { "type": "string", "description": "Command string (or script when `lang` set)" },
+                    "lang": { "type": "string", "description": "'py'|'js'|'mjs'|'pwsh'|'bash' via stdin" },
+                    "base64": { "type": "string", "description": "Base64 UTF-8 payload" },
+                    "timeout": { "type": "integer", "description": "Timeout seconds (default: 120)" },
+                    "free_port": { "type": "integer", "description": "TCP port to free first" },
+                    "scrub": { "type": "boolean", "description": "Redact secrets & defang prompt injections" }
                 },
                 "required": ["command"]
             }
         },
         {
             "name": "ap_probe",
-            "description": "Execute a concrete Python/TS/JS/Rust snippet in the workspace (detecting heap aliasing, mutation & rounding bugs) OR run a noisy command through lossless log compression.",
+            "description": "Execute Py/TS/JS/Rust probe snippet OR run noisy command through lossless log compression.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "cwd": { "type": "string", "description": "Workspace directory (default: '.')" },
-                    "code": { "type": "string", "description": "Code snippet to trace via `ap probe run`" },
-                    "sieve_cmd": { "type": "string", "description": "Shell command to run through `ap sieve` compressor" }
+                    "cwd": { "type": "string", "description": "Workspace dir (default: '.')" },
+                    "code": { "type": "string", "description": "Snippet for `ap probe run`" },
+                    "sieve_cmd": { "type": "string", "description": "Command for `ap sieve`" }
                 }
             }
         }
@@ -586,45 +586,45 @@ pub(crate) fn mcp_tools_schema() -> Value {
     let mut extra = vec![
         json!({
             "name": "ap_rename",
-            "description": "AST workspace symbol rename (`old_name`+`new_name`) or pattern codemod (`pattern`+`replacement`, `$VAR`/`$$$ARGS`): skips comments/strings, validates syntax, `ap_undo` checkpoint, `dry_run`+`run_tests` rollback.",
+            "description": "AST symbol rename (`old_name`+`new_name`) or pattern codemod (`pattern`+`replacement`), with syntax check, checkpoint & rollback.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "old_name": { "type": "string", "description": "Existing identifier name to rename (symbol-rename mode)" },
-                    "new_name": { "type": "string", "description": "New identifier name (symbol-rename mode)" },
-                    "pattern": { "type": "string", "description": "Structural AST pattern with `$VAR` / `$$$ARGS` (rewrite mode, e.g. `oldFetch($URL, $OPTS)`)" },
-                    "replacement": { "type": "string", "description": "Replacement template using `$VAR` / `$$$ARGS` (rewrite mode, e.g. `apiClient.request($URL, $OPTS)`)" },
-                    "ext": { "type": "string", "description": "Optional comma-separated extension filter in rewrite mode (e.g. `ts,tsx`)" },
-                    "no_tests": { "type": "boolean", "description": "Skip test files in rewrite mode" },
-                    "path": { "type": "string", "description": "Workspace root directory (default: '.')" },
-                    "dry_run": { "type": "boolean", "description": "Preview affected files and lines without modifying disk" },
-                    "run_tests": { "type": "boolean", "description": "Run project checks/tests after applying rename/rewrite" },
-                    "rollback_on_test_fail": { "type": "boolean", "description": "Atomically restore all files if tests fail" }
+                    "old_name": { "type": "string", "description": "Old symbol name" },
+                    "new_name": { "type": "string", "description": "New symbol name" },
+                    "pattern": { "type": "string", "description": "AST rewrite pattern ($VAR/$$$ARGS)" },
+                    "replacement": { "type": "string", "description": "Rewrite replacement template" },
+                    "ext": { "type": "string", "description": "Extensions filter (e.g. ts,tsx)" },
+                    "no_tests": { "type": "boolean", "description": "Skip tests in rewrite mode" },
+                    "path": { "type": "string", "description": "Workspace root (default: '.')" },
+                    "dry_run": { "type": "boolean", "description": "Preview without writing" },
+                    "run_tests": { "type": "boolean", "description": "Run tests after apply" },
+                    "rollback_on_test_fail": { "type": "boolean", "description": "Restore all on test fail" }
                 },
                 "required": []
             }
         }),
         json!({
             "name": "ap_sieve",
-            "description": "Inspect or search archived lossless outputs from `ap sieve` (searches local `.sieve` with read-only fallback to `~/.ap/sieve`). Supports `peek` (by `id`, `lines`, `grep`, `json_path`) and sub-ms SQLite FTS5 `search`.",
+            "description": "Inspect or FTS5-search lossless `ap sieve` archives (`peek`, `search`, `prune`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "description": "'peek', 'search', or 'prune'" },
-                    "cwd": { "type": "string", "description": "Workspace directory (default: '.')" },
-                    "id": { "type": "string", "description": "Archive ID prefix for `peek`" },
-                    "lines": { "type": "string", "description": "Line range 'START-END' or 'START:END' for `peek`" },
-                    "grep": { "type": "string", "description": "Regex filter for `peek` (composes with `lines`)" },
-                    "json_path": { "type": "string", "description": "Dot-separated JSON path for `peek`" },
-                    "max_chars": { "type": "integer", "description": "Max output characters for `peek`" },
-                    "char_offset": { "type": "integer", "description": "Starting character offset for `peek`" },
-                    "raw": { "type": "boolean", "description": "Emit raw lines without L<n>: prefixes for `peek`" },
-                    "pretty": { "type": "boolean", "description": "Pretty-print valid JSON before slicing for `peek`" },
-                    "query": { "type": "string", "description": "FTS5 search query for `search`" },
-                    "limit": { "type": "integer", "description": "Max FTS5 hits (default: 8)" },
-                    "max_mb": { "type": "integer", "description": "Retained size cap in MiB for `prune` (default: 64)" },
-                    "max_age_hours": { "type": "integer", "description": "Optional max age in hours for `prune`" },
-                    "vacuum": { "type": "boolean", "description": "VACUUM SQLite store after `prune`" }
+                    "action": { "type": "string", "description": "'peek'|'search'|'prune'" },
+                    "cwd": { "type": "string", "description": "Workspace dir (default: '.')" },
+                    "id": { "type": "string", "description": "Archive ID prefix" },
+                    "lines": { "type": "string", "description": "'START-END' line range" },
+                    "grep": { "type": "string", "description": "Regex filter" },
+                    "json_path": { "type": "string", "description": "JSON dot path" },
+                    "max_chars": { "type": "integer", "description": "Max output chars" },
+                    "char_offset": { "type": "integer", "description": "Start char offset" },
+                    "raw": { "type": "boolean", "description": "Omit L<n>: prefixes" },
+                    "pretty": { "type": "boolean", "description": "Pretty-print JSON" },
+                    "query": { "type": "string", "description": "FTS5 query" },
+                    "limit": { "type": "integer", "description": "Max hits (default: 8)" },
+                    "max_mb": { "type": "integer", "description": "Size cap MiB (default: 64)" },
+                    "max_age_hours": { "type": "integer", "description": "Max age hours" },
+                    "vacuum": { "type": "boolean", "description": "VACUUM after prune" }
                 },
                 "required": ["action"]
             }
@@ -700,67 +700,67 @@ pub(crate) fn mcp_tools_schema() -> Value {
         }),
         json!({
             "name": "ap_changes",
-            "description": "Git-diff & symbol history brief (<35ms): modified AST symbols, untouched callers & tests, or `history_file` commit history, blame & co-change files.",
+            "description": "Git-diff & history brief (<35ms): modified symbols/callers/tests, or file commit history, blame & co-change.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Git repository root directory (default: '.')" },
-                    "base": { "type": "string", "description": "Git base ref to diff against (default: 'HEAD')" },
-                    "history_file": { "type": "string", "description": "Optional file path for git symbol/line history, blame authorship & temporal co-change coupling" },
-                    "symbol": { "type": "string", "description": "Optional AST symbol inside history_file (e.g. 'computeTotal')" },
-                    "lines": { "type": "string", "description": "Optional line range inside history_file (e.g. '10-45')" },
-                    "limit": { "type": "integer", "description": "Max commits returned for history_file (default: 8, max: 25)" }
+                    "path": { "type": "string", "description": "Repo root (default: '.')" },
+                    "base": { "type": "string", "description": "Diff base ref (default: 'HEAD')" },
+                    "history_file": { "type": "string", "description": "File path for git history/blame/co-change" },
+                    "symbol": { "type": "string", "description": "AST symbol in history_file" },
+                    "lines": { "type": "string", "description": "Line range in history_file" },
+                    "limit": { "type": "integer", "description": "Max commits (default: 8, max: 25)" }
                 }
             }
         }),
         json!({
             "name": "ap_surface",
-            "description": "Multi-axis AST surface, 19-rule CWE/MCP scanner & PQC CBOM mapper (<150ms): scans source, archives & optional binaries.",
+            "description": "AST surface, 19-rule CWE/MCP scanner & PQC CBOM mapper (<150ms): source, archives & binaries.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Directory, file, archive, or binary (default: '.')" },
+                    "path": { "type": "string", "description": "Target path (default: '.')" },
                     "max_files": { "type": "integer", "description": "Max files (default: 1500)" },
                     "max_per_axis": { "type": "integer", "description": "Max items/axis (default: 12)" },
-                    "include_vendor": { "type": "boolean", "description": "Include gitignored/vendor dirs" },
-                    "include_binaries": { "type": "boolean", "description": "Scan native binary strings/imports" },
-                    "exclude": { "type": "array", "items": { "type": "string" }, "description": "Exclude globs/substrings/re:" },
-                    "exclude_file": { "type": "string", "description": "File with exclude patterns" },
-                    "diff_days": { "type": "integer", "description": "Git diff window in days + Guard-Regression" },
-                    "diff_ref": { "type": "string", "description": "Git diff ref/range (e.g. 'HEAD~10..HEAD') + Guard-Regression" },
+                    "include_vendor": { "type": "boolean", "description": "Include gitignored/vendor" },
+                    "include_binaries": { "type": "boolean", "description": "Scan native binaries" },
+                    "exclude": { "type": "array", "items": { "type": "string" }, "description": "Exclude globs/re:" },
+                    "exclude_file": { "type": "string", "description": "Exclude pattern file" },
+                    "diff_days": { "type": "integer", "description": "Diff days + Guard-Regression" },
+                    "diff_ref": { "type": "string", "description": "Diff ref + Guard-Regression" },
                     "rules": { "type": "boolean", "description": "Run 19 CWE + MCP rules" },
-                    "rulepack": { "type": "string", "description": "External JSON rulepack path" },
-                    "pqc": { "type": "boolean", "description": "Run 10-lang PQC CBOM scan" },
-                    "cbom_file": { "type": "string", "description": "Write CycloneDX 1.6 CBOM JSON" }
+                    "rulepack": { "type": "string", "description": "JSON rulepack path" },
+                    "pqc": { "type": "boolean", "description": "Run PQC CBOM scan" },
+                    "cbom_file": { "type": "string", "description": "Output CycloneDX JSON" }
                 }
             }
         }),
         json!({
             "name": "ap_frontier",
-            "description": "Orthogonal exploration frontier tracker: `seed`, `next`, `mark`, `status`, `sync_stopped`, `coverage` (shallow-stop/pressure audit), `challenge`, or `ingest` (variants/surface/routes JSON).",
+            "description": "Exploration frontier tracker: `seed`|`next`|`mark`|`status`|`sync_stopped`|`coverage`|`challenge`|`ingest`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "description": "'seed'|'next'|'mark'|'status'|'sync_stopped'|'coverage'|'challenge'|'ingest'" },
-                    "cwd": { "type": "string", "description": "Workspace directory (default: '.')" },
-                    "store": { "type": "string", "description": "Custom frontier JSON store path (default: .baton/frontier.json)" },
-                    "scan_path": { "type": "string", "description": "For 'seed': directory/archive to scan" },
-                    "from_file": { "type": "string", "description": "For 'ingest': JSON file from variants/surface/routes" },
-                    "payload_json": { "type": "string", "description": "For 'ingest': inline JSON payload" },
-                    "kind": { "type": "string", "description": "For 'ingest': auto|variants|surface|routes" },
-                    "axis": { "type": "string", "description": "For manual 'seed': axis category" },
-                    "target": { "type": "string", "description": "For manual 'seed': target path/endpoint" },
-                    "module": { "type": "string", "description": "For manual 'seed': module label" },
-                    "note": { "type": "string", "description": "For manual 'seed': note/snippet" },
-                    "query": { "type": "string", "description": "For 'mark': item id prefix or target substring" },
-                    "status": { "type": "string", "description": "For 'mark': unvisited|probed|stopped|confirmed|deferred" },
-                    "reason": { "type": "string", "description": "For 'mark': concise reason" },
-                    "ref": { "type": "string", "description": "For 'mark': evidence file/ref" },
+                    "cwd": { "type": "string", "description": "Workspace dir (default: '.')" },
+                    "store": { "type": "string", "description": "Frontier JSON path" },
+                    "scan_path": { "type": "string", "description": "Path to scan on seed" },
+                    "from_file": { "type": "string", "description": "JSON file for ingest" },
+                    "payload_json": { "type": "string", "description": "Inline JSON for ingest" },
+                    "kind": { "type": "string", "description": "auto|variants|surface|routes" },
+                    "axis": { "type": "string", "description": "Seed axis" },
+                    "target": { "type": "string", "description": "Seed target" },
+                    "module": { "type": "string", "description": "Seed module" },
+                    "note": { "type": "string", "description": "Seed note" },
+                    "query": { "type": "string", "description": "Mark id/target" },
+                    "status": { "type": "string", "description": "unvisited|probed|stopped|confirmed|deferred" },
+                    "reason": { "type": "string", "description": "Mark reason" },
+                    "ref": { "type": "string", "description": "Evidence ref" },
                     "top_k": { "type": "integer", "description": "Max items (default: 5)" },
-                    "exclude_axes": { "type": "array", "items": { "type": "string" }, "description": "Axes to deprioritize" },
-                    "exclude": { "type": "array", "items": { "type": "string" }, "description": "Exclude globs/substrings on seed/ingest" },
-                    "exclude_file": { "type": "string", "description": "Exclude pattern file on seed/ingest" },
-                    "text_files": { "type": "array", "items": { "type": "string" }, "description": "For 'sync_stopped': note/ledger paths" }
+                    "exclude_axes": { "type": "array", "items": { "type": "string" }, "description": "Deprioritized axes" },
+                    "exclude": { "type": "array", "items": { "type": "string" }, "description": "Exclude globs" },
+                    "exclude_file": { "type": "string", "description": "Exclude file" },
+                    "text_files": { "type": "array", "items": { "type": "string" }, "description": "Sync note paths" }
                 },
                 "required": ["action"]
             }
@@ -1519,6 +1519,19 @@ fn mcp_inline_budget() -> usize {
         .unwrap_or(crate::batch::DEFAULT_INLINE_BUDGET)
 }
 
+fn mcp_spill_or_inline(text: &str, label: &str, budget: usize) -> String {
+    if text.len() <= budget {
+        return text.to_string();
+    }
+    let dir = ap_sieve::spill::default_spill_dir(None);
+    let outcome = ap_sieve::spill::fold_or_inline(text, &dir, label, budget);
+    if outcome.text.len() <= budget {
+        outcome.text
+    } else {
+        crate::batch::cap_inline_text(&outcome.text, budget)
+    }
+}
+
 fn run_self_captured(args: &[String], stdin_data: Option<&str>) -> (bool, String) {
     run_self_captured_in(None, args, stdin_data)
 }
@@ -1596,8 +1609,9 @@ fn dispatch_tool_call_inner(name: &str, args: &Value) -> (bool, String) {
     };
     match name {
         "ap_read" => {
-            if let Some(fast) = crate::read::try_fast_read_mcp(args) {
-                return fast;
+            let budget = mcp_inline_budget();
+            if let Some((ok, out)) = crate::read::try_fast_read_mcp(args) {
+                return (ok, mcp_spill_or_inline(&out, "ap_read", budget));
             }
             let mut all_targets: Vec<String> = Vec::new();
             if let Some(t) = args
@@ -1919,17 +1933,10 @@ fn dispatch_tool_call_inner(name: &str, args: &Value) -> (bool, String) {
         }
         "ap_search" => {
             if crate::search::mcp_in_process_eligible(args) {
-                let (ok, mut out) = crate::search::run_search_mcp_in_process(args);
-                let budget = mcp_inline_budget();
-                if out.len() > budget {
-                    let mut k = budget;
-                    while k > 0 && !out.is_char_boundary(k) {
-                        k -= 1;
-                    }
-                    out.truncate(k);
-                }
-                record_sub("search", 0, out.len() as u64, 0, 1, "mcp-search-inproc");
-                return (ok, out);
+                let (ok, out) = crate::search::run_search_mcp_in_process(args);
+                let capped = mcp_spill_or_inline(&out, "ap_search", mcp_inline_budget());
+                record_sub("search", 0, capped.len() as u64, 0, 1, "mcp-search-inproc");
+                return (ok, capped);
             }
             let ast_expr = args
                 .get("ast")
@@ -2368,6 +2375,25 @@ fn dispatch_tool_call_inner(name: &str, args: &Value) -> (bool, String) {
                         out.push_str(&warns.join("\n"));
                     }
                 }
+            } else if !out.contains(ap_sieve::error_hydrate::HYDRATE_HEADER) {
+                let budget = mcp_inline_budget();
+                let room = budget.saturating_sub(out.len());
+                if room >= 120 {
+                    let cache_reader =
+                        |p: &std::path::Path| crate::workspace_cache::read_cached_bytes(p).ok();
+                    if let Some(hyd) = ap_sieve::error_hydrate::hydrate_errors(
+                        &out,
+                        std::path::Path::new(cwd),
+                        room.min(ap_sieve::error_hydrate::HYDRATE_BUDGET_BYTES),
+                        Some(&cache_reader),
+                    ) {
+                        if !out.is_empty() && !out.ends_with('\n') {
+                            out.push('\n');
+                        }
+                        out.push_str(&hyd);
+                    }
+                }
+                out = mcp_spill_or_inline(&out, "ap_edit", budget);
             }
             (ok, out)
         }
@@ -2595,7 +2621,7 @@ fn dispatch_tool_call_inner(name: &str, args: &Value) -> (bool, String) {
                 cli.push("--scrub".to_string());
             }
             let (ok, out) = run_self_captured(&cli, stdin_payload);
-            (ok, crate::batch::cap_inline_text(&out, mcp_inline_budget()))
+            (ok, mcp_spill_or_inline(&out, "ap_exec", mcp_inline_budget()))
         }
         "ap_run_batch" => {
             let mut a = args.clone();

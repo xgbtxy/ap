@@ -380,9 +380,10 @@ impl WorkspaceCache {
     pub fn watch_root(&self, root: &Path) {
         let key = norm_key(root);
         if let Ok(mut w) = self.watchers.lock() {
-            if w.contains_key(&key) {
+            if w.get(&key).is_some_and(|wt| wt.is_alive()) {
                 return;
             }
+            w.remove(&key);
             if let Some(wt) = watcher::Watcher::start(self.inner.clone(), root.to_path_buf(), key.clone())
             {
                 w.insert(key, wt);
@@ -460,8 +461,8 @@ mod watcher {
     use super::*;
     use std::os::windows::ffi::OsStrExt;
 
-    type Handle = isize;
-    const INVALID_HANDLE: Handle = -1;
+    type Handle = *mut core::ffi::c_void;
+    const INVALID_HANDLE: Handle = -1isize as Handle;
 
     #[repr(C)]
     struct Overlapped {
@@ -477,7 +478,7 @@ mod watcher {
             name: *const u16,
             access: u32,
             share: u32,
-            sec: *mut u8,
+            sec: *const core::ffi::c_void,
             disp: u32,
             flags: u32,
             tmpl: Handle,
@@ -490,15 +491,20 @@ mod watcher {
             filter: u32,
             returned: *mut u32,
             ov: *mut Overlapped,
-            cb: *mut u8,
+            cb: *const core::ffi::c_void,
         ) -> i32;
-        fn CreateEventW(sec: *mut u8, manual: i32, initial: i32, name: *const u16) -> Handle;
+        fn CreateEventW(
+            sec: *const core::ffi::c_void,
+            manual: i32,
+            initial: i32,
+            name: *const u16,
+        ) -> Handle;
         fn SetEvent(h: Handle) -> i32;
         fn ResetEvent(h: Handle) -> i32;
         fn WaitForMultipleObjects(n: u32, hs: *const Handle, all: i32, ms: u32) -> u32;
         fn GetOverlappedResult(h: Handle, ov: *mut Overlapped, n: *mut u32, wait: i32) -> i32;
-        fn CancelIoEx(h: *mut core::ffi::c_void, ov: *mut core::ffi::c_void) -> i32;
-        fn CloseHandle(h: *mut core::ffi::c_void) -> i32;
+        fn CancelIoEx(h: Handle, ov: *mut core::ffi::c_void) -> i32;
+        fn CloseHandle(h: Handle) -> i32;
     }
 
     const FILE_LIST_DIRECTORY: u32 = 0x1;
@@ -509,11 +515,16 @@ mod watcher {
     const INFINITE: u32 = 0xFFFF_FFFF;
 
     pub struct Watcher {
-        stop: Handle,
+        stop: usize,
+        alive: Arc<std::sync::atomic::AtomicBool>,
         thread: Option<std::thread::JoinHandle<()>>,
     }
 
     impl Watcher {
+        pub(super) fn is_alive(&self) -> bool {
+            self.alive.load(Ordering::Acquire)
+        }
+
         pub(super) fn start(inner: Arc<Inner>, root: PathBuf, key: PathBuf) -> Option<Watcher> {
             let wide: Vec<u16> = root.as_os_str().encode_wide().chain(Some(0)).collect();
             // SAFETY: plain Win32 calls with valid, NUL-terminated buffers.
@@ -522,28 +533,57 @@ mod watcher {
                     wide.as_ptr(),
                     FILE_LIST_DIRECTORY,
                     SHARE_ALL,
-                    std::ptr::null_mut(),
+                    std::ptr::null(),
                     OPEN_EXISTING,
                     FLAGS,
-                    0,
+                    std::ptr::null_mut(),
                 );
-                if dir == INVALID_HANDLE || dir == 0 {
+                if dir == INVALID_HANDLE || dir.is_null() {
                     return None;
                 }
-                let ev = CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null());
-                let stop = CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null());
-                if ev == 0 || stop == 0 {
-                    CloseHandle(dir as *mut core::ffi::c_void);
+                let ev = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+                let stop = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+                if ev.is_null() || stop.is_null() {
+                    if !ev.is_null() {
+                        CloseHandle(ev);
+                    }
+                    if !stop.is_null() {
+                        CloseHandle(stop);
+                    }
+                    CloseHandle(dir);
                     return None;
                 }
-                (dir, ev, stop)
+                (dir as usize, ev as usize, stop as usize)
             };
-            let th = std::thread::Builder::new()
-                .name("ap-ws-watch".into())
-                .spawn(move || run(inner, dir, ev, stop, key))
-                .ok()?;
+            let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let alive_th = alive.clone();
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let th = match std::thread::Builder::new().name("ap-ws-watch".into()).spawn(move || {
+                run(
+                    inner,
+                    dir as Handle,
+                    ev as Handle,
+                    stop as Handle,
+                    key,
+                    alive_th,
+                    Some(ready_tx),
+                )
+            }) {
+                Ok(t) => t,
+                Err(_) => {
+                    // Close all three handles cleanly if thread creation fails.
+                    unsafe {
+                        CloseHandle(dir as Handle);
+                        CloseHandle(ev as Handle);
+                        CloseHandle(stop as Handle);
+                    }
+                    return None;
+                }
+            };
+            let _ = ready_rx.recv_timeout(std::time::Duration::from_millis(500));
             Some(Watcher {
                 stop,
+                alive,
                 thread: Some(th),
             })
         }
@@ -552,19 +592,28 @@ mod watcher {
     impl Drop for Watcher {
         fn drop(&mut self) {
             // SAFETY: `stop` is a live event handle owned by us; thread closes dir/ev.
+            let h = self.stop as Handle;
             unsafe {
-                SetEvent(self.stop);
+                SetEvent(h);
             }
             if let Some(t) = self.thread.take() {
                 let _ = t.join();
             }
             unsafe {
-                CloseHandle(self.stop as *mut core::ffi::c_void);
+                CloseHandle(h);
             }
         }
     }
 
-    fn run(inner: Arc<Inner>, dir: Handle, ev: Handle, stop: Handle, root: PathBuf) {
+    fn run(
+        inner: Arc<Inner>,
+        dir: Handle,
+        ev: Handle,
+        stop: Handle,
+        root: PathBuf,
+        alive: Arc<std::sync::atomic::AtomicBool>,
+        mut ready: Option<std::sync::mpsc::SyncSender<()>>,
+    ) {
         let mut buf = vec![0u32; 16 * 1024]; // 64 KiB, DWORD aligned
         let waits = [ev, stop];
         loop {
@@ -586,17 +635,27 @@ mod watcher {
                     FILTER,
                     std::ptr::null_mut(),
                     &mut ov,
-                    std::ptr::null_mut(),
+                    std::ptr::null(),
                 );
+                if let Some(tx) = ready.take() {
+                    let _ = tx.try_send(());
+                }
                 if ok == 0 {
                     purge_all(&inner, &root);
                     break;
                 }
                 let r = WaitForMultipleObjects(2, waits.as_ptr(), 0, INFINITE);
-                if r != 0 {
-                    CancelIoEx(dir as *mut core::ffi::c_void, &mut ov as *mut Overlapped as *mut core::ffi::c_void);
+                if r == 1 {
+                    CancelIoEx(dir, (&mut ov as *mut Overlapped).cast());
                     let mut n = 0u32;
                     GetOverlappedResult(dir, &mut ov, &mut n, 1);
+                    break;
+                }
+                if r != 0 {
+                    CancelIoEx(dir, (&mut ov as *mut Overlapped).cast());
+                    let mut n = 0u32;
+                    GetOverlappedResult(dir, &mut ov, &mut n, 1);
+                    purge_all(&inner, &root);
                     break;
                 }
                 let mut n = 0u32;
@@ -608,9 +667,10 @@ mod watcher {
                 parse(&inner, &root, &buf, n as usize);
             }
         }
+        alive.store(false, Ordering::Release);
         unsafe {
-            CloseHandle(ev as *mut core::ffi::c_void);
-            CloseHandle(dir as *mut core::ffi::c_void);
+            CloseHandle(ev);
+            CloseHandle(dir);
         }
     }
 
@@ -659,6 +719,9 @@ mod watcher {
     /// No-op on non-Windows targets: stat validation + write-through invalidation apply.
     pub struct Watcher;
     impl Watcher {
+        pub(super) fn is_alive(&self) -> bool {
+            false
+        }
         pub(super) fn start(_inner: Arc<Inner>, _root: PathBuf, _key: PathBuf) -> Option<Watcher> {
             None
         }

@@ -2104,15 +2104,24 @@ fn expand_glob_target_paths(raw_norm: &str) -> Vec<(String, PathBuf)> {
 const MCP_SEARCH_CAP: usize = 8_800;
 
 fn clip_utf8(s: &mut String, max: usize) {
+    const MARKER: &str = "\n…[truncated]";
     if s.len() <= max {
         return;
     }
-    let mut i = max.saturating_sub(16);
+    if max <= MARKER.len() {
+        let mut i = max;
+        while i > 0 && !s.is_char_boundary(i) {
+            i -= 1;
+        }
+        s.truncate(i);
+        return;
+    }
+    let mut i = max - MARKER.len();
     while i > 0 && !s.is_char_boundary(i) {
         i -= 1;
     }
     s.truncate(i);
-    s.push_str("\n…[truncated]");
+    s.push_str(MARKER);
 }
 
 fn qstr<'a>(v: &'a serde_json::Value, k: &str) -> &'a str {
@@ -2206,6 +2215,24 @@ fn run_self_search(args: &[String]) -> String {
     }
 }
 
+fn resolve_inproc_files(path: &str) -> (PathBuf, Vec<PathBuf>) {
+    let p = Path::new(path);
+    if !p.exists() && path.contains(['*', '?', '[']) {
+        let mut seen = HashSet::new();
+        let mut files = Vec::new();
+        for (_disp, target) in expand_glob_target_paths(path) {
+            for f in walk_files_sorted(&target) {
+                if seen.insert(f.clone()) {
+                    files.push(f);
+                }
+            }
+        }
+        files.sort();
+        return (PathBuf::from("."), files);
+    }
+    (p.to_path_buf(), walk_files_sorted(p))
+}
+
 /// One query of kind search/regex/glob/fuzzy/ast/related. Returns `(ok, text)`.
 fn mcp_run_one(q: &serde_json::Value, default_path: &str) -> (bool, String) {
     let mode = {
@@ -2267,9 +2294,10 @@ fn mcp_run_one(q: &serde_json::Value, default_path: &str) -> (bool, String) {
             if g.is_empty() {
                 return (false, "glob mode needs `glob` or `pattern`".into());
             }
+            let (rel_base, files) = resolve_inproc_files(path);
             let mut out = Vec::new();
-            for f in walk_files_sorted(&root) {
-                let rel = rel_to(&root, &f);
+            for f in files {
+                let rel = rel_to(&rel_base, &f);
                 let name = rel.rsplit('/').next().unwrap_or("");
                 if (glob_match_ci(g, &rel) || glob_match_ci(g, name)) && ext_ok(&f, ext) {
                     out.push(rel);
@@ -2284,11 +2312,12 @@ fn mcp_run_one(q: &serde_json::Value, default_path: &str) -> (bool, String) {
             if pattern.is_empty() {
                 return (false, "fuzzy mode needs `pattern`".into());
             }
-            let mut sc: Vec<(usize, String)> = walk_files_sorted(&root)
+            let (rel_base, files) = resolve_inproc_files(path);
+            let mut sc: Vec<(usize, String)> = files
                 .iter()
                 .filter(|f| ext_ok(f, ext))
                 .filter_map(|f| {
-                    let rel = rel_to(&root, f);
+                    let rel = rel_to(&rel_base, f);
                     fuzzy_score(&rel, pattern).map(|s| (s, rel))
                 })
                 .collect();
@@ -2297,7 +2326,7 @@ fn mcp_run_one(q: &serde_json::Value, default_path: &str) -> (bool, String) {
             let lines: Vec<String> = sc.into_iter().map(|x| x.1).collect();
             (true, format!("{} file(s)\n{}", lines.len(), lines.join("\n")))
         }
-        _ => {
+        "search" | "regex" | "" => {
             if pattern.is_empty() {
                 return (false, "search needs non-empty `pattern`".into());
             }
@@ -2305,15 +2334,21 @@ fn mcp_run_one(q: &serde_json::Value, default_path: &str) -> (bool, String) {
                 Ok(r) => r,
                 Err(e) => return (false, e),
             };
-            crate::workspace_cache::watch_root(if root.is_dir() { &root } else { root.parent().unwrap_or(&root) });
+            let (rel_base, files) = resolve_inproc_files(path);
+            let watch_target = if rel_base.is_dir() {
+                rel_base.as_path()
+            } else {
+                rel_base.parent().unwrap_or(Path::new("."))
+            };
+            crate::workspace_cache::watch_root(watch_target);
             let mut hits = 0usize;
             let mut out = String::new();
             let mut files_hit = 0usize;
-            'files: for f in walk_files_sorted(&root) {
+            'files: for f in files {
                 if !ext_ok(&f, ext) {
                     continue;
                 }
-                let rel = rel_to(&root, &f);
+                let rel = rel_to(&rel_base, &f);
                 if !glob.is_empty() && !(glob_match_ci(glob, &rel) || glob_match_ci(glob, rel.rsplit('/').next().unwrap_or(""))) {
                     continue;
                 }
@@ -2350,13 +2385,23 @@ fn mcp_run_one(q: &serde_json::Value, default_path: &str) -> (bool, String) {
             }
             (true, format!("{hits} hit(s) in {files_hit} file(s)\n{out}"))
         }
+        other => (
+            false,
+            format!("ap_search: unknown mode `{other}` (expected search|regex|glob|fuzzy|ast|related)"),
+        ),
     }
 }
 
 /// Pure-arg check: can the in-process engine serve this `ap_search` call without losing
 /// features that only the full CLI implements (AST spans, context, multi-pattern, ...)?
 pub fn mcp_in_process_eligible(args: &serde_json::Value) -> bool {
-    if args.get("queries").map(|q| q.is_array()).unwrap_or(false) {
+    if let Some(qv) = args.get("queries") {
+        let Some(arr) = qv.as_array() else {
+            return true; // fail cleanly inside run_search_mcp_in_process
+        };
+        if arr.is_empty() || arr.len() > 8 {
+            return true;
+        }
         return true;
     }
     let mode = qstr(args, "mode");
@@ -2383,26 +2428,45 @@ pub fn run_search_mcp_in_process(args: &serde_json::Value) -> (bool, String) {
             p.to_string()
         }
     };
-    if let Some(qs) = args.get("queries").and_then(serde_json::Value::as_array) {
-        if !qs.is_empty() {
-            let mut out = String::new();
-            let mut all_ok = true;
-            let share = (MCP_SEARCH_CAP / qs.len().min(8)).max(400);
-            for (i, q) in qs.iter().take(8).enumerate() {
-                let (ok, mut t) = mcp_run_one(q, &default_path);
-                all_ok &= ok;
-                clip_utf8(&mut t, share);
-                let m = qstr(q, "mode");
-                out.push_str(&format!(
-                    "## [{i}] {} {}\n{}\n",
-                    if m.is_empty() { "search" } else { m },
-                    qstr(q, "pattern"),
-                    t.trim_end()
-                ));
-            }
-            clip_utf8(&mut out, MCP_SEARCH_CAP);
-            return (all_ok, out);
+    if let Some(qv) = args.get("queries") {
+        let Some(qs) = qv.as_array() else {
+            return (false, "ap_search: `queries` must be a non-empty array (1..=8 items).".into());
+        };
+        if qs.is_empty() || qs.len() > 8 {
+            return (
+                false,
+                format!("ap_search: `queries` requires 1..=8 query objects (got {}).", qs.len()),
+            );
         }
+        for (i, q) in qs.iter().enumerate() {
+            if !q.is_object() {
+                return (false, format!("ap_search: `queries[{i}]` must be an object."));
+            }
+            let m = qstr(q, "mode");
+            if !matches!(m, "" | "search" | "regex" | "glob" | "fuzzy" | "ast" | "related") {
+                return (
+                    false,
+                    format!("ap_search: `queries[{i}]` has unsupported mode `{m}`."),
+                );
+            }
+        }
+        let mut out = String::new();
+        let mut all_ok = true;
+        let share = (MCP_SEARCH_CAP / qs.len()).max(400);
+        for (i, q) in qs.iter().enumerate() {
+            let (ok, mut t) = mcp_run_one(q, &default_path);
+            all_ok &= ok;
+            clip_utf8(&mut t, share);
+            let m = qstr(q, "mode");
+            out.push_str(&format!(
+                "## [{i}] {} {}\n{}\n",
+                if m.is_empty() { "search" } else { m },
+                qstr(q, "pattern"),
+                t.trim_end()
+            ));
+        }
+        clip_utf8(&mut out, MCP_SEARCH_CAP);
+        return (all_ok, out);
     }
     let mut single = args.clone();
     if qstr(args, "mode").is_empty() && !qstr(args, "ast").is_empty() {
@@ -2548,5 +2612,27 @@ mod tests_inproc {
         assert!(mcp_in_process_eligible(&json!({"pattern": "x"})));
         assert!(!mcp_in_process_eligible(&json!({"pattern": "x", "context": 2})));
         assert!(mcp_in_process_eligible(&json!({"queries": [{"pattern": "x"}]})));
+    }
+
+    #[test]
+    fn inproc_clip_and_queries_validation() {
+        for max in [0usize, 5, 13, 15, 50] {
+            let mut s = "中文🙂".repeat(30);
+            clip_utf8(&mut s, max);
+            assert!(s.len() <= max, "max={max} got={}", s.len());
+            assert!(std::str::from_utf8(s.as_bytes()).is_ok());
+        }
+        let d = ws();
+        let p = d.path().to_string_lossy().to_string();
+        let (ok0, out0) = run_search_mcp_in_process(&json!({"path": p, "queries": []}));
+        assert!(!ok0 && out0.contains("1..=8"));
+        let too_many: Vec<_> = (0..9).map(|_| json!({"pattern": "alpha_fn"})).collect();
+        let (ok9, out9) = run_search_mcp_in_process(&json!({"path": p, "queries": too_many}));
+        assert!(!ok9 && out9.contains("1..=8"));
+        let (ok_bad, out_bad) = run_search_mcp_in_process(&json!({
+            "path": p,
+            "queries": [{"mode": "bogus_mode", "pattern": "x"}]
+        }));
+        assert!(!ok_bad && out_bad.contains("unsupported mode"));
     }
 }
