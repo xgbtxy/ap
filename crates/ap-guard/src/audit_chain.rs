@@ -401,13 +401,64 @@ fn ensure_safe_chain_target(path: &Path) -> Result<(), String> {
 }
 
 struct AuditChainLock {
+    _file: fs::File,
+    #[cfg(not(windows))]
     path: std::path::PathBuf,
 }
 
+#[cfg(not(windows))]
 impl Drop for AuditChainLock {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
     }
+}
+
+#[cfg(windows)]
+fn is_win_sharing_or_lock_violation(e: &std::io::Error) -> bool {
+    // Win32 ERROR_SHARING_VIOLATION (32) and ERROR_LOCK_VIOLATION (33).
+    matches!(e.raw_os_error(), Some(32 | 33))
+}
+
+#[cfg(not(windows))]
+fn is_win_sharing_or_lock_violation(_e: &std::io::Error) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn is_win_access_denied(e: &std::io::Error) -> bool {
+    // Win32 ERROR_ACCESS_DENIED (5), surfaced by NTFS STATUS_DELETE_PENDING.
+    e.raw_os_error() == Some(5)
+}
+
+#[cfg(not(windows))]
+fn is_win_access_denied(_e: &std::io::Error) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn retry_win_transient_io<T, F>(mut op: F) -> std::io::Result<T>
+where
+    F: FnMut() -> std::io::Result<T>,
+{
+    let mut attempt = 0u32;
+    loop {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(e) if attempt < 24 && is_win_sharing_or_lock_violation(&e) => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn retry_win_transient_io<T, F>(mut op: F) -> std::io::Result<T>
+where
+    F: FnMut() -> std::io::Result<T>,
+{
+    op()
 }
 
 #[cfg(windows)]
@@ -454,15 +505,71 @@ fn is_pid_alive(pid: u32) -> bool {
     std::io::Error::last_os_error().raw_os_error() != Some(3) // != ESRCH
 }
 
+#[cfg(unix)]
+fn try_unix_flock_exclusive_nonblocking(file: &fs::File) -> bool {
+    use std::os::unix::io::AsRawFd;
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    // SAFETY: `file.as_raw_fd()` is a valid open file descriptor for the duration of the call.
+    unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) == 0 }
+}
+
 #[cfg(not(any(windows, unix)))]
 fn is_pid_alive(_pid: u32) -> bool {
     true
 }
 
+fn remove_temp_file_best_effort(path: &Path) {
+    #[cfg(windows)]
+    {
+        for attempt in 0..15u32 {
+            match fs::remove_file(path) {
+                Ok(()) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e)
+                    if attempt < 14
+                        && (is_win_sharing_or_lock_violation(&e) || is_win_access_denied(&e)) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = fs::remove_file(path);
+    }
+}
+
 fn lock_owner_dead(lock_path: &Path) -> bool {
-    let Ok(txt) = fs::read_to_string(lock_path) else {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        let nofollow = unix_o_nofollow_flag();
+        if nofollow != 0 {
+            opts.custom_flags(nofollow);
+        }
+    }
+    let Ok(mut f) = opts.open(lock_path) else {
         return false;
     };
+    #[cfg(unix)]
+    {
+        // If a live writer holds the advisory inode lock (even across PID reuse or namespaces),
+        // non-blocking LOCK_EX fails and proves the owner is still active.
+        if !try_unix_flock_exclusive_nonblocking(&f) {
+            return false;
+        }
+    }
+    let mut txt = String::new();
+    if f.read_to_string(&mut txt).is_err() {
+        return false;
+    }
     let Some(pid_str) = txt
         .lines()
         .find_map(|l| l.trim().strip_prefix("pid="))
@@ -476,9 +583,17 @@ fn lock_owner_dead(lock_path: &Path) -> bool {
 fn acquire_chain_lock(parent: &Path, base_name: &str) -> Result<AuditChainLock, String> {
     let lock_path = parent.join(format!(".ap-audit-lock-{base_name}"));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut attempts: u32 = 0;
+    let mut missing_denied_retries: u32 = 0;
     loop {
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+            opts.share_mode(0).custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+        }
         #[cfg(unix)]
         {
             let nofollow = unix_o_nofollow_flag();
@@ -488,25 +603,72 @@ fn acquire_chain_lock(parent: &Path, base_name: &str) -> Result<AuditChainLock, 
         }
         match opts.open(&lock_path) {
             Ok(mut f) => {
+                #[cfg(unix)]
+                {
+                    let _ = try_unix_flock_exclusive_nonblocking(&f);
+                }
                 let _ = writeln!(f, "pid={}", std::process::id());
-                return Ok(AuditChainLock { path: lock_path });
+                return Ok(AuditChainLock {
+                    _file: f,
+                    #[cfg(not(windows))]
+                    path: lock_path,
+                });
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if let Ok(meta) = fs::symlink_metadata(&lock_path) {
-                    if let Ok(modified) = meta.modified() {
-                        if modified.elapsed().unwrap_or_default().as_secs() >= 30
-                            && lock_owner_dead(&lock_path)
-                        {
-                            let _ = fs::remove_file(&lock_path);
-                            continue;
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AlreadyExists
+                    || is_win_sharing_or_lock_violation(&e) =>
+            {
+                missing_denied_retries = 0;
+                if e.kind() == std::io::ErrorKind::AlreadyExists
+                    && attempts >= 50
+                    && (attempts & 31) == 0
+                {
+                    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+                        if meta.is_dir() {
+                            return Err(
+                                "failed to acquire audit chain write lock: lock path is a directory"
+                                    .to_string(),
+                            );
+                        }
+                        if let Ok(modified) = meta.modified() {
+                            if modified.elapsed().unwrap_or_default().as_secs() >= 30
+                                && lock_owner_dead(&lock_path)
+                            {
+                                let _ = fs::remove_file(&lock_path);
+                                attempts = attempts.saturating_add(1);
+                                continue;
+                            }
                         }
                     }
                 }
                 if std::time::Instant::now() >= deadline {
-                    return Err("timed out waiting for audit chain write lock".to_string());
+                    if e.kind() == std::io::ErrorKind::AlreadyExists {
+                        return Err("timed out waiting for audit chain write lock".to_string());
+                    }
+                    return Err(format!("failed to acquire audit chain write lock: {e}"));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                attempts = attempts.saturating_add(1);
+                std::thread::sleep(std::time::Duration::from_millis(2));
             }
+            Err(e) if is_win_access_denied(&e) => match fs::symlink_metadata(&lock_path) {
+                Ok(meta) if meta.is_dir() => {
+                    return Err(format!("failed to acquire audit chain write lock: {e}"));
+                }
+                Err(ref me) if me.kind() == std::io::ErrorKind::NotFound => {
+                    missing_denied_retries = missing_denied_retries.saturating_add(1);
+                    if missing_denied_retries >= 5 || std::time::Instant::now() >= deadline {
+                        return Err(format!("failed to acquire audit chain write lock: {e}"));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                _ => {
+                    missing_denied_retries = 0;
+                    if std::time::Instant::now() >= deadline {
+                        return Err(format!("failed to acquire audit chain write lock: {e}"));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            },
             Err(e) => {
                 return Err(format!("failed to acquire audit chain write lock: {e}"));
             }
@@ -691,8 +853,7 @@ pub fn append_chain_entry(path: &Path, draft: &AuditChainDraft) -> Result<AuditC
                 open_opts.custom_flags(nofollow);
             }
         }
-        let mut f = open_opts
-            .open(path)
+        let mut f = retry_win_transient_io(|| open_opts.open(path))
             .map_err(|e| format!("failed opening audit chain for append: {e}"))?;
         let opened_md = f
             .metadata()
@@ -772,17 +933,17 @@ pub fn append_chain_entry(path: &Path, draft: &AuditChainDraft) -> Result<AuditC
         Ok(())
     })();
     if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp_path);
+        remove_temp_file_best_effort(&tmp_path);
         return Err(format!("failed to write temporary audit chain file: {e}"));
     }
 
     if let Err(e) = ensure_safe_chain_target(path) {
-        let _ = fs::remove_file(&tmp_path);
+        remove_temp_file_best_effort(&tmp_path);
         return Err(e);
     }
 
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
+    if let Err(e) = retry_win_transient_io(|| fs::rename(&tmp_path, path)) {
+        remove_temp_file_best_effort(&tmp_path);
         return Err(format!("failed to atomically commit audit chain file: {e}"));
     }
 
@@ -986,7 +1147,7 @@ pub fn verify_chain_file(path: &Path) -> Result<ChainVerifySummary, ChainVerifyE
             open_opts.custom_flags(nofollow);
         }
     }
-    let f = open_opts.open(path).map_err(|e| ChainVerifyError {
+    let f = retry_win_transient_io(|| open_opts.open(path)).map_err(|e| ChainVerifyError {
         line: 0,
         seq: None,
         kind: "READ-ERROR".to_string(),
@@ -1437,6 +1598,48 @@ mod tests {
         let head_err =
             verify_chain_with_anchor(&chain_path, Some(SAMPLE_SHA256_B), None).unwrap_err();
         assert_eq!(head_err.kind, "CHECKPOINT-MISMATCH");
+
+        let dir_names: Vec<String> = fs::read_dir(td.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(dir_names, vec![AUDIT_CHAIN_FILENAME.to_string()]);
+    }
+
+    #[test]
+    fn high_contention_parallel_appends_survive_windows_lock_churn() {
+        let td = TempDirGuard::new("win_lock_churn");
+        let chain_path = td.path().join(AUDIT_CHAIN_FILENAME);
+
+        std::thread::scope(|s| {
+            for t in 0..8usize {
+                let p = &chain_path;
+                s.spawn(move || {
+                    for i in 0..8usize {
+                        append_chain_entry(
+                            p,
+                            &AuditChainDraft {
+                                ts_utc: format!("2026-12-10T05:0{t}:{i:02}Z"),
+                                event: "lock_churn_append".to_string(),
+                                target: format!("worker-{t}-batch-{i}"),
+                                grade: "A".to_string(),
+                                digest_sha256: SAMPLE_SHA256_A.to_string(),
+                            },
+                        )
+                        .unwrap();
+                    }
+                });
+            }
+        });
+
+        let summary = verify_chain_file(&chain_path).unwrap();
+        assert_eq!(summary.entry_count, 64);
+        assert_eq!(summary.last_seq, 64);
+        let dir_names: Vec<String> = fs::read_dir(td.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(dir_names, vec![AUDIT_CHAIN_FILENAME.to_string()]);
     }
 
     #[test]
