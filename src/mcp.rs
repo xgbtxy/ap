@@ -2621,7 +2621,10 @@ fn dispatch_tool_call_inner(name: &str, args: &Value) -> (bool, String) {
                 cli.push("--scrub".to_string());
             }
             let (ok, out) = run_self_captured(&cli, stdin_payload);
-            (ok, mcp_spill_or_inline(&out, "ap_exec", mcp_inline_budget()))
+            (
+                ok,
+                mcp_spill_or_inline(&out, "ap_exec", mcp_inline_budget()),
+            )
         }
         "ap_run_batch" => {
             let mut a = args.clone();

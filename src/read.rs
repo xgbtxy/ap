@@ -962,8 +962,27 @@ pub fn try_fast_read_mcp(args: &serde_json::Value) -> Option<(bool, String)> {
         .to_ascii_lowercase();
     if matches!(
         ext.as_str(),
-        "docx" | "xlsx" | "pptx" | "pdf" | "zip" | "asar" | "vsix" | "jar" | "sqlite" | "db"
-            | "map" | "class" | "pyc" | "gz" | "tar" | "png" | "jpg" | "jpeg" | "gif" | "exe" | "dll"
+        "docx"
+            | "xlsx"
+            | "pptx"
+            | "pdf"
+            | "zip"
+            | "asar"
+            | "vsix"
+            | "jar"
+            | "sqlite"
+            | "db"
+            | "map"
+            | "class"
+            | "pyc"
+            | "gz"
+            | "tar"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "exe"
+            | "dll"
     ) {
         return None;
     }
@@ -975,13 +994,20 @@ pub fn try_fast_read_mcp(args: &serde_json::Value) -> Option<(bool, String)> {
     let all_lines: Vec<&str> = converted.lines().collect();
     let total = all_lines.len();
     let (s, e) = parse_line_window(lspec, total)?;
-    let hashline = obj.get("hashline").and_then(|v| v.as_bool()).unwrap_or(false);
+    let hashline = obj
+        .get("hashline")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let width = obj.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
     let slice = if total == 0 || s > e {
         "*(empty)*".to_string()
     } else {
         (s..=e)
-            .filter_map(|ln| all_lines.get(ln - 1).map(|l| format_read_line(ln, l, width, hashline)))
+            .filter_map(|ln| {
+                all_lines
+                    .get(ln - 1)
+                    .map(|l| format_read_line(ln, l, width, hashline))
+            })
             .collect::<Vec<_>>()
             .join("\n")
     };

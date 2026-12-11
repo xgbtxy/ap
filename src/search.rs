@@ -696,14 +696,18 @@ pub fn run_cli(args: &[String]) -> i32 {
     };
     let t0 = Instant::now();
     if let Some(target) = cli.related.as_deref().filter(|t| !t.trim().is_empty()) {
-        let root_arg = if cli.path == "." && !cli.pattern.is_empty() && Path::new(&cli.pattern).is_dir() {
-            cli.pattern.clone()
-        } else {
-            cli.path.clone()
-        };
+        let root_arg =
+            if cli.path == "." && !cli.pattern.is_empty() && Path::new(&cli.pattern).is_dir() {
+                cli.pattern.clone()
+            } else {
+                cli.path.clone()
+            };
         return match crate::related::run_related(Path::new(&root_arg), target, MCP_SEARCH_CAP) {
             Ok(rep) => {
-                print!("{}", crate::related::render_related_md(&rep, MCP_SEARCH_CAP));
+                print!(
+                    "{}",
+                    crate::related::render_related_md(&rep, MCP_SEARCH_CAP)
+                );
                 0
             }
             Err(e) => {
@@ -2262,9 +2266,16 @@ fn mcp_run_one(q: &serde_json::Value, default_path: &str) -> (bool, String) {
     let glob = qstr(q, "glob");
     match mode {
         "related" => {
-            let target = if pattern.is_empty() { qstr(q, "target") } else { pattern };
+            let target = if pattern.is_empty() {
+                qstr(q, "target")
+            } else {
+                pattern
+            };
             match crate::related::run_related(&root, target, MCP_SEARCH_CAP) {
-                Ok(rep) => (true, crate::related::render_related_md(&rep, MCP_SEARCH_CAP)),
+                Ok(rep) => (
+                    true,
+                    crate::related::render_related_md(&rep, MCP_SEARCH_CAP),
+                ),
                 Err(e) => (false, e),
             }
         }
@@ -2324,7 +2335,10 @@ fn mcp_run_one(q: &serde_json::Value, default_path: &str) -> (bool, String) {
             sc.sort();
             sc.truncate(max_hits);
             let lines: Vec<String> = sc.into_iter().map(|x| x.1).collect();
-            (true, format!("{} file(s)\n{}", lines.len(), lines.join("\n")))
+            (
+                true,
+                format!("{} file(s)\n{}", lines.len(), lines.join("\n")),
+            )
         }
         "search" | "regex" | "" => {
             if pattern.is_empty() {
@@ -2349,7 +2363,10 @@ fn mcp_run_one(q: &serde_json::Value, default_path: &str) -> (bool, String) {
                     continue;
                 }
                 let rel = rel_to(&rel_base, &f);
-                if !glob.is_empty() && !(glob_match_ci(glob, &rel) || glob_match_ci(glob, rel.rsplit('/').next().unwrap_or(""))) {
+                if !glob.is_empty()
+                    && !(glob_match_ci(glob, &rel)
+                        || glob_match_ci(glob, rel.rsplit('/').next().unwrap_or("")))
+                {
                     continue;
                 }
                 let Ok(bytes) = crate::workspace_cache::read_cached_bytes(&f) else {
@@ -2387,7 +2404,9 @@ fn mcp_run_one(q: &serde_json::Value, default_path: &str) -> (bool, String) {
         }
         other => (
             false,
-            format!("ap_search: unknown mode `{other}` (expected search|regex|glob|fuzzy|ast|related)"),
+            format!(
+                "ap_search: unknown mode `{other}` (expected search|regex|glob|fuzzy|ast|related)"
+            ),
         ),
     }
 }
@@ -2430,20 +2449,32 @@ pub fn run_search_mcp_in_process(args: &serde_json::Value) -> (bool, String) {
     };
     if let Some(qv) = args.get("queries") {
         let Some(qs) = qv.as_array() else {
-            return (false, "ap_search: `queries` must be a non-empty array (1..=8 items).".into());
+            return (
+                false,
+                "ap_search: `queries` must be a non-empty array (1..=8 items).".into(),
+            );
         };
         if qs.is_empty() || qs.len() > 8 {
             return (
                 false,
-                format!("ap_search: `queries` requires 1..=8 query objects (got {}).", qs.len()),
+                format!(
+                    "ap_search: `queries` requires 1..=8 query objects (got {}).",
+                    qs.len()
+                ),
             );
         }
         for (i, q) in qs.iter().enumerate() {
             if !q.is_object() {
-                return (false, format!("ap_search: `queries[{i}]` must be an object."));
+                return (
+                    false,
+                    format!("ap_search: `queries[{i}]` must be an object."),
+                );
             }
             let m = qstr(q, "mode");
-            if !matches!(m, "" | "search" | "regex" | "glob" | "fuzzy" | "ast" | "related") {
+            if !matches!(
+                m,
+                "" | "search" | "regex" | "glob" | "fuzzy" | "ast" | "related"
+            ) {
                 return (
                     false,
                     format!("ap_search: `queries[{i}]` has unsupported mode `{m}`."),
@@ -2575,7 +2606,11 @@ mod tests_inproc {
         let d = tempfile::tempdir().unwrap();
         fs::create_dir_all(d.path().join("src")).unwrap();
         fs::write(d.path().join("src/a.rs"), "pub fn alpha_fn() {}\n").unwrap();
-        fs::write(d.path().join("src/b.rs"), "use crate::a::alpha_fn;\nfn b() { alpha_fn(); }\n").unwrap();
+        fs::write(
+            d.path().join("src/b.rs"),
+            "use crate::a::alpha_fn;\nfn b() { alpha_fn(); }\n",
+        )
+        .unwrap();
         d
     }
 
@@ -2595,7 +2630,9 @@ mod tests_inproc {
     fn inproc_related_and_batch_queries() {
         let d = ws();
         let p = d.path().to_string_lossy().to_string();
-        let (ok, out) = run_search_mcp_in_process(&json!({"mode": "related", "pattern": "src/a.rs", "path": p}));
+        let (ok, out) = run_search_mcp_in_process(
+            &json!({"mode": "related", "pattern": "src/a.rs", "path": p}),
+        );
         assert!(ok && out.contains("src/b.rs"), "{out}");
         let (ok, out) = run_search_mcp_in_process(&json!({"path": p, "queries": [
             {"mode": "search", "pattern": "alpha_fn"},
@@ -2610,8 +2647,12 @@ mod tests_inproc {
     #[test]
     fn inproc_eligibility_keeps_rich_flags_on_cli() {
         assert!(mcp_in_process_eligible(&json!({"pattern": "x"})));
-        assert!(!mcp_in_process_eligible(&json!({"pattern": "x", "context": 2})));
-        assert!(mcp_in_process_eligible(&json!({"queries": [{"pattern": "x"}]})));
+        assert!(!mcp_in_process_eligible(
+            &json!({"pattern": "x", "context": 2})
+        ));
+        assert!(mcp_in_process_eligible(
+            &json!({"queries": [{"pattern": "x"}]})
+        ));
     }
 
     #[test]

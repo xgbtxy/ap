@@ -1215,14 +1215,18 @@ fn parse_post_filter(seg: &str) -> Option<PostFilter> {
         "head" => parse_filter_count(rest).map(PostFilter::Head),
         "tail" => parse_filter_count(rest).map(PostFilter::Tail),
         "select-object" | "select" => match rest {
-            [flag, n] if flag.eq_ignore_ascii_case("-first") => parse_count(n).map(PostFilter::Head),
+            [flag, n] if flag.eq_ignore_ascii_case("-first") => {
+                parse_count(n).map(PostFilter::Head)
+            }
             [flag, n] if flag.eq_ignore_ascii_case("-last") => parse_count(n).map(PostFilter::Tail),
             _ => None,
         },
         "wc" => {
             let (mut lines, mut words, mut bytes) = (false, false, false);
             for t in rest {
-                let flags = t.strip_prefix('-').filter(|f| !f.is_empty() && !f.starts_with('-'))?;
+                let flags = t
+                    .strip_prefix('-')
+                    .filter(|f| !f.is_empty() && !f.starts_with('-'))?;
                 for f in flags.chars() {
                     match f {
                         'l' => lines = true,
@@ -1292,7 +1296,8 @@ fn parse_post_filter(seg: &str) -> Option<PostFilter> {
             })
         }
         "select-string" | "sls" => {
-            let (mut pattern, mut fixed, mut invert, mut case_sensitive) = (None, false, false, false);
+            let (mut pattern, mut fixed, mut invert, mut case_sensitive) =
+                (None, false, false, false);
             let mut i = 0;
             while i < rest.len() {
                 let low = rest[i].to_ascii_lowercase();
@@ -2143,7 +2148,12 @@ fn run_builtin_with_denied(
     }
 }
 
-fn grep_regex(pattern: &str, ignore_case: bool, fixed: bool, word: bool) -> Result<regex::Regex, String> {
+fn grep_regex(
+    pattern: &str,
+    ignore_case: bool,
+    fixed: bool,
+    word: bool,
+) -> Result<regex::Regex, String> {
     let core = if fixed {
         regex::escape(pattern)
     } else {
@@ -2229,11 +2239,7 @@ const STEP_HYDRATE_BUDGET: usize = 1200;
 
 /// Append `±2` line source context for error loci in a failed step's output (once).
 fn hydrate_failed_output(raw: &mut RawOutcome, cwd: &Path) {
-    if raw.exit_code == 0
-        || raw
-            .output
-            .contains(ap_sieve::error_hydrate::HYDRATE_HEADER)
-    {
+    if raw.exit_code == 0 || raw.output.contains(ap_sieve::error_hydrate::HYDRATE_HEADER) {
         return;
     }
     let cache_reader = |p: &Path| crate::workspace_cache::read_cached_bytes(p).ok();
@@ -3528,7 +3534,11 @@ mod tests {
         assert_eq!(raw("tl"), "l4\nl5\n");
         assert_eq!(raw("gv").trim(), "4");
         assert_eq!(raw("sls"), "l4\nl5\n");
-        assert!(raw("rg").contains("nested") && raw("rg").lines().count() == 1, "{}", raw("rg"));
+        assert!(
+            raw("rg").contains("nested") && raw("rg").lines().count() == 1,
+            "{}",
+            raw("rg")
+        );
         assert_eq!(raw("nos").trim(), "0");
         let none = rep.steps.iter().find(|s| s.id == "none").unwrap();
         assert_eq!(none.exit_code, Some(1));
@@ -3547,7 +3557,11 @@ mod tests {
         };
         hydrate_failed_output(&mut raw, d);
         assert!(raw.output.contains(ap_sieve::error_hydrate::HYDRATE_HEADER));
-        assert!(raw.output.contains(">    2 | // TODO: one"), "{}", raw.output);
+        assert!(
+            raw.output.contains(">    2 | // TODO: one"),
+            "{}",
+            raw.output
+        );
         let once = raw.output.clone();
         hydrate_failed_output(&mut raw, d);
         assert_eq!(raw.output, once, "never double-hydrates");

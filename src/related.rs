@@ -181,7 +181,9 @@ fn parse_specs(text: &str, ext: &str) -> Vec<String> {
 }
 
 fn try_file(root: &Path, base: &Path, out: &mut BTreeSet<String>) {
-    const EXTS: &[&str] = &["", ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".py", ".go", ".h"];
+    const EXTS: &[&str] = &[
+        "", ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".py", ".go", ".h",
+    ];
     for e in EXTS {
         let mut s = base.as_os_str().to_os_string();
         s.push(e);
@@ -225,7 +227,11 @@ fn resolve_imports(root: &Path, file: &Path, text: &str) -> Vec<String> {
                     .split("::")
                     .filter(|s| !s.is_empty())
                     .collect();
-                if segs.first().map(|s| matches!(*s, "crate" | "self" | "super")) == Some(true) {
+                if segs
+                    .first()
+                    .map(|s| matches!(*s, "crate" | "self" | "super"))
+                    == Some(true)
+                {
                     let first = segs.remove(0);
                     let mut base = if first == "crate" {
                         let mut r = root.join("src");
@@ -259,12 +265,22 @@ fn resolve_imports(root: &Path, file: &Path, text: &str) -> Vec<String> {
             }
             "py" => {
                 let rel = body.trim_start_matches('.').replace('.', "/");
-                let base = if body.starts_with('.') { dir.to_path_buf() } else { root.to_path_buf() };
+                let base = if body.starts_with('.') {
+                    dir.to_path_buf()
+                } else {
+                    root.to_path_buf()
+                };
                 try_file(root, &base.join(&rel), &mut found);
             }
             _ => {
                 let b = body.trim();
-                if b.starts_with('.') || ext == "c" || ext == "h" || ext == "cpp" || ext == "hpp" || ext == "cc" {
+                if b.starts_with('.')
+                    || ext == "c"
+                    || ext == "h"
+                    || ext == "cpp"
+                    || ext == "hpp"
+                    || ext == "cc"
+                {
                     try_file(root, &dir.join(b), &mut found);
                     try_file(root, &root.join(b), &mut found);
                     try_file(root, &root.join("include").join(b), &mut found);
@@ -280,7 +296,16 @@ fn resolve_imports(root: &Path, file: &Path, text: &str) -> Vec<String> {
 
 fn def_line(line: &str, name: &str) -> bool {
     const KW: &[&str] = &[
-        "fn", "struct", "enum", "trait", "class", "def", "function", "interface", "type", "const",
+        "fn",
+        "struct",
+        "enum",
+        "trait",
+        "class",
+        "def",
+        "function",
+        "interface",
+        "type",
+        "const",
         "func",
     ];
     let toks: Vec<&str> = line
@@ -290,7 +315,11 @@ fn def_line(line: &str, name: &str) -> bool {
     toks.windows(2).any(|w| KW.contains(&w[0]) && w[1] == name)
 }
 
-fn resolve_target(root: &Path, files: &[PathBuf], target: &str) -> Result<(PathBuf, String), String> {
+fn resolve_target(
+    root: &Path,
+    files: &[PathBuf],
+    target: &str,
+) -> Result<(PathBuf, String), String> {
     let t = target.trim();
     if t.is_empty() {
         return Err("related: empty target".into());
@@ -308,13 +337,23 @@ fn resolve_target(root: &Path, files: &[PathBuf], target: &str) -> Result<(PathB
             }
         }
     }
-    Err(format!("related: `{t}` is neither a file nor a known symbol under the root"))
+    Err(format!(
+        "related: `{t}` is neither a file nor a known symbol under the root"
+    ))
 }
 
 fn stem_term(p: &Path) -> String {
-    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
+    let stem = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
     if matches!(stem.as_str(), "mod" | "index" | "lib" | "main" | "__init__") {
-        if let Some(d) = p.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()) {
+        if let Some(d) = p
+            .parent()
+            .and_then(|d| d.file_name())
+            .and_then(|n| n.to_str())
+        {
             return d.to_string();
         }
     }
@@ -349,7 +388,15 @@ fn cochange(root: &Path, rel: &str) -> (Vec<(String, u32)>, String) {
     let child = std::process::Command::new("git")
         .arg("-C")
         .arg(root)
-        .args(["log", "-n", "60", "--no-merges", "--name-only", "--pretty=format:COMMIT", "--"])
+        .args([
+            "log",
+            "-n",
+            "60",
+            "--no-merges",
+            "--name-only",
+            "--pretty=format:COMMIT",
+            "--",
+        ])
         .arg(rel)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -373,7 +420,10 @@ fn cochange(root: &Path, rel: &str) -> (Vec<(String, u32)>, String) {
         Err(_) => {
             let _ = child.kill();
             let _ = child.wait();
-            return (vec![], format!("git log timed out ({}ms)", t0.elapsed().as_millis()));
+            return (
+                vec![],
+                format!("git log timed out ({}ms)", t0.elapsed().as_millis()),
+            );
         }
     };
     let _ = child.wait();
@@ -453,7 +503,13 @@ pub fn run_related(root: &Path, target: &str, max_bytes: usize) -> Result<Relate
                     || (s >= 2 && &lb[s - 2..s] == b"::")
                     || (s >= 1 && lb[s - 1] == b'.')
             });
-            let sc = if is_import_line(line) { 3 } else if qualified { 2 } else { 1 };
+            let sc = if is_import_line(line) {
+                3
+            } else if qualified {
+                2
+            } else {
+                1
+            };
             best = best.max(sc);
         }
         if best > 0 && (term.len() >= 3 || best >= 3) {
@@ -494,7 +550,10 @@ pub fn render_related_md(rep: &RelatedReport, max_bytes: usize) -> String {
     for i in &rep.imports {
         s.push_str(&format!("- {i}\n"));
     }
-    s.push_str(&format!("\n## Importers ({}) [3=import 2=qualified 1=ident]\n", rep.importers.len()));
+    s.push_str(&format!(
+        "\n## Importers ({}) [3=import 2=qualified 1=ident]\n",
+        rep.importers.len()
+    ));
     for (p, sc) in &rep.importers {
         s.push_str(&format!("- {p} (score {sc})\n"));
     }
@@ -530,15 +589,31 @@ mod tests {
         fs::create_dir_all(d.join("src")).unwrap();
         fs::create_dir_all(d.join("tests")).unwrap();
         fs::write(d.join("src/util.rs"), "pub fn helper_fn() {}\n").unwrap();
-        fs::write(d.join("src/lib.rs"), "mod util;\npub fn run() { util::helper_fn(); }\n").unwrap();
+        fs::write(
+            d.join("src/lib.rs"),
+            "mod util;\npub fn run() { util::helper_fn(); }\n",
+        )
+        .unwrap();
         fs::write(
             d.join("src/main.rs"),
             "use crate::util::helper_fn;\nfn main() { helper_fn(); }\n",
         )
         .unwrap();
-        fs::write(d.join("src/other.rs"), "// mentions util only in a comment\n").unwrap();
-        fs::write(d.join("tests/util_test.rs"), "fn t() { util::helper_fn(); }\n").unwrap();
-        fs::write(d.join("src/app.ts"), "import { x } from './lib2';\nimport './missing';\n").unwrap();
+        fs::write(
+            d.join("src/other.rs"),
+            "// mentions util only in a comment\n",
+        )
+        .unwrap();
+        fs::write(
+            d.join("tests/util_test.rs"),
+            "fn t() { util::helper_fn(); }\n",
+        )
+        .unwrap();
+        fs::write(
+            d.join("src/app.ts"),
+            "import { x } from './lib2';\nimport './missing';\n",
+        )
+        .unwrap();
         fs::write(d.join("src/lib2.ts"), "export const x = 1;\n").unwrap();
         d
     }
@@ -549,9 +624,23 @@ mod tests {
         let rep = run_related(&d, "src/util.rs", 8800).unwrap();
         assert_eq!(rep.target, "src/util.rs");
         let imp: Vec<&str> = rep.importers.iter().map(|x| x.0.as_str()).collect();
-        assert!(imp.contains(&"src/main.rs") && imp.contains(&"src/lib.rs"), "{imp:?}");
-        assert_eq!(rep.importers.iter().find(|x| x.0 == "src/main.rs").unwrap().1, 3);
-        assert!(rep.tests.contains(&"tests/util_test.rs".to_string()), "{:?}", rep.tests);
+        assert!(
+            imp.contains(&"src/main.rs") && imp.contains(&"src/lib.rs"),
+            "{imp:?}"
+        );
+        assert_eq!(
+            rep.importers
+                .iter()
+                .find(|x| x.0 == "src/main.rs")
+                .unwrap()
+                .1,
+            3
+        );
+        assert!(
+            rep.tests.contains(&"tests/util_test.rs".to_string()),
+            "{:?}",
+            rep.tests
+        );
         let md = render_related_md(&rep, 8800);
         assert!(md.len() <= 8800 && md.contains("## Importers"));
         let _ = fs::remove_dir_all(&d);

@@ -53,7 +53,15 @@ impl CachedFile {
     pub fn symbol_summary(&self) -> &[String] {
         self.symbols.get_or_init(|| {
             const KW: &[&str] = &[
-                "fn", "struct", "enum", "trait", "class", "def", "function", "interface", "type",
+                "fn",
+                "struct",
+                "enum",
+                "trait",
+                "class",
+                "def",
+                "function",
+                "interface",
+                "type",
                 "mod",
             ];
             let text = String::from_utf8_lossy(&self.bytes);
@@ -384,7 +392,8 @@ impl WorkspaceCache {
                 return;
             }
             w.remove(&key);
-            if let Some(wt) = watcher::Watcher::start(self.inner.clone(), root.to_path_buf(), key.clone())
+            if let Some(wt) =
+                watcher::Watcher::start(self.inner.clone(), root.to_path_buf(), key.clone())
             {
                 w.insert(key, wt);
             }
@@ -558,17 +567,19 @@ mod watcher {
             let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
             let alive_th = alive.clone();
             let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
-            let th = match std::thread::Builder::new().name("ap-ws-watch".into()).spawn(move || {
-                run(
-                    inner,
-                    dir as Handle,
-                    ev as Handle,
-                    stop as Handle,
-                    key,
-                    alive_th,
-                    Some(ready_tx),
-                )
-            }) {
+            let th = match std::thread::Builder::new()
+                .name("ap-ws-watch".into())
+                .spawn(move || {
+                    run(
+                        inner,
+                        dir as Handle,
+                        ev as Handle,
+                        stop as Handle,
+                        key,
+                        alive_th,
+                        Some(ready_tx),
+                    )
+                }) {
                 Ok(t) => t,
                 Err(_) => {
                     // Close all three handles cleanly if thread creation fails.
@@ -693,7 +704,9 @@ mod watcher {
                 break;
             }
             let units: Vec<u16> = (0..name_len / 2)
-                .map(|i| unsafe { std::ptr::read_unaligned(base.add(off + 12 + i * 2) as *const u16) })
+                .map(|i| unsafe {
+                    std::ptr::read_unaligned(base.add(off + 12 + i * 2) as *const u16)
+                })
                 .collect();
             let rel = String::from_utf16_lossy(&units);
             let full = norm_key(&root.join(&rel));
@@ -791,7 +804,9 @@ mod tests {
         let c = WorkspaceCache::with_max_bytes(1 << 20);
         assert!(c.get_or_load(&d.join("bin.dat")).is_none());
         assert!(c.get_or_load(&d.join("Cargo.lock")).is_none());
-        assert!(c.get_or_load(&d.join("node_modules").join("m.js")).is_none());
+        assert!(c
+            .get_or_load(&d.join("node_modules").join("m.js"))
+            .is_none());
         assert!(c.get_or_load(&d.join("big.txt")).is_none());
         // uncached fallback still reads
         assert_eq!(c.read_cached_bytes(&d.join("Cargo.lock")).unwrap().len(), 1);
