@@ -2900,11 +2900,8 @@ pub fn run_cli(args: &[String]) -> i32 {
     let _ = fs::remove_file(&out_file_p);
     let _ = fs::remove_file(&err_file_p);
 
-    fn strip_bom(b: &[u8]) -> &[u8] {
-        b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(b)
-    }
-    let mut combined = String::from_utf8_lossy(strip_bom(&out_bytes_raw)).to_string();
-    let err_str = String::from_utf8_lossy(strip_bom(&err_bytes_raw));
+    let mut combined = decode_child_output(&out_bytes_raw);
+    let err_str = decode_child_output(&err_bytes_raw);
     if !err_str.is_empty() {
         if !combined.is_empty() && !combined.ends_with('\n') {
             combined.push('\n');
@@ -2992,8 +2989,8 @@ pub fn run_cli(args: &[String]) -> i32 {
                 if r_cut || c1 || c2 {
                     win_heals += 1;
                 }
-                let mut r_comb = String::from_utf8_lossy(strip_bom(&r_stdout)).to_string();
-                let r_err = String::from_utf8_lossy(strip_bom(&r_stderr));
+                let mut r_comb = decode_child_output(&r_stdout);
+                let r_err = decode_child_output(&r_stderr);
                 if !r_err.is_empty() {
                     if !r_comb.is_empty() && !r_comb.ends_with('\n') {
                         r_comb.push('\n');
@@ -3052,7 +3049,8 @@ pub fn run_cli(args: &[String]) -> i32 {
     }
 
     let raw_len = combined.len() as u64;
-    let final_text = if !cli.raw && combined.len() > 1800 {
+    let compressed = !cli.raw && combined.len() > EXEC_PASSTHROUGH_BYTES;
+    let mut final_text = if compressed {
         let sieve_store = std::env::var("SIEVE_HOME")
             .ok()
             .filter(|s| !s.is_empty())
@@ -3062,8 +3060,19 @@ pub fn run_cli(args: &[String]) -> i32 {
             ap_sieve::compress_stream_in(&sieve_store, &combined, &label, exit_code, elapsed_ms);
         sr.rendered
     } else {
-        combined
+        std::mem::take(&mut combined)
     };
+    if exit_code != 0 && !cli.raw {
+        let src: &str = if compressed { &combined } else { &final_text };
+        let hydrated = hydrate_exec_failure(src, &cli.cwd, final_text.len());
+        if let Some(h) = hydrated {
+            if !final_text.is_empty() && !final_text.ends_with('\n') {
+                final_text.push('\n');
+            }
+            final_text.push_str(&h);
+            heals.push("hydrate");
+        }
+    }
 
     let out_len = final_text.len() as u64;
     let note = if heals.is_empty() {
@@ -3116,9 +3125,138 @@ pub fn run_cli(args: &[String]) -> i32 {
     exit_code
 }
 
+/// Inline output at or below this size is passed through without sieve compression.
+const EXEC_PASSTHROUGH_BYTES: usize = 1800;
+/// Total inline budget for one `ap exec` emission (compressed body + hydration).
+const EXEC_INLINE_BUDGET: usize = 8800;
+
+/// Append `±2` line source context for error loci found in a failing command's output,
+/// keeping `already_emitted + 1 + hydration <= EXEC_INLINE_BUDGET` (and hydration <= 1800B).
+fn hydrate_exec_failure(output: &str, cwd: &Path, already_emitted: usize) -> Option<String> {
+    let room = EXEC_INLINE_BUDGET.saturating_sub(already_emitted.saturating_add(1));
+    ap_sieve::error_hydrate::hydrate_errors(output, cwd, room, None)
+}
+
+/// Map a Windows console code page to an `encoding_rs` decoder.
+fn encoding_for_codepage(cp: u32) -> &'static encoding_rs::Encoding {
+    match cp {
+        936 | 54936 => encoding_rs::GB18030,
+        950 => encoding_rs::BIG5,
+        932 => encoding_rs::SHIFT_JIS,
+        949 => encoding_rs::EUC_KR,
+        1252 | 437 | 850 => encoding_rs::WINDOWS_1252,
+        _ => {
+            if cfg!(windows) {
+                encoding_rs::GB18030
+            } else {
+                encoding_rs::WINDOWS_1252
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn legacy_console_encoding() -> &'static encoding_rs::Encoding {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleOutputCP() -> u32;
+    }
+    // SAFETY: argument-less Win32 query; returns 0 when no console is attached.
+    let cp = unsafe { GetConsoleOutputCP() };
+    encoding_for_codepage(cp)
+}
+
+#[cfg(not(windows))]
+fn legacy_console_encoding() -> &'static encoding_rs::Encoding {
+    encoding_for_codepage(0)
+}
+
+/// Decode child-process bytes: UTF-8 (with/without BOM), UTF-16LE/BE (BOM), else the console
+/// code page (CP936->GB18030, CP950->Big5, CP932->Shift_JIS, CP949->EUC-KR, ...), falling back to
+/// lossy UTF-8 when the legacy decode is not clean.
+pub(crate) fn decode_child_output(raw: &[u8]) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = raw.strip_prefix(b"\xEF\xBB\xBF") {
+        return String::from_utf8_lossy(rest).into_owned();
+    }
+    if let Some(rest) = raw.strip_prefix(&[0xFF, 0xFE]) {
+        return encoding_rs::UTF_16LE
+            .decode_without_bom_handling(rest)
+            .0
+            .into_owned();
+    }
+    if let Some(rest) = raw.strip_prefix(&[0xFE, 0xFF]) {
+        return encoding_rs::UTF_16BE
+            .decode_without_bom_handling(rest)
+            .0
+            .into_owned();
+    }
+    match std::str::from_utf8(raw) {
+        Ok(s) => s.to_owned(),
+        // Valid UTF-8 cut mid-sequence at the end (e.g. capture cap): keep UTF-8.
+        Err(e) if e.error_len().is_none() => String::from_utf8_lossy(raw).into_owned(),
+        Err(_) => {
+            let (text, had_errors) = legacy_console_encoding().decode_without_bom_handling(raw);
+            if had_errors {
+                String::from_utf8_lossy(raw).into_owned()
+            } else {
+                text.into_owned()
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v2117_decode_child_output_handles_bom_utf16_and_legacy_cjk() {
+        assert_eq!(decode_child_output(b""), "");
+        assert_eq!(decode_child_output("héllo 世界".as_bytes()), "héllo 世界");
+        assert_eq!(decode_child_output(b"\xEF\xBB\xBFok"), "ok");
+        let mut le = vec![0xFF, 0xFE];
+        le.extend("错误 ok".encode_utf16().flat_map(|u| u.to_le_bytes()));
+        assert_eq!(decode_child_output(&le), "错误 ok");
+        let mut be = vec![0xFE, 0xFF];
+        be.extend("错误 ok".encode_utf16().flat_map(|u| u.to_be_bytes()));
+        assert_eq!(decode_child_output(&be), "错误 ok");
+        // Truncated trailing UTF-8 sequence stays UTF-8 (lossy tail only).
+        let mut cut = "abc世".as_bytes().to_vec();
+        cut.pop();
+        assert!(decode_child_output(&cut).starts_with("abc"));
+        // Legacy code-page decoders map correctly.
+        let (gbk, _, _) = encoding_rs::GB18030.encode("编译错误");
+        let (t, _) = encoding_for_codepage(936).decode_without_bom_handling(&gbk);
+        assert_eq!(t, "编译错误");
+        assert_eq!(encoding_for_codepage(950), encoding_rs::BIG5);
+        assert_eq!(encoding_for_codepage(932), encoding_rs::SHIFT_JIS);
+        assert_eq!(encoding_for_codepage(949), encoding_rs::EUC_KR);
+        assert_eq!(encoding_for_codepage(1252), encoding_rs::WINDOWS_1252);
+        // Invalid UTF-8 never panics and never yields an empty string.
+        assert!(!decode_child_output(&gbk).is_empty());
+    }
+
+    #[test]
+    fn v2117_exec_failure_hydrates_source_within_budget() {
+        let td = tempfile::tempdir().unwrap();
+        let src: String = (1..=20).map(|i| format!("let v{i} = {i};\n")).collect();
+        std::fs::create_dir_all(td.path().join("src")).unwrap();
+        std::fs::write(td.path().join("src/lib.rs"), src).unwrap();
+        let out = "error[E0425]: cannot find value\n  --> src/lib.rs:7:9\n";
+        let h = hydrate_exec_failure(out, td.path(), out.len()).expect("hydrated");
+        assert!(h.starts_with(ap_sieve::error_hydrate::HYDRATE_HEADER));
+        assert!(h.contains(">    7 | let v7 = 7;"));
+        assert!(h.contains("     5 | let v5 = 5;") && h.contains("     9 | let v9 = 9;"));
+        assert!(h.len() <= 1800);
+        // Respect the remaining inline budget: nothing fits after a full 8800B body.
+        assert!(hydrate_exec_failure(out, td.path(), EXEC_INLINE_BUDGET).is_none());
+        if let Some(s) = hydrate_exec_failure(out, td.path(), EXEC_INLINE_BUDGET - 300) {
+            assert!(EXEC_INLINE_BUDGET - 300 + 1 + s.len() <= EXEC_INLINE_BUDGET);
+        }
+    }
 
     #[test]
     fn rfc155_pipe_grace_default_and_override_parse() {

@@ -637,7 +637,34 @@ pub enum Builtin {
         paths: Vec<String>,
         ps_style: bool,
     },
+    /// `<builtin> | <filter> | ...`: zero-shell single-chain read-only pipeline.
+    Pipeline {
+        base: Box<Builtin>,
+        filters: Vec<PostFilter>,
+    },
 }
+
+/// In-process post-filter stage of a [`Builtin::Pipeline`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PostFilter {
+    Head(usize),
+    Tail(usize),
+    Wc {
+        lines: bool,
+        words: bool,
+        bytes: bool,
+    },
+    Grep {
+        pattern: String,
+        ignore_case: bool,
+        fixed: bool,
+        invert: bool,
+        word: bool,
+        count: bool,
+    },
+}
+
+const MAX_PIPELINE_FILTERS: usize = 8;
 
 impl Builtin {
     pub fn name(&self) -> &'static str {
@@ -648,11 +675,13 @@ impl Builtin {
             Builtin::Wc { .. } => "wc",
             Builtin::Stat { .. } => "stat",
             Builtin::Sha256 { .. } => "sha256",
+            Builtin::Pipeline { .. } => "pipeline",
         }
     }
 
     fn targets(&self) -> Vec<&str> {
         let v: &Vec<String> = match self {
+            Builtin::Pipeline { base, .. } => return base.targets(),
             Builtin::Ls { paths, .. }
             | Builtin::Search { paths, .. }
             | Builtin::Read { paths, .. }
@@ -1118,9 +1147,215 @@ fn parse_get_filehash(rest: &[String]) -> Option<Builtin> {
     })
 }
 
+/// Split on unquoted `|` (outside `'`/`"`). `None` when there is no unquoted pipe, a quote is
+/// unbalanced, a segment is empty, or `||` appears.
+fn split_pipeline_segments(cmd: &str) -> Option<Vec<&str>> {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut cuts = Vec::new();
+    let bytes = cmd.as_bytes();
+    for (i, c) in cmd.char_indices() {
+        match quote {
+            Some('"') if escaped => escaped = false,
+            Some('"') if c == '\\' => escaped = true,
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None => match c {
+                '\'' | '"' => quote = Some(c),
+                '|' => {
+                    if bytes.get(i + 1) == Some(&b'|') {
+                        return None;
+                    }
+                    cuts.push(i);
+                }
+                _ => {}
+            },
+        }
+    }
+    if quote.is_some() || cuts.is_empty() {
+        return None;
+    }
+    let mut segs = Vec::with_capacity(cuts.len() + 1);
+    let mut start = 0;
+    for c in cuts {
+        segs.push(cmd[start..c].trim());
+        start = c + 1;
+    }
+    segs.push(cmd[start..].trim());
+    if segs.iter().any(|s| s.is_empty()) {
+        return None;
+    }
+    Some(segs)
+}
+
+fn parse_filter_count(rest: &[String]) -> Option<usize> {
+    match rest {
+        [] => Some(10),
+        [one] => {
+            if let Some(n) = one.strip_prefix("--lines=") {
+                parse_count(n)
+            } else if let Some(n) = one.strip_prefix("-n") {
+                parse_count(n)
+            } else {
+                parse_count(one.strip_prefix('-')?)
+            }
+        }
+        [flag, n] if flag == "-n" || flag == "--lines" => parse_count(n),
+        _ => None,
+    }
+}
+
+fn parse_post_filter(seg: &str) -> Option<PostFilter> {
+    if has_unsafe_shell_meta(seg) {
+        return None;
+    }
+    let toks = tokenize(seg)?;
+    let (head, rest) = toks.split_first()?;
+    match head.to_ascii_lowercase().as_str() {
+        "head" => parse_filter_count(rest).map(PostFilter::Head),
+        "tail" => parse_filter_count(rest).map(PostFilter::Tail),
+        "select-object" | "select" => match rest {
+            [flag, n] if flag.eq_ignore_ascii_case("-first") => parse_count(n).map(PostFilter::Head),
+            [flag, n] if flag.eq_ignore_ascii_case("-last") => parse_count(n).map(PostFilter::Tail),
+            _ => None,
+        },
+        "wc" => {
+            let (mut lines, mut words, mut bytes) = (false, false, false);
+            for t in rest {
+                let flags = t.strip_prefix('-').filter(|f| !f.is_empty() && !f.starts_with('-'))?;
+                for f in flags.chars() {
+                    match f {
+                        'l' => lines = true,
+                        'w' => words = true,
+                        'c' | 'm' => bytes = true,
+                        _ => return None,
+                    }
+                }
+            }
+            if !(lines || words || bytes) {
+                (lines, words, bytes) = (true, true, true);
+            }
+            Some(PostFilter::Wc {
+                lines,
+                words,
+                bytes,
+            })
+        }
+        h @ ("rg" | "grep" | "egrep" | "fgrep") => {
+            let (mut ignore_case, mut fixed, mut invert, mut word, mut count) =
+                (false, h == "fgrep", false, false, false);
+            let mut pattern: Option<String> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                let t = &rest[i];
+                if pattern.is_none() && (t == "-e" || t == "--regexp") {
+                    pattern = Some(rest.get(i + 1)?.clone());
+                    i += 2;
+                    continue;
+                }
+                if pattern.is_none() && t.starts_with('-') && t.len() > 1 {
+                    match t.as_str() {
+                        "--ignore-case" => ignore_case = true,
+                        "--fixed-strings" => fixed = true,
+                        "--invert-match" => invert = true,
+                        "--word-regexp" => word = true,
+                        "--count" => count = true,
+                        _ if t.starts_with("--") => return None,
+                        _ => {
+                            for f in t[1..].chars() {
+                                match f {
+                                    'i' => ignore_case = true,
+                                    'F' => fixed = true,
+                                    'v' => invert = true,
+                                    'w' => word = true,
+                                    'c' => count = true,
+                                    'E' | 'n' => {}
+                                    _ => return None,
+                                }
+                            }
+                        }
+                    }
+                } else if pattern.is_none() {
+                    pattern = Some(t.clone());
+                } else {
+                    return None; // file operands would not read stdin
+                }
+                i += 1;
+            }
+            Some(PostFilter::Grep {
+                pattern: pattern.filter(|p| !p.is_empty())?,
+                ignore_case,
+                fixed,
+                invert,
+                word,
+                count,
+            })
+        }
+        "select-string" | "sls" => {
+            let (mut pattern, mut fixed, mut invert, mut case_sensitive) = (None, false, false, false);
+            let mut i = 0;
+            while i < rest.len() {
+                let low = rest[i].to_ascii_lowercase();
+                match low.as_str() {
+                    "-pattern" => {
+                        pattern = Some(rest.get(i + 1)?.clone());
+                        i += 1;
+                    }
+                    "-simplematch" => fixed = true,
+                    "-notmatch" => invert = true,
+                    "-casesensitive" => case_sensitive = true,
+                    _ if low.starts_with('-') => return None,
+                    _ if pattern.is_none() => pattern = Some(rest[i].clone()),
+                    _ => return None,
+                }
+                i += 1;
+            }
+            Some(PostFilter::Grep {
+                pattern: pattern.filter(|p| !p.is_empty())?,
+                ignore_case: !case_sensitive,
+                fixed,
+                invert,
+                word: false,
+                count: false,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn classify_pipeline(cmd: &str) -> Option<Builtin> {
+    if cmd.contains(['\n', '\r']) {
+        return None;
+    }
+    let segs = split_pipeline_segments(cmd)?;
+    let (first, rest) = segs.split_first()?;
+    if rest.len() > MAX_PIPELINE_FILTERS {
+        return None;
+    }
+    let base = classify_single(first)?;
+    let filters = rest
+        .iter()
+        .map(|s| parse_post_filter(s))
+        .collect::<Option<Vec<_>>>()?;
+    Some(Builtin::Pipeline {
+        base: Box::new(base),
+        filters,
+    })
+}
+
 /// Classify a step command as an in-process read-only built-in, or `None` for `ap exec`.
 pub fn classify_builtin(cmd: &str) -> Option<Builtin> {
     let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(p) = classify_pipeline(trimmed) {
+        return Some(p);
+    }
+    classify_single(trimmed)
+}
+
+fn classify_single(trimmed: &str) -> Option<Builtin> {
     if trimmed.is_empty() || has_unsafe_shell_meta(trimmed) {
         return None;
     }
@@ -1893,6 +2128,117 @@ fn run_builtin_with_denied(
         } => run_wc(cwd, paths, *lines, *words, *bytes, deadline),
         Builtin::Stat { paths } => run_stat(cwd, paths),
         Builtin::Sha256 { paths, ps_style } => run_sha256(cwd, paths, *ps_style, deadline),
+        Builtin::Pipeline { base, filters } => {
+            let (code, out) = run_builtin_with_denied(base, cwd, deadline, denied);
+            let search_none = code == 1 && matches!(**base, Builtin::Search { .. });
+            if code != 0 && !search_none {
+                return (code, out);
+            }
+            apply_post_filters(if search_none { String::new() } else { out }, filters)
+        }
+    }
+}
+
+fn grep_regex(pattern: &str, ignore_case: bool, fixed: bool, word: bool) -> Result<regex::Regex, String> {
+    let core = if fixed {
+        regex::escape(pattern)
+    } else {
+        pattern.to_string()
+    };
+    let src = if word {
+        format!(r"\b(?:{core})\b")
+    } else {
+        core
+    };
+    regex::RegexBuilder::new(&src)
+        .case_insensitive(ignore_case)
+        .size_limit(1 << 20)
+        .build()
+        .map_err(|e| format!("regex parse error: {e}"))
+}
+
+/// Apply in-process post-filters (no subprocess). Exit code follows the last stage
+/// (`grep`-like: 1 when nothing selected; 2 on a bad pattern).
+fn apply_post_filters(mut text: String, filters: &[PostFilter]) -> (i32, String) {
+    let mut code = 0;
+    for f in filters {
+        code = 0;
+        let join = |ls: &[&str]| -> String {
+            let mut s = ls.join("\n");
+            if !s.is_empty() {
+                s.push('\n');
+            }
+            s
+        };
+        text = match f {
+            PostFilter::Head(n) => join(&text.lines().take(*n).collect::<Vec<_>>()),
+            PostFilter::Tail(n) => {
+                let all: Vec<&str> = text.lines().collect();
+                join(&all[all.len().saturating_sub(*n)..])
+            }
+            PostFilter::Wc {
+                lines,
+                words,
+                bytes,
+            } => {
+                let mut parts = Vec::new();
+                if *lines {
+                    parts.push(text.matches('\n').count().to_string());
+                }
+                if *words {
+                    parts.push(text.split_whitespace().count().to_string());
+                }
+                if *bytes {
+                    parts.push(text.len().to_string());
+                }
+                format!("{}\n", parts.join(" "))
+            }
+            PostFilter::Grep {
+                pattern,
+                ignore_case,
+                fixed,
+                invert,
+                word,
+                count,
+            } => {
+                let re = match grep_regex(pattern, *ignore_case, *fixed, *word) {
+                    Ok(r) => r,
+                    Err(e) => return (2, format!("{e}\n")),
+                };
+                let hits: Vec<&str> = text.lines().filter(|l| re.is_match(l) != *invert).collect();
+                if hits.is_empty() {
+                    code = 1;
+                }
+                if *count {
+                    format!("{}\n", hits.len())
+                } else {
+                    join(&hits)
+                }
+            }
+        };
+    }
+    (code, text)
+}
+
+/// Hydration cap for a failed batch step (bytes), applied before budgeting / sieve.
+const STEP_HYDRATE_BUDGET: usize = 1200;
+
+/// Append `±2` line source context for error loci in a failed step's output (once).
+fn hydrate_failed_output(raw: &mut RawOutcome, cwd: &Path) {
+    if raw.exit_code == 0
+        || raw
+            .output
+            .contains(ap_sieve::error_hydrate::HYDRATE_HEADER)
+    {
+        return;
+    }
+    if let Some(h) =
+        ap_sieve::error_hydrate::hydrate_errors(&raw.output, cwd, STEP_HYDRATE_BUDGET, None)
+    {
+        if !raw.output.is_empty() && !raw.output.ends_with('\n') {
+            raw.output.push('\n');
+        }
+        raw.output.push_str(&h);
     }
 }
 
@@ -2162,7 +2508,7 @@ impl BatchReport {
 fn execute_step(step: &BatchStep, cwd: &Path, denied: &[String]) -> (StepResult, RawOutcome) {
     let t0 = Instant::now();
     let deadline = t0 + Duration::from_secs(step.timeout_sec);
-    let (mode, builtin, raw) = match classify_builtin(&step.cmd) {
+    let (mode, builtin, mut raw) = match classify_builtin(&step.cmd) {
         Some(b) => {
             let (code, out) = run_builtin_with_denied(&b, cwd, deadline, denied);
             (
@@ -2181,6 +2527,7 @@ fn execute_step(step: &BatchStep, cwd: &Path, denied: &[String]) -> (StepResult,
             run_exec_step(&step.cmd, cwd, step.timeout_sec),
         ),
     };
+    hydrate_failed_output(&mut raw, cwd);
     let status = if raw.timed_out {
         StepStatus::TimedOut
     } else if raw.exit_code == 0 {
@@ -3096,6 +3443,123 @@ mod tests {
         assert!(run_batch(&leak).blocked);
         let proc_pipe = spec_in(d, json!([{"id":"p","cmd":"cat /proc/self/environ | head"}]));
         assert!(run_batch(&proc_pipe).blocked);
+    }
+
+    #[test]
+    fn v2117_pipeline_classify_accepts_safe_chains_and_rejects_shell_ops() {
+        let p = classify_builtin("cat notes.txt | head -n 2 | wc -l").unwrap();
+        match &p {
+            Builtin::Pipeline { base, filters } => {
+                assert_eq!(base.name(), "read");
+                assert_eq!(
+                    filters,
+                    &vec![
+                        PostFilter::Head(2),
+                        PostFilter::Wc {
+                            lines: true,
+                            words: false,
+                            bytes: false
+                        }
+                    ]
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(p.name(), "pipeline");
+        assert_eq!(p.targets(), vec!["notes.txt"]);
+        assert!(classify_builtin("rg -i todo src | grep -v nested | tail -1").is_some());
+        assert!(classify_builtin("Get-Content notes.txt | Select-String -Pattern 'a|b'").is_some());
+        assert!(classify_builtin("gc notes.txt | Select-Object -First 3").is_some());
+        for bad in [
+            "cat notes.txt || head",
+            "cat notes.txt | head; rm x",
+            "cat notes.txt | head > out",
+            "cat notes.txt | head & x",
+            "cat notes.txt | grep $(id)",
+            "cat notes.txt | head <in",
+            "cat notes.txt |\nhead",
+            "cat notes.txt | ",
+            "| head",
+            "cat notes.txt | sort",
+            "cat notes.txt | grep x other.txt",
+            "cat notes.txt | head -n 0",
+            "echo hi | head",
+            "cat 'notes.txt | head",
+        ] {
+            assert!(classify_builtin(bad).is_none(), "must reject: {bad}");
+        }
+        // Quoted pipes are not split.
+        assert!(split_pipeline_segments("rg 'a|b' src").is_none());
+        assert_eq!(
+            split_pipeline_segments("rg \"x|y\" src | head").unwrap(),
+            vec!["rg \"x|y\" src", "head"]
+        );
+    }
+
+    #[test]
+    fn v2117_pipeline_runs_in_process_with_zero_spawns() {
+        let td = fixture();
+        let d = td.path();
+        let spec = spec_in(
+            d,
+            json!([
+                {"id":"hw","cmd":"cat notes.txt | head -n 3 | wc -l"},
+                {"id":"tl","cmd":"cat notes.txt | tail -n 2"},
+                {"id":"gv","cmd":"cat notes.txt | grep -v l3 | grep -c l"},
+                {"id":"sls","cmd":"Get-Content notes.txt | Select-String -Pattern 'L4|l5'"},
+                {"id":"rg","cmd":"rg -i todo src | grep -F nested"},
+                {"id":"none","cmd":"cat notes.txt | grep zzz","allow_fail":true},
+                {"id":"nos","cmd":"rg qqq src | wc -l"}
+            ]),
+        );
+        let before = subprocess_spawn_count();
+        let rep = run_batch(&spec);
+        assert_eq!(subprocess_spawn_count(), before, "pipelines must not spawn");
+        let raw = |id: &str| rep.steps.iter().find(|s| s.id == id).unwrap().raw.clone();
+        assert_eq!(raw("hw").trim(), "3");
+        assert_eq!(raw("tl"), "l4\nl5\n");
+        assert_eq!(raw("gv").trim(), "4");
+        assert_eq!(raw("sls"), "l4\nl5\n");
+        assert!(raw("rg").contains("nested") && raw("rg").lines().count() == 1, "{}", raw("rg"));
+        assert_eq!(raw("nos").trim(), "0");
+        let none = rep.steps.iter().find(|s| s.id == "none").unwrap();
+        assert_eq!(none.exit_code, Some(1));
+        assert!(rep.rendered.len() <= spec.inline_budget);
+        assert!(rep.rendered.contains("builtin:pipeline"));
+    }
+
+    #[test]
+    fn v2117_failed_step_hydrates_source_context_within_budget() {
+        let td = fixture();
+        let d = td.path();
+        let mut raw = RawOutcome {
+            exit_code: 101,
+            timed_out: false,
+            output: "error: boom\n  --> src/a.rs:2:1\n".to_string(),
+        };
+        hydrate_failed_output(&mut raw, d);
+        assert!(raw.output.contains(ap_sieve::error_hydrate::HYDRATE_HEADER));
+        assert!(raw.output.contains(">    2 | // TODO: one"), "{}", raw.output);
+        let once = raw.output.clone();
+        hydrate_failed_output(&mut raw, d);
+        assert_eq!(raw.output, once, "never double-hydrates");
+        let added = once.len() - "error: boom\n  --> src/a.rs:2:1\n".len();
+        assert!(added <= STEP_HYDRATE_BUDGET);
+        let mut ok = RawOutcome {
+            exit_code: 0,
+            timed_out: false,
+            output: "  --> src/a.rs:2:1\n".to_string(),
+        };
+        hydrate_failed_output(&mut ok, d);
+        assert!(!ok.output.contains("[ap hydrate]"));
+        // A failing in-process step (missing file) still renders within budget.
+        let mut spec = spec_in(
+            d,
+            json!([{"id":"m","cmd":"cat missing.rs | head","allow_fail":true}]),
+        );
+        spec.inline_budget = 300;
+        let rep = run_batch(&spec);
+        assert!(rep.rendered.len() <= 300);
     }
 
     #[test]

@@ -14,6 +14,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub mod error_hydrate;
+pub mod spill;
+
 static SIEVE_LOCK_SEQ: AtomicU64 = AtomicU64::new(0);
 static SIEVE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -5036,5 +5039,245 @@ mod tests {
         assert!(compiled_query_regex(&huge_q).is_err());
 
         let _ = fs::remove_dir_all(&base_tmp);
+    }
+}
+
+#[cfg(test)]
+mod hydrate_spill_tests {
+    use crate::error_hydrate::{self, hydrate_errors, HYDRATE_BUDGET_BYTES, HYDRATE_HEADER};
+    use crate::spill::{self, fold_or_inline};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    fn scratch(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let d = std::env::temp_dir().join(format!("ap_hs_{tag}_{}_{nanos}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn numbered(n: usize, prefix: &str) -> String {
+        (1..=n).map(|i| format!("{prefix} line {i}\n")).collect()
+    }
+
+    #[test]
+    fn extract_covers_major_toolchains() {
+        let out = "error[E0308]: mismatched types\n  --> src/main.rs:12:5\n\
+src/app.ts(7,3): error TS2322: bad\n\
+src/b.ts:9:1 - error TS1005: ';' expected\n\
+  File \"pkg/mod.py\", line 4, in f\n\
+main.go:5:2: undefined: x\n\
+lib/a.c:3:1: error: oops\n\
+ ❯ test/x.test.ts:21:7\n\
+    at run (src/util.js:30:11)\n\
+tests/test_y.py:8: AssertionError\n";
+        let loci = error_hydrate::extract_loci(out);
+        let want = [
+            ("src/main.rs", 12),
+            ("src/app.ts", 7),
+            ("src/b.ts", 9),
+            ("pkg/mod.py", 4),
+            ("main.go", 5),
+            ("lib/a.c", 3),
+            ("test/x.test.ts", 21),
+            ("src/util.js", 30),
+            ("tests/test_y.py", 8),
+        ];
+        let got: Vec<(&str, usize)> = loci.iter().map(|(p, l)| (p.as_str(), *l)).collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn hydrate_renders_marked_context_and_dedupes_merges() {
+        let d = scratch("hyd");
+        fs::create_dir_all(d.join("src")).unwrap();
+        fs::write(d.join("src/main.rs"), numbered(40, "fn")).unwrap();
+        let raw = "\x1b[31merror\x1b[0m: boom\n  --> src/main.rs:10:5\n  --> src/main.rs:10:9\n  --> src/main.rs:13:1\n  --> src/main.rs:30:1\n";
+        let h = hydrate_errors(raw, &d, 8800, None).expect("hydration");
+        assert!(h.starts_with(HYDRATE_HEADER));
+        assert!(h.contains(">   10 | fn line 10"));
+        assert!(h.contains(">   13 | fn line 13"));
+        assert!(h.contains("     8 | fn line 8"));
+        assert!(h.contains("    15 | fn line 15"));
+        assert!(h.contains(">   30 | fn line 30"));
+        assert_eq!(h.matches("── src/main.rs:").count(), 2, "{h}");
+        assert!(h.len() <= HYDRATE_BUDGET_BYTES);
+        // Strictly within a tiny remaining budget, or nothing.
+        if let Some(small) = hydrate_errors(raw, &d, 200, None) {
+            assert!(small.len() <= 200);
+        }
+        assert!(hydrate_errors(raw, &d, 10, None).is_none());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn hydrate_degrades_and_stays_utf8_safe_with_cjk_emoji() {
+        let d = scratch("cjk");
+        let wide: String = (1..=60)
+            .map(|i| format!("{}{i}\n", "错误🦀".repeat(60)))
+            .collect();
+        for f in ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs", "f.rs", "g.rs"] {
+            fs::write(d.join(f), &wide).unwrap();
+        }
+        let raw: String = ["a", "b", "c", "d", "e", "f", "g"]
+            .iter()
+            .map(|f| format!("  --> {f}.rs:20:1\n"))
+            .collect();
+        let h = hydrate_errors(&raw, &d, 8800, None).expect("degraded hydration");
+        assert!(h.len() <= HYDRATE_BUDGET_BYTES);
+        assert!(std::str::from_utf8(h.as_bytes()).is_ok());
+        assert!(h.contains('…'));
+        let loci = h.matches("── ").count();
+        assert!((1..=6).contains(&loci), "{loci}");
+        for budget in [300usize, 517, 901, 1333] {
+            if let Some(s) = hydrate_errors(&raw, &d, budget, None) {
+                assert!(s.len() <= budget);
+            }
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn hydrate_denies_traversal_absolute_escape_binary_and_large() {
+        let root = scratch("fence");
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(root.join("secret.rs"), numbered(10, "secret")).unwrap();
+        fs::write(ws.join("bin.rs"), b"abc\0def\nline2\nline3\n").unwrap();
+        let big = "x".repeat(1024) + "\n";
+        fs::write(ws.join("big.rs"), big.repeat(2 * 1024 + 8)).unwrap();
+        let abs = root.join("secret.rs");
+        let raw = format!(
+            "  --> ../secret.rs:3:1\n  --> {}:3:1\n  --> bin.rs:2:1\n  --> big.rs:2:1\n  --> missing.rs:1:1\n",
+            abs.display()
+        );
+        assert!(hydrate_errors(&raw, &ws, 8800, None).is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hydrate_denies_symlink_hops() {
+        let root = scratch("link");
+        let ws = root.join("ws");
+        let outside = root.join("outside");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("s.rs"), numbered(10, "secret")).unwrap();
+        fs::write(ws.join("real.rs"), numbered(10, "ok")).unwrap();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, ws.join("lnk")).is_ok()
+            && std::os::unix::fs::symlink(ws.join("real.rs"), ws.join("alias.rs")).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&outside, ws.join("lnk")).is_ok()
+            && std::os::windows::fs::symlink_file(ws.join("real.rs"), ws.join("alias.rs")).is_ok();
+        if linked {
+            let raw = "  --> lnk/s.rs:3:1\n  --> alias.rs:3:1\n";
+            assert!(hydrate_errors(raw, &ws, 8800, None).is_none());
+        }
+        // The real in-workspace file still hydrates.
+        let ok = hydrate_errors("  --> real.rs:3:1\n", &ws, 8800, None).unwrap();
+        assert!(ok.contains(">    3 | ok line 3"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hydrate_prefers_cached_reader() {
+        let d = scratch("cache");
+        fs::write(d.join("m.rs"), numbered(5, "disk")).unwrap();
+        let reader =
+            |_p: &Path| -> Option<Arc<[u8]>> { Some(Arc::from(numbered(5, "cache").into_bytes())) };
+        let h = hydrate_errors("  --> m.rs:2:1\n", &d, 8800, Some(&reader)).unwrap();
+        assert!(h.contains("cache line 2") && !h.contains("disk"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn spill_inline_when_fits() {
+        let d = scratch("sp_inline");
+        let o = fold_or_inline("short\n", &d.join("spill"), "t", 100);
+        assert_eq!(o.text, "short\n");
+        assert!(o.spilled_path.is_none());
+        assert_eq!(o.raw_bytes, 6);
+        assert!(!d.join("spill").exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn spill_folds_persists_and_respects_budget_with_multibyte() {
+        let d = scratch("sp_fold");
+        let dir = d.join("spill");
+        let mut text = String::new();
+        for i in 0..4000 {
+            if i == 2000 {
+                text.push_str("\x1b[31mERROR: 断言失败 🦀 boom\x1b[0m\n");
+            } else if i == 2100 {
+                text.push_str("thread 'main' panicked at 测试\n");
+            } else {
+                text.push_str(&format!("日志行 {i} 🚀 ok\n"));
+            }
+        }
+        for budget in [8800usize, 4096, 1500, 777, 301, 97] {
+            let o = fold_or_inline(&text, &dir, "cargo test", budget);
+            assert!(o.text.len() <= budget, "budget {budget}: {}", o.text.len());
+            assert!(std::str::from_utf8(o.text.as_bytes()).is_ok());
+            assert_eq!(o.raw_bytes, text.len());
+            let p = o.spilled_path.clone().expect("persisted");
+            let saved = fs::read_to_string(&p).unwrap();
+            assert!(!saved.contains('\x1b'));
+            assert_eq!(saved.lines().count(), 4000);
+            let name = p.file_name().unwrap().to_string_lossy().to_string();
+            let (epoch, rest) = name.split_once('_').unwrap();
+            assert!(epoch.parse::<u64>().is_ok());
+            assert_eq!(rest.len(), 8 + 4);
+            if budget >= 4096 {
+                assert!(
+                    o.text.contains("L2001: ERROR: 断言失败 🦀 boom"),
+                    "{}",
+                    o.text
+                );
+                assert!(o.text.contains("L2101: thread 'main' panicked"));
+                assert!(o.text.starts_with("日志行 0"));
+                assert!(o.text.contains("日志行 3999"));
+                let last = o.text.lines().last().unwrap();
+                assert!(last.starts_with("[ap spill: 4000L / "));
+                assert!(last
+                    .contains("| inspect: read_file(StartLine, EndLine) or ap search \"<pat>\""));
+            }
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn spill_gc_enforces_ttl_and_cap() {
+        let d = scratch("sp_gc");
+        let now = SystemTime::now();
+        let old = d.join("1_aaaaaaaa.txt");
+        fs::write(&old, "old").unwrap();
+        let f = fs::OpenOptions::new().write(true).open(&old).unwrap();
+        f.set_modified(now - Duration::from_secs(spill::SPILL_TTL_SECS + 60))
+            .unwrap();
+        drop(f);
+        let keep = d.join("readme.md");
+        fs::write(&keep, "not ours").unwrap();
+        for (i, age) in [(2u64, 30u64), (3, 20), (4, 10)] {
+            let p = d.join(format!("{i}_bbbbbbbb.txt"));
+            fs::write(&p, vec![b'z'; 100]).unwrap();
+            let f = fs::OpenOptions::new().write(true).open(&p).unwrap();
+            f.set_modified(now - Duration::from_secs(age)).unwrap();
+        }
+        let removed =
+            spill::gc_spill_dir(&d, now, Duration::from_secs(spill::SPILL_TTL_SECS), 250, 50);
+        assert_eq!(removed, 2, "TTL victim + oldest-by-cap victim");
+        assert!(!old.exists());
+        assert!(!d.join("2_bbbbbbbb.txt").exists());
+        assert!(d.join("3_bbbbbbbb.txt").exists() && d.join("4_bbbbbbbb.txt").exists());
+        assert!(keep.exists());
+        assert_eq!(spill::default_spill_dir(Some(&d)), d.join("spill"));
+        let _ = fs::remove_dir_all(&d);
     }
 }
