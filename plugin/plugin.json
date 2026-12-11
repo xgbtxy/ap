@@ -1,7 +1,7 @@
 {
   "name": "agent-primitives",
   "displayName": "Agent Primitives (ap)",
-  "version": "2.116.0",
+  "version": "2.117.0",
   "description": "Single-binary zero-dependency Rust engine & MCP 2025-06-18 server for AI coding agents (Tree-sitter AST, Hashline edits, SQLite FTS5 recall, headless CDP, shell log compression).",
   "keywords": [
     "rust",
