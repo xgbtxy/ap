@@ -142,6 +142,9 @@ struct SearchCli {
     /// Maximum matches per pattern in multi-pattern (`--pat`/`--stdin`) mode (0 = auto fair quota)
     #[arg(long = "per-pattern", default_value_t = 0)]
     per_pattern: usize,
+    /// Single-call discovery for a file or symbol: imports, importers, tests & git co-change
+    #[arg(long)]
+    related: Option<String>,
     /// Emit structured JSON output
     #[arg(long)]
     json: bool,
@@ -692,6 +695,23 @@ pub fn run_cli(args: &[String]) -> i32 {
         }
     };
     let t0 = Instant::now();
+    if let Some(target) = cli.related.as_deref().filter(|t| !t.trim().is_empty()) {
+        let root_arg = if cli.path == "." && !cli.pattern.is_empty() && Path::new(&cli.pattern).is_dir() {
+            cli.pattern.clone()
+        } else {
+            cli.path.clone()
+        };
+        return match crate::related::run_related(Path::new(&root_arg), target, MCP_SEARCH_CAP) {
+            Ok(rep) => {
+                print!("{}", crate::related::render_related_md(&rep, MCP_SEARCH_CAP));
+                0
+            }
+            Err(e) => {
+                emit_search_err(cli.json, t0, &e);
+                2
+            }
+        };
+    }
     let ast_raw = cli.ast.trim();
     let ast_query: Option<ap_splice::ast_search::AstQuery> = if ast_raw.is_empty() {
         None
@@ -1173,7 +1193,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         {
             return local_matches;
         }
-        let Ok(bytes) = fs::read(p) else {
+        let Ok(bytes) = crate::workspace_cache::read_cached_vec(p) else {
             return local_matches;
         };
         scanned_files_cnt.fetch_add(1, Ordering::Relaxed);
@@ -2077,6 +2097,322 @@ fn expand_glob_target_paths(raw_norm: &str) -> Vec<(String, PathBuf)> {
     out
 }
 
+// ---------------------------------------------------------------------------
+// In-process MCP search (warm `workspace_cache`, `related`, heterogeneous `queries` batch)
+// ---------------------------------------------------------------------------
+
+const MCP_SEARCH_CAP: usize = 8_800;
+
+fn clip_utf8(s: &mut String, max: usize) {
+    if s.len() <= max {
+        return;
+    }
+    let mut i = max.saturating_sub(16);
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    s.truncate(i);
+    s.push_str("\n…[truncated]");
+}
+
+fn qstr<'a>(v: &'a serde_json::Value, k: &str) -> &'a str {
+    v.get(k)
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+}
+
+fn walk_files_sorted(root: &Path) -> Vec<PathBuf> {
+    if root.is_file() {
+        return vec![root.to_path_buf()];
+    }
+    let mut out = Vec::new();
+    let walker = WalkBuilder::new(root)
+        .follow_links(false)
+        .filter_entry(|e| {
+            let n = e.file_name().to_string_lossy();
+            !(e.file_type().map(|t| t.is_dir()).unwrap_or(false)
+                && matches!(&*n, ".git" | "target" | "node_modules" | "dist" | ".sieve"))
+        })
+        .build();
+    for e in walker.flatten() {
+        if e.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            out.push(e.path().to_path_buf());
+        }
+    }
+    out.sort();
+    out
+}
+
+fn rel_to(root: &Path, p: &Path) -> String {
+    let base = if root.is_file() {
+        root.parent().unwrap_or(root)
+    } else {
+        root
+    };
+    p.strip_prefix(base)
+        .unwrap_or(p)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn ext_ok(p: &Path, ext_filter: &str) -> bool {
+    if ext_filter.is_empty() {
+        return true;
+    }
+    let e = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    ext_filter
+        .split(',')
+        .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+        .any(|x| x == e)
+}
+
+fn fuzzy_score(hay: &str, needle: &str) -> Option<usize> {
+    let h: Vec<char> = hay.to_ascii_lowercase().chars().collect();
+    let mut pos = 0usize;
+    let mut gaps = 0usize;
+    let mut last: Option<usize> = None;
+    for c in needle.to_ascii_lowercase().chars() {
+        let i = h[pos..].iter().position(|x| *x == c)? + pos;
+        if let Some(l) = last {
+            gaps += i - l - 1;
+        }
+        last = Some(i);
+        pos = i + 1;
+    }
+    Some(gaps + h.len() / 8)
+}
+
+fn run_self_search(args: &[String]) -> String {
+    let Ok(exe) = std::env::current_exe() else {
+        return "ast: cannot locate ap binary".into();
+    };
+    match std::process::Command::new(exe)
+        .args(args)
+        .env("AP_MCP_CHILD", "1")
+        .stdin(std::process::Stdio::null())
+        .output()
+    {
+        Ok(o) => {
+            let mut s = String::from_utf8_lossy(&o.stdout).into_owned();
+            s.push_str(&String::from_utf8_lossy(&o.stderr));
+            s
+        }
+        Err(e) => format!("ast: spawn error: {e}"),
+    }
+}
+
+/// One query of kind search/regex/glob/fuzzy/ast/related. Returns `(ok, text)`.
+fn mcp_run_one(q: &serde_json::Value, default_path: &str) -> (bool, String) {
+    let mode = {
+        let m = qstr(q, "mode");
+        if m.is_empty() {
+            "search"
+        } else {
+            m
+        }
+    };
+    let path = {
+        let p = qstr(q, "path");
+        if p.is_empty() {
+            default_path
+        } else {
+            p
+        }
+    };
+    let root = PathBuf::from(path);
+    let pattern = qstr(q, "pattern");
+    let max_hits = q
+        .get("max_hits")
+        .and_then(serde_json::Value::as_u64)
+        .map(|n| n.clamp(1, 500) as usize)
+        .unwrap_or(50);
+    let ext = qstr(q, "ext");
+    let glob = qstr(q, "glob");
+    match mode {
+        "related" => {
+            let target = if pattern.is_empty() { qstr(q, "target") } else { pattern };
+            match crate::related::run_related(&root, target, MCP_SEARCH_CAP) {
+                Ok(rep) => (true, crate::related::render_related_md(&rep, MCP_SEARCH_CAP)),
+                Err(e) => (false, e),
+            }
+        }
+        "ast" => {
+            let ast = qstr(q, "ast");
+            let ast = if ast.is_empty() { pattern } else { ast };
+            if ast.is_empty() {
+                return (false, "ast mode needs `ast`".into());
+            }
+            let mut a = vec![
+                "search".to_string(),
+                "--ast".into(),
+                ast.into(),
+                String::new(),
+                path.into(),
+                "--max-hits".into(),
+                max_hits.to_string(),
+            ];
+            if !ext.is_empty() {
+                a.push("--ext".into());
+                a.push(ext.into());
+            }
+            (true, run_self_search(&a))
+        }
+        "glob" => {
+            let g = if glob.is_empty() { pattern } else { glob };
+            if g.is_empty() {
+                return (false, "glob mode needs `glob` or `pattern`".into());
+            }
+            let mut out = Vec::new();
+            for f in walk_files_sorted(&root) {
+                let rel = rel_to(&root, &f);
+                let name = rel.rsplit('/').next().unwrap_or("");
+                if (glob_match_ci(g, &rel) || glob_match_ci(g, name)) && ext_ok(&f, ext) {
+                    out.push(rel);
+                    if out.len() >= max_hits {
+                        break;
+                    }
+                }
+            }
+            (true, format!("{} file(s)\n{}", out.len(), out.join("\n")))
+        }
+        "fuzzy" => {
+            if pattern.is_empty() {
+                return (false, "fuzzy mode needs `pattern`".into());
+            }
+            let mut sc: Vec<(usize, String)> = walk_files_sorted(&root)
+                .iter()
+                .filter(|f| ext_ok(f, ext))
+                .filter_map(|f| {
+                    let rel = rel_to(&root, f);
+                    fuzzy_score(&rel, pattern).map(|s| (s, rel))
+                })
+                .collect();
+            sc.sort();
+            sc.truncate(max_hits);
+            let lines: Vec<String> = sc.into_iter().map(|x| x.1).collect();
+            (true, format!("{} file(s)\n{}", lines.len(), lines.join("\n")))
+        }
+        _ => {
+            if pattern.is_empty() {
+                return (false, "search needs non-empty `pattern`".into());
+            }
+            let re = match build_search_regex(pattern, false, false, false, false) {
+                Ok(r) => r,
+                Err(e) => return (false, e),
+            };
+            crate::workspace_cache::watch_root(if root.is_dir() { &root } else { root.parent().unwrap_or(&root) });
+            let mut hits = 0usize;
+            let mut out = String::new();
+            let mut files_hit = 0usize;
+            'files: for f in walk_files_sorted(&root) {
+                if !ext_ok(&f, ext) {
+                    continue;
+                }
+                let rel = rel_to(&root, &f);
+                if !glob.is_empty() && !(glob_match_ci(glob, &rel) || glob_match_ci(glob, rel.rsplit('/').next().unwrap_or(""))) {
+                    continue;
+                }
+                let Ok(bytes) = crate::workspace_cache::read_cached_bytes(&f) else {
+                    continue;
+                };
+                if bytes[..bytes.len().min(4096)].contains(&0) {
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&bytes);
+                let mut this_file = false;
+                for (i, line) in text.lines().enumerate() {
+                    if re.is_match(line) {
+                        if !this_file {
+                            this_file = true;
+                            files_hit += 1;
+                        }
+                        let mut snip = line.trim().to_string();
+                        if snip.len() > 200 {
+                            let mut k = 200;
+                            while !snip.is_char_boundary(k) {
+                                k -= 1;
+                            }
+                            snip.truncate(k);
+                            snip.push('…');
+                        }
+                        out.push_str(&format!("{rel}:{}: {snip}\n", i + 1));
+                        hits += 1;
+                        if hits >= max_hits || out.len() > MCP_SEARCH_CAP * 2 {
+                            break 'files;
+                        }
+                    }
+                }
+            }
+            (true, format!("{hits} hit(s) in {files_hit} file(s)\n{out}"))
+        }
+    }
+}
+
+/// Pure-arg check: can the in-process engine serve this `ap_search` call without losing
+/// features that only the full CLI implements (AST spans, context, multi-pattern, ...)?
+pub fn mcp_in_process_eligible(args: &serde_json::Value) -> bool {
+    if args.get("queries").map(|q| q.is_array()).unwrap_or(false) {
+        return true;
+    }
+    let mode = qstr(args, "mode");
+    if mode == "related" {
+        return true;
+    }
+    let Some(obj) = args.as_object() else {
+        return false;
+    };
+    let simple_keys = ["pattern", "path", "ext", "max_hits", "mode", "glob"];
+    obj.keys().all(|k| simple_keys.contains(&k.as_str()))
+        && !qstr(args, "pattern").is_empty()
+        && matches!(mode, "" | "search" | "regex")
+}
+
+/// In-process `ap_search` for MCP: regular search, `mode:"related"` and a heterogeneous
+/// `queries` batch. Output is UTF-8 safe and capped at 8,800 bytes.
+pub fn run_search_mcp_in_process(args: &serde_json::Value) -> (bool, String) {
+    let default_path = {
+        let p = qstr(args, "path");
+        if p.is_empty() {
+            ".".to_string()
+        } else {
+            p.to_string()
+        }
+    };
+    if let Some(qs) = args.get("queries").and_then(serde_json::Value::as_array) {
+        if !qs.is_empty() {
+            let mut out = String::new();
+            let mut all_ok = true;
+            let share = (MCP_SEARCH_CAP / qs.len().min(8)).max(400);
+            for (i, q) in qs.iter().take(8).enumerate() {
+                let (ok, mut t) = mcp_run_one(q, &default_path);
+                all_ok &= ok;
+                clip_utf8(&mut t, share);
+                let m = qstr(q, "mode");
+                out.push_str(&format!(
+                    "## [{i}] {} {}\n{}\n",
+                    if m.is_empty() { "search" } else { m },
+                    qstr(q, "pattern"),
+                    t.trim_end()
+                ));
+            }
+            clip_utf8(&mut out, MCP_SEARCH_CAP);
+            return (all_ok, out);
+        }
+    }
+    let mut single = args.clone();
+    if qstr(args, "mode").is_empty() && !qstr(args, "ast").is_empty() {
+        single["mode"] = serde_json::json!("ast");
+    }
+    let (ok, mut t) = mcp_run_one(&single, &default_path);
+    clip_utf8(&mut t, MCP_SEARCH_CAP);
+    (ok, t)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2164,5 +2500,53 @@ mod tests {
         assert!(!c_keep.ast_spans.is_empty());
         let c_min = FileAstCache::build(&minified, "js", false, opts_with_scope);
         assert!(c_min.ast_spans.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tests_inproc {
+    use super::*;
+
+    fn ws() -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        fs::create_dir_all(d.path().join("src")).unwrap();
+        fs::write(d.path().join("src/a.rs"), "pub fn alpha_fn() {}\n").unwrap();
+        fs::write(d.path().join("src/b.rs"), "use crate::a::alpha_fn;\nfn b() { alpha_fn(); }\n").unwrap();
+        d
+    }
+
+    #[test]
+    fn inproc_search_sees_fresh_writes_after_invalidate() {
+        let d = ws();
+        let p = d.path().to_string_lossy().to_string();
+        let (ok, out) = run_search_mcp_in_process(&json!({"pattern": "alpha_fn", "path": p}));
+        assert!(ok && out.contains("src/a.rs:1"), "{out}");
+        fs::write(d.path().join("src/a.rs"), "pub fn gamma_fn() {}\n").unwrap();
+        crate::workspace_cache::invalidate_paths(d.path(), &["src/a.rs".to_string()]);
+        let (_, out) = run_search_mcp_in_process(&json!({"pattern": "alpha_fn", "path": p}));
+        assert!(!out.contains("src/a.rs"), "{out}");
+    }
+
+    #[test]
+    fn inproc_related_and_batch_queries() {
+        let d = ws();
+        let p = d.path().to_string_lossy().to_string();
+        let (ok, out) = run_search_mcp_in_process(&json!({"mode": "related", "pattern": "src/a.rs", "path": p}));
+        assert!(ok && out.contains("src/b.rs"), "{out}");
+        let (ok, out) = run_search_mcp_in_process(&json!({"path": p, "queries": [
+            {"mode": "search", "pattern": "alpha_fn"},
+            {"mode": "glob", "glob": "*.rs"},
+            {"mode": "fuzzy", "pattern": "sb"},
+            {"mode": "related", "pattern": "alpha_fn"}
+        ]}));
+        assert!(ok && out.len() <= 8800, "{out}");
+        assert!(out.contains("## [0]") && out.contains("## [3]") && out.contains("src/b.rs"));
+    }
+
+    #[test]
+    fn inproc_eligibility_keeps_rich_flags_on_cli() {
+        assert!(mcp_in_process_eligible(&json!({"pattern": "x"})));
+        assert!(!mcp_in_process_eligible(&json!({"pattern": "x", "context": 2})));
+        assert!(mcp_in_process_eligible(&json!({"queries": [{"pattern": "x"}]})));
     }
 }

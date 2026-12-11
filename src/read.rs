@@ -938,6 +938,59 @@ fn merge_dedup_symbols(raw_symbols: &[String]) -> Vec<String> {
     out
 }
 
+/// Cached in-process fast path for `ap_read` inside `ap mcp`: plain-text local file with a
+/// single `lines` window (optional `hashline`/`width`). Returns `None` to fall back to the CLI
+/// for everything else (binary, URL, office, archives, symbols, diff flags...).
+pub fn try_fast_read_mcp(args: &serde_json::Value) -> Option<(bool, String)> {
+    let obj = args.as_object()?;
+    if !obj
+        .keys()
+        .all(|k| matches!(k.as_str(), "target" | "lines" | "hashline" | "width"))
+    {
+        return None;
+    }
+    let target = obj.get("target")?.as_str()?.trim();
+    let lspec = obj.get("lines")?.as_str()?.trim();
+    if target.is_empty() || lspec.is_empty() || lspec.contains(',') || target.contains("://") {
+        return None;
+    }
+    let p = Path::new(target);
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(
+        ext.as_str(),
+        "docx" | "xlsx" | "pptx" | "pdf" | "zip" | "asar" | "vsix" | "jar" | "sqlite" | "db"
+            | "map" | "class" | "pyc" | "gz" | "tar" | "png" | "jpg" | "jpeg" | "gif" | "exe" | "dll"
+    ) {
+        return None;
+    }
+    let cf = crate::workspace_cache::get_or_load(p)?;
+    let (converted, enc, _) = decode_any_bytes(&cf.bytes);
+    if enc == "binary" {
+        return None;
+    }
+    let all_lines: Vec<&str> = converted.lines().collect();
+    let total = all_lines.len();
+    let (s, e) = parse_line_window(lspec, total)?;
+    let hashline = obj.get("hashline").and_then(|v| v.as_bool()).unwrap_or(false);
+    let width = obj.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let slice = if total == 0 || s > e {
+        "*(empty)*".to_string()
+    } else {
+        (s..=e)
+            .filter_map(|ln| all_lines.get(ln - 1).map(|l| format_read_line(ln, l, width, hashline)))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    Some((
+        true,
+        format!("# READ `{target}` [L{s}-L{e} of {total} | {enc}]\n{slice}"),
+    ))
+}
+
 pub fn run_cli(args: &[String]) -> i32 {
     let mut cli = match ReadCli::try_parse_from(args) {
         Ok(c) => c,
@@ -1433,7 +1486,7 @@ fn read_single_target(
                 Err(e) => return Err((1, format!("[ap read] {e}"))),
             }
         } else {
-            let Ok(b) = fs::read(p) else {
+            let Ok(b) = crate::workspace_cache::read_cached_vec(p) else {
                 return Err((1, format!("[ap read] failed to read file: {target}")));
             };
             (b, ext_s, lbl)

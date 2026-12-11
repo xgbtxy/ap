@@ -18,11 +18,13 @@ pub mod pi_patch;
 pub mod profile;
 pub mod query;
 pub mod read;
+pub mod related;
 pub mod search;
 pub mod semantic_diff;
 pub mod stats;
 pub mod undo;
 pub mod win_job;
+pub mod workspace_cache;
 
 use clap::{Parser, Subcommand};
 
