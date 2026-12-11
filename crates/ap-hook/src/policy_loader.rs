@@ -41,6 +41,11 @@ pub struct PolicyHooks {
     /// Opt-in emission of `metadata.user_markdown` map in `PreInvocation` output.
     /// Defaults to `false` to prevent runtime panics on Antigravity v2.38.0 (`hookcaller.go:56`).
     pub emit_metadata_map: bool,
+    /// Explicitly authorized non-loopback destination hosts permitted for `Authorization: Bearer`
+    /// or `access_token` requests in `oauth_credential_shield`.
+    pub oauth_allowed_bearer_hosts: Vec<String>,
+    /// Host-trusted operator escape hatch for `swarm_shield` (never read from worker tool args).
+    pub swarm_user_approved_escape: bool,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -55,6 +60,7 @@ pub struct PolicyFile {
     pub extra_sieve_prefixes: Vec<String>,
     pub telemetry_rotate_mb: Option<u64>,
     pub emit_metadata_map: Option<bool>,
+    pub oauth_allowed_bearer_hosts: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -69,6 +75,16 @@ pub struct ActivePolicy {
     pub blocked_stop_phrases: Vec<String>,
     pub wal_dir: Option<String>,
     pub emit_metadata_map: bool,
+    pub oauth_allowed_bearer_hosts: Vec<String>,
+    pub swarm_user_approved_escape: bool,
+}
+
+impl ActivePolicy {
+    pub fn oauth_shield_policy(&self) -> crate::OauthShieldPolicy {
+        crate::OauthShieldPolicy {
+            allowed_bearer_hosts: self.oauth_allowed_bearer_hosts.clone(),
+        }
+    }
 }
 
 impl Default for ActivePolicy {
@@ -84,6 +100,8 @@ impl Default for ActivePolicy {
             blocked_stop_phrases: Vec::new(),
             wal_dir: None,
             emit_metadata_map: false,
+            oauth_allowed_bearer_hosts: Vec::new(),
+            swarm_user_approved_escape: false,
         }
     }
 }
@@ -246,6 +264,21 @@ pub fn compile_policy(pf: &PolicyFile) -> ActivePolicy {
             .filter(|s| !s.is_empty())
     };
 
+    let mut oauth_allowed_bearer_hosts = Vec::new();
+    for raw in pf
+        .hooks
+        .oauth_allowed_bearer_hosts
+        .iter()
+        .chain(pf.oauth_allowed_bearer_hosts.iter())
+    {
+        let clean = raw.trim().to_ascii_lowercase();
+        if crate::is_valid_allowed_bearer_host_pattern(&clean)
+            && !oauth_allowed_bearer_hosts.contains(&clean)
+        {
+            oauth_allowed_bearer_hosts.push(clean);
+        }
+    }
+
     ActivePolicy {
         denied_path_patterns,
         denied_content_indicators,
@@ -257,6 +290,8 @@ pub fn compile_policy(pf: &PolicyFile) -> ActivePolicy {
         blocked_stop_phrases,
         wal_dir: non_empty(&pf.hooks.wal_dir).map(|s| expand_tilde_prefix(&s)),
         emit_metadata_map: pf.hooks.emit_metadata_map || pf.emit_metadata_map.unwrap_or(false),
+        oauth_allowed_bearer_hosts,
+        swarm_user_approved_escape: pf.hooks.swarm_user_approved_escape,
     }
 }
 
@@ -362,6 +397,23 @@ pub fn validate_policy_file(path: &Path) -> (i32, Value) {
                     "ok": false,
                     "path": path_str,
                     "error": format!("telemetry_rotate_mb={mb} out of valid range 1..=1024")
+                }),
+            );
+        }
+    }
+    for raw in pf
+        .hooks
+        .oauth_allowed_bearer_hosts
+        .iter()
+        .chain(pf.oauth_allowed_bearer_hosts.iter())
+    {
+        if !crate::is_valid_allowed_bearer_host_pattern(raw) {
+            return (
+                2,
+                json!({
+                    "ok": false,
+                    "path": path_str,
+                    "error": format!("invalid oauth_allowed_bearer_hosts entry '{raw}'")
                 }),
             );
         }

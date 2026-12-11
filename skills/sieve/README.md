@@ -12,7 +12,7 @@ Over `30,274` tool outputs in our local audit exceeded `8 KB`. `ap sieve` compre
 
 ```bash
 ap sieve run -- cargo test
-curl -s https://api.example.com/events.jsonl | ap sieve pipe --label events
+git log --stat -n 50 | ap sieve pipe --label git-history
 ap sieve search "upstream_gateway_timeout"
 ap sieve peek <id> --lines 120:160
 ap sieve peek <id> --grep "AssertionError|panicked at" -C 5

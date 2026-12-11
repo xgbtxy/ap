@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
 
 function findInPath(binName) {
   const rawPath = process.env.PATH || "";
@@ -21,7 +20,93 @@ function findInPath(binName) {
   return null;
 }
 
+function readStdin(firstByteMs = 600, idleMs = 400, maxWaitMs = 2000) {
+  if (process.stdin.isTTY) {
+    return Promise.resolve("");
+  }
+  return new Promise((resolve) => {
+    let data = "";
+    let settled = false;
+    let idleTimer = null;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(firstByteTimer);
+      clearTimeout(maxTimer);
+      if (idleTimer) clearTimeout(idleTimer);
+      process.stdin.off("data", onData);
+      process.stdin.off("end", done);
+      process.stdin.off("error", done);
+      try {
+        process.stdin.pause();
+        process.stdin.unref?.();
+      } catch {}
+      resolve(data);
+    };
+    const onData = (chunk) => {
+      data += chunk;
+      clearTimeout(firstByteTimer);
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(done, idleMs);
+      idleTimer.unref();
+    };
+    const firstByteTimer = setTimeout(() => {
+      if (data.length === 0) done();
+    }, firstByteMs);
+    firstByteTimer.unref();
+    const maxTimer = setTimeout(done, maxWaitMs);
+    maxTimer.unref();
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("data", onData);
+    process.stdin.on("end", done);
+    process.stdin.on("error", done);
+  });
+}
+
+function nonEmpty(val) {
+  return typeof val === "string" && val.trim().length > 0 ? val.trim() : "";
+}
+
+function isSubagentPayload(input, env = process.env) {
+  if (nonEmpty(env.ANTIGRAVITY_PARENT_CONVERSATION_ID)) return true;
+  if (/^(?:1|true)$/i.test(nonEmpty(env.ANTIGRAVITY_SUBAGENT))) return true;
+  if (/^(?:1|true)$/i.test(nonEmpty(env.ANTIGRAVITY_SWARM_WORKER))) return true;
+  if (!input || typeof input !== "object") return false;
+  if (input.subagent === true || input.isSubagent === true || input.is_subagent === true) {
+    return true;
+  }
+  if (nonEmpty(input.parentConversationId) || nonEmpty(input.parent_conversation_id)) {
+    return true;
+  }
+  const rootId = nonEmpty(input.rootConversationId) || nonEmpty(input.root_conversation_id);
+  const convId = nonEmpty(input.conversationId) || nonEmpty(input.conversation_id);
+  return Boolean(rootId && convId && rootId !== convId);
+}
+
+function sanitizeGitBranchName(rawHead) {
+  const head = String(rawHead || "").trim();
+  if (head.startsWith("ref: refs/heads/")) {
+    const branch = head.slice("ref: refs/heads/".length).trim();
+    if (
+      /^[A-Za-z0-9._/-]{1,64}$/.test(branch) &&
+      !branch.includes("..") &&
+      !branch.startsWith("/") &&
+      !branch.endsWith("/")
+    ) {
+      return branch;
+    }
+    return null;
+  }
+  if (/^[0-9a-fA-F]{7,64}$/.test(head)) {
+    return head.slice(0, 8).toLowerCase();
+  }
+  return null;
+}
+
 function readGitBranchFast(cwd) {
+  if (typeof cwd !== "string" || !cwd || cwd.includes("\0")) {
+    return null;
+  }
   let cur = cwd;
   for (let i = 0; i < 6; i++) {
     const gitPath = path.join(cur, ".git");
@@ -33,11 +118,13 @@ function readGitBranchFast(cwd) {
             cur,
             fs.readFileSync(gitPath, "utf8").replace(/^gitdir:\s*/i, "").trim()
           );
-      const head = fs.readFileSync(path.join(gitDir, "HEAD"), "utf8").trim();
-      if (head.startsWith("ref: ")) {
-        return head.slice(5).replace(/^refs\/heads\//, "");
+      const headPath = path.join(gitDir, "HEAD");
+      const headStat = fs.statSync(headPath);
+      if (!headStat.isFile() || headStat.size > 1024) {
+        return null;
       }
-      return head.slice(0, 8);
+      const head = fs.readFileSync(headPath, "utf8");
+      return sanitizeGitBranchName(head);
     } catch {
       const parent = path.dirname(cur);
       if (parent === cur) break;
@@ -47,25 +134,10 @@ function readGitBranchFast(cwd) {
   return null;
 }
 
-function readDirtyCount(cwd) {
-  try {
-    const out = execFileSync("git", ["-C", cwd, "status", "--porcelain=v1"], {
-      encoding: "utf8",
-      timeout: 1200,
-      windowsHide: true,
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    if (!out) return 0;
-    return out.split(/\r?\n/).filter((line) => line.length > 0).length;
-  } catch {
-    return null;
-  }
-}
-
-function main() {
+async function main() {
   let input = {};
   try {
-    const raw = fs.readFileSync(0, "utf8").trim();
+    const raw = (await readStdin()).trim();
     if (raw) input = JSON.parse(raw);
   } catch {
     // fail-open on unreadable stdin
@@ -77,15 +149,22 @@ function main() {
     process.cwd();
 
   const apAvailable = Boolean(findInPath("ap"));
-  const branch = readGitBranchFast(cwd);
-  const dirty = branch ? readDirtyCount(cwd) : null;
+  const stableOnly =
+    /^(?:1|true)$/i.test(nonEmpty(process.env.AP_STABLE_PREFIX_ONLY)) ||
+    /^(?:1|true)$/i.test(nonEmpty(process.env.AGY_DART_STABLE_PREFIX_ONLY)) ||
+    isSubagentPayload(input, process.env);
 
-  const parts = [`[ap] cli:${apAvailable ? "ready" : "missing"}`];
-  if (branch) {
-    const dirtyLabel = dirty === null ? "?" : String(dirty);
-    parts.push(`git:${branch} (dirty:${dirtyLabel})`);
+  // Deterministic static prefix first; zero volatile counters or timestamps.
+  const parts = [
+    `[ap] cli:${apAvailable ? "ready" : "missing"}`,
+    "use: ap orient | ap search | ap read --symbol | ap splice --hashline | ap sieve run --",
+  ];
+  if (!stableOnly) {
+    const branch = readGitBranchFast(cwd);
+    if (branch) {
+      parts.push(`git:${branch}`);
+    }
   }
-  parts.push("use: ap orient | ap search | ap read --symbol | ap splice --hashline | ap sieve run --");
 
   const payload = {
     injectSteps: [
@@ -99,8 +178,6 @@ function main() {
   process.stdout.write(JSON.stringify(payload) + "\n");
 }
 
-try {
-  main();
-} catch {
+main().catch(() => {
   process.stdout.write("{}\n");
-}
+});

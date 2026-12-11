@@ -46,8 +46,7 @@ Add `ap` to your Cline MCP configuration file (`cline_mcp_settings.json`):
     "ap": {
       "command": "ap",
       "args": ["mcp"],
-      "disabled": false,
-      "autoApprove": []
+      "disabled": false
     }
   }
 }
@@ -67,8 +66,7 @@ Add `ap` to your Cline MCP configuration file (`cline_mcp_settings.json`):
         "${workspaceFolder}:/workspace:ro",
         "ghcr.io/xgbtxy/ap:latest"
       ],
-      "disabled": false,
-      "autoApprove": []
+      "disabled": false
     }
   }
 }

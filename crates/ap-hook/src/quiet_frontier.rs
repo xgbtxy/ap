@@ -2,6 +2,7 @@
 //! for sub-millisecond transcript scanning.
 
 use crate::diagnostics::is_factual_diagnostic_advisory;
+use crate::pre_invocation_debounce::is_security_critical_advisory;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MeterSnapshot {
@@ -108,12 +109,7 @@ pub fn fold_frontier_advisories(
     let mut folded_any = false;
     for msg in advisories {
         let lo = msg.to_ascii_lowercase();
-        let safety_critical = lo.contains("camel")
-            || lo.contains("prompt-injection")
-            || lo.contains("trojan")
-            || lo.contains("hard-denied")
-            || lo.contains("airgap")
-            || lo.contains("privacy");
+        let safety_critical = lo.contains("camel") || is_security_critical_advisory(msg);
         if safety_critical || is_factual_diagnostic_advisory(msg) {
             out.push(msg.clone());
         } else {

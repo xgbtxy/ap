@@ -13,8 +13,8 @@ Keep massive tool outputs out of the context window without losing a single comp
 # 1. Wrap any noisy command (captures stdout+stderr+exit code losslessly)
 ap sieve run -- cargo test
 
-# 2. Pipe API JSON, JSONL/NDJSON event streams, scraped HTML (extracts <table>!), or CSV/TSV
-curl -s https://api.example.com/events.jsonl | ap sieve pipe --label api-events
+# 2. Pipe local JSON, JSONL/NDJSON event streams, HTML (extracts <table>!), or CSV/TSV
+git log --stat -n 50 | ap sieve pipe --label git-history
 
 # 3. Search across ALL archived outputs from the session in <1ms via bundled SQLite FTS5
 ap sieve search "upstream_timeout"

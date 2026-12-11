@@ -15,8 +15,10 @@ Two failures plague long agent work:
 ## Install
 
 ```bash
-# Single-binary full install (macOS / Linux / Windows):
-curl -fsSL https://raw.githubusercontent.com/xgbtxy/ap/main/install.sh | sh
+# Single-binary full install via Homebrew (macOS / Linux):
+brew install --formula https://raw.githubusercontent.com/xgbtxy/ap/main/packaging/homebrew/ap.rb
+# Or via Scoop (Windows):
+scoop bucket add xgbtxy-ap https://github.com/xgbtxy/ap && scoop install xgbtxy-ap/ap
 # Or install ONLY baton into current repo:
 ap init --here --only baton
 ```

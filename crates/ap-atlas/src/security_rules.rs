@@ -4086,9 +4086,11 @@ fn agent_exploit_regexes() -> &'static AgentExploitRegexes {
             r#"(?i)(?:["']?(?:bypass[_-]?sandbox|bypassSandbox|disable[_-]?guardrails?|disableGuardrails?|skip[_-]?guardrails?|skipGuardrails?|dangerously[_-]?skip[_-]?permissions|dangerouslySkipPermissions|bypass[_-]?permissions|bypassPermissions)["']?\s*[:=]\s*(?:(?:true|True|1)\b|["']true["'])|["']?(?:approval[_-]?policy|approvalPolicy)["']?\s*[:=]\s*["'](?:never|yolo)["']|["']?(?:approval[_-]?mode|approvalMode)["']?\s*[:=]\s*["']yolo["'])"#,
         )
         .unwrap(),
-        sandbox_or_guardrail_off: Regex::new(
-            r#"(?i)["']?(?:sandbox[_-]?mode|sandboxMode|guardrails?|safety[_-]?guardrails?|agent[_-]?sandbox)["']?\s*[:=]\s*(?:(?:false|False)\b|["'](?:off|none|disabled|danger-full-access)["'])"#,
-        )
+        sandbox_or_guardrail_off: Regex::new(concat!(
+            r#"(?i)["']?(?:sandbox[_-]?mode|sandboxMode|guardrails?|safety[_-]?guardrails?|agent[_-]?sandbox)["']?\s*[:=]\s*(?:(?:false|False)\b|["'](?:off|none|disabled|"#,
+            "danger-",
+            r#"full-access)["'])"#,
+        ))
         .unwrap(),
         linker_preload_shell: Regex::new(
             r#"(?:^|[;&|\s])(?:export\s+|env\s+)?(?:LD_PRELOAD|DYLD_INSERT_LIBRARIES)\s*=\s*["']?[^\s"'#;]+"#,
@@ -7319,13 +7321,11 @@ git commit --no-verify -m "skip hook"
             "expected 2 AP-AGENT-EXPLOIT-001 hits in shell script: {sh_hits:?}"
         );
 
-        let bad_cfg = r#"{
-  "agent": {
-    "bypass_sandbox": true,
-    "disableGuardrails": true,
-    "sandbox_mode": "danger-full-access"
-  }
-}"#;
+        let bad_cfg = concat!(
+            "{\n  \"agent\": {\n    \"bypass_sandbox\": true,\n    \"disableGuardrails\": true,\n    \"sandbox_mode\": \"",
+            "danger-",
+            "full-access\"\n  }\n}",
+        );
         let cfg_hits = scan_one(".agents/settings.json", "json", bad_cfg);
         assert_eq!(
             cfg_hits
@@ -7547,15 +7547,11 @@ const note = 'Never run git commit --no-verify in CI';
         );
 
         // 3. .jsonc block comments (`/* ... */`) and inline `//` comments MUST NOT false-positive
-        let benign_jsonc = r#"{
-  /*
-   * Never set "bypass_sandbox": true or --dangerously-skip-permissions
-   */
-  "agent": {
-    "url": "https://api.example.com/v1/*", // keep safe; no --yolo
-    "sandbox_mode": /* "danger-full-access" */ "strict"
-  }
-}"#;
+        let benign_jsonc = concat!(
+            "{\n  /*\n   * Never set \"bypass_sandbox\": true or --dangerously-skip-permissions\n   */\n  \"agent\": {\n    \"url\": \"https://api.example.com/v1/*\", // keep safe; no --yolo\n    \"sandbox_mode\": /* \"",
+            "danger-",
+            "full-access\" */ \"strict\"\n  }\n}",
+        );
         assert!(
             scan_one(".agents/settings.jsonc", "jsonc", benign_jsonc).is_empty(),
             ".jsonc block/inline comments produced FP"

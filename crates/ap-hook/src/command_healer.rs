@@ -615,6 +615,93 @@ pub fn heal_command(cmd: &str) -> Option<(&'static str, String)> {
     None
 }
 
+fn decode_base64_bytes(b64: &str) -> Option<Vec<u8>> {
+    let clean: Vec<u8> = b64.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.is_empty() {
+        return None;
+    }
+    let val = |b: u8| -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(clean.len() * 3 / 4);
+    let mut i = 0usize;
+    while i < clean.len() {
+        let b0 = clean[i];
+        let b1 = *clean.get(i + 1)?;
+        if b0 == b'=' || b1 == b'=' {
+            break;
+        }
+        let v0 = val(b0)?;
+        let v1 = val(b1)?;
+        let b2 = clean.get(i + 2).copied().unwrap_or(b'=');
+        let b3 = clean.get(i + 3).copied().unwrap_or(b'=');
+        if b2 == b'=' {
+            out.push(((v0 << 2) | (v1 >> 4)) as u8);
+            break;
+        }
+        let v2 = val(b2)?;
+        if b3 == b'=' {
+            let n = (v0 << 18) | (v1 << 12) | (v2 << 6);
+            out.push((n >> 16) as u8);
+            out.push(((n >> 8) & 0xFF) as u8);
+            break;
+        }
+        let v3 = val(b3)?;
+        let n = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+        out.push((n >> 16) as u8);
+        out.push(((n >> 8) & 0xFF) as u8);
+        out.push((n & 0xFF) as u8);
+        i += 4;
+    }
+    Some(out)
+}
+
+/// Decode a PowerShell `-EncodedCommand` UTF-16LE base64 payload.
+pub fn decode_pwsh_encoded_command(b64: &str) -> Option<String> {
+    let raw = decode_base64_bytes(b64.trim_matches(|c| matches!(c, '"' | '\'')))?;
+    if raw.len() >= 2 && raw.len() % 2 == 0 {
+        let units: Vec<u16> = raw
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let s = String::from_utf16_lossy(&units);
+        if !s.trim().is_empty() {
+            return Some(s);
+        }
+    }
+    None
+}
+
+/// True for PowerShell `-EncodedCommand` and its accepted prefix abbreviations (`-e`, `-ec`, `-en*`).
+pub fn is_pwsh_encoded_flag(tok: &str) -> bool {
+    let lo = tok.to_ascii_lowercase();
+    lo == "-e" || lo == "-ec" || (lo.starts_with("-en") && "-encodedcommand".starts_with(&lo))
+}
+
+/// Extract and decode all PowerShell `-EncodedCommand` payloads found in a command string.
+pub fn extract_pwsh_encoded_commands(cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let toks: Vec<&str> = cmd.split_whitespace().collect();
+    for i in 0..toks.len() {
+        let t = toks[i].trim_matches(|c| matches!(c, '"' | '\'' | ';' | '(' | ')'));
+        if is_pwsh_encoded_flag(t) {
+            if let Some(next) = toks.get(i + 1) {
+                if let Some(decoded) = decode_pwsh_encoded_command(next) {
+                    out.push(decoded);
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
