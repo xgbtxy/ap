@@ -1,5 +1,5 @@
 name: "ap Security Scanner"
-description: "Zero-token deterministic static security, Post-Quantum CBOM, SOC2/CNSA2.0 & EU CRA compliance scanner (28 CWE/MCP/Agent-Exploit/Counter-BLA Poison rules + Guard-Regression + CycloneDX 1.6 + SARIF 2.1.0) powered by ap."
+description: "Zero-token PQC CBOM, EU CRA & 28-rule CWE/MCP/Agent security scanner (SARIF 2.1.0, CycloneDX 1.6, Guard-Regression)."
 author: "xgbtxy"
 branding:
   icon: "shield"
