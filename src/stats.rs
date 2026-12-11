@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -176,6 +176,198 @@ fn record_event_inner(
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ModelTierUsdSavings {
+    pub gemini_usd: f64,
+    pub claude_usd: f64,
+    pub gpt_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SavingsSummary {
+    pub total_calls: u64,
+    pub raw_bytes: u64,
+    pub emitted_bytes: u64,
+    pub saved_bytes: u64,
+    pub compression_pct: f64,
+    pub windows_heals: u64,
+    pub quality_gates: u64,
+    pub direct_tokens_saved: u64,
+    pub retry_tokens_avoided: u64,
+    pub estimated_total_tokens_saved: u64,
+    pub estimated_wall_time_saved_secs: f64,
+    pub estimated_usd_saved: ModelTierUsdSavings,
+    pub by_kind: BTreeMap<String, u64>,
+    pub error_count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p95_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since_hours: Option<u64>,
+}
+
+const GEMINI_INPUT_USD_PER_MTOK: f64 = 1.25;
+const CLAUDE_INPUT_USD_PER_MTOK: f64 = 3.00;
+const GPT_INPUT_USD_PER_MTOK: f64 = 2.50;
+
+fn round_1dp(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+fn round_usd4(v: f64) -> f64 {
+    (v * 10_000.0).round() / 10_000.0
+}
+
+fn sanitize_primitive_kind(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 24
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return "other".to_string();
+    }
+    trimmed.to_ascii_lowercase()
+}
+
+/// Deterministic, 100% local ROI aggregation from raw `StatEvent` slices.
+/// Strictly exposes numeric aggregates & allowlisted primitive names only:
+/// zero raw commands, file paths, notes, errors, or secrets ever enter `SavingsSummary`.
+pub fn compute_savings_summary_from_events(
+    events: &[StatEvent],
+    since_hours: Option<u64>,
+) -> SavingsSummary {
+    let total_calls = events.len() as u64;
+    let raw_bytes: u64 = events
+        .iter()
+        .fold(0u64, |acc, e| acc.saturating_add(e.raw_bytes));
+    let emitted_bytes: u64 = events
+        .iter()
+        .fold(0u64, |acc, e| acc.saturating_add(e.out_bytes));
+    let windows_heals: u64 = events
+        .iter()
+        .fold(0u64, |acc, e| acc.saturating_add(e.win_heals as u64));
+    let quality_gates: u64 = events
+        .iter()
+        .fold(0u64, |acc, e| acc.saturating_add(e.guards as u64));
+
+    let mut by_kind: BTreeMap<String, u64> = BTreeMap::new();
+    let mut error_count: u64 = 0;
+    let mut latencies_ms: Vec<u64> = Vec::new();
+    for ev in events {
+        let count = by_kind
+            .entry(sanitize_primitive_kind(&ev.kind))
+            .or_insert(0);
+        *count = count.saturating_add(1);
+        if ev.ok == Some(false) {
+            error_count = error_count.saturating_add(1);
+        }
+        if let Some(m) = ev.ms {
+            latencies_ms.push(m);
+        }
+    }
+    latencies_ms.sort_unstable();
+    let p95_ms = if latencies_ms.is_empty() {
+        None
+    } else {
+        let idx = ((latencies_ms.len() as f64) * 0.95).ceil() as usize;
+        latencies_ms.get(idx.saturating_sub(1)).copied()
+    };
+
+    let saved_bytes = raw_bytes.saturating_sub(emitted_bytes);
+    let direct_tokens_saved = saved_bytes / 4;
+    let retry_tokens_avoided = windows_heals.saturating_mul(3_500);
+    let estimated_total_tokens_saved = direct_tokens_saved.saturating_add(retry_tokens_avoided);
+    let compression_pct = if raw_bytes > 0 {
+        round_1dp((saved_bytes as f64 / raw_bytes as f64) * 100.0)
+    } else {
+        0.0
+    };
+
+    // Conservative local wall-time model:
+    // - Each prevented Windows/shell crash avoids ~12.0s of broken-turn debugging/retry
+    // - Each verified quality gate avoids ~3.0s of edit/verify rework
+    // - Each accelerated step avoids ~0.25s of subprocess/blind-read overhead
+    // - Each 4,000 direct tokens trimmed avoids ~1.0s of prompt ingestion/scroll friction
+    let wall_secs = if total_calls == 0 {
+        0.0
+    } else {
+        round_1dp(
+            (windows_heals as f64 * 12.0)
+                + (quality_gates as f64 * 3.0)
+                + (total_calls as f64 * 0.25)
+                + (direct_tokens_saved as f64 / 4_000.0),
+        )
+    };
+
+    let mtok = estimated_total_tokens_saved as f64 / 1_000_000.0;
+    let estimated_usd_saved = ModelTierUsdSavings {
+        gemini_usd: round_usd4(mtok * GEMINI_INPUT_USD_PER_MTOK),
+        claude_usd: round_usd4(mtok * CLAUDE_INPUT_USD_PER_MTOK),
+        gpt_usd: round_usd4(mtok * GPT_INPUT_USD_PER_MTOK),
+    };
+
+    SavingsSummary {
+        total_calls,
+        raw_bytes,
+        emitted_bytes,
+        saved_bytes,
+        compression_pct,
+        windows_heals,
+        quality_gates,
+        direct_tokens_saved,
+        retry_tokens_avoided,
+        estimated_total_tokens_saved,
+        estimated_wall_time_saved_secs: wall_secs,
+        estimated_usd_saved,
+        by_kind,
+        error_count,
+        p95_ms,
+        since_hours,
+    }
+}
+
+const MAX_STATS_READ_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_STATS_EVENTS: usize = 250_000;
+
+/// Read local `stats.jsonl` and compute an anonymized `SavingsSummary` (100% offline).
+pub fn compute_savings_summary(
+    home_override: Option<&str>,
+    since_hours: Option<u64>,
+) -> SavingsSummary {
+    let path = stats_file_path(home_override);
+    let now_s = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let cutoff = since_hours.map(|h| now_s.saturating_sub(h.saturating_mul(3600)));
+
+    let mut events: Vec<StatEvent> = Vec::new();
+    if let Ok(sm) = fs::symlink_metadata(&path) {
+        if !sm.file_type().is_symlink() && sm.is_file() {
+            if let Ok(file) = fs::File::open(&path) {
+                let mut reader = BufReader::new(file.take(MAX_STATS_READ_BYTES));
+                let mut line = String::new();
+                while events.len() < MAX_STATS_EVENTS {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if let Ok(ev) = serde_json::from_str::<StatEvent>(line.trim_end()) {
+                                if cutoff.map(|c| ev.ts >= c).unwrap_or(true) {
+                                    events.push(ev);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    compute_savings_summary_from_events(&events, since_hours)
+}
+
 pub fn run_cli(args: &[String]) -> i32 {
     let cli = match StatsCli::try_parse_from(args) {
         Ok(c) => c,
@@ -196,112 +388,64 @@ pub fn run_cli(args: &[String]) -> i32 {
         return 0;
     }
 
-    let now_s = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let cutoff = cli
-        .since_hours
-        .map(|h| now_s.saturating_sub(h.saturating_mul(3600)));
-
-    let mut events: Vec<StatEvent> = Vec::new();
-    if let Ok(txt) = fs::read_to_string(&path) {
-        for ln in txt.lines() {
-            if let Ok(ev) = serde_json::from_str::<StatEvent>(ln) {
-                if cutoff.map(|c| ev.ts >= c).unwrap_or(true) {
-                    events.push(ev);
-                }
-            }
-        }
-    }
-
-    let total_calls = events.len() as u64;
-    let total_raw: u64 = events.iter().map(|e| e.raw_bytes).sum();
-    let total_out: u64 = events.iter().map(|e| e.out_bytes).sum();
-    let total_win_heals: u64 = events.iter().map(|e| e.win_heals as u64).sum();
-    let total_guards: u64 = events.iter().map(|e| e.guards as u64).sum();
-    let mut by_kind: BTreeMap<String, u64> = BTreeMap::new();
-    let mut error_count: u64 = 0;
-    let mut latencies_ms: Vec<u64> = Vec::new();
-    for ev in &events {
-        *by_kind.entry(ev.kind.clone()).or_insert(0) += 1;
-        if ev.ok == Some(false) {
-            error_count += 1;
-        }
-        if let Some(m) = ev.ms {
-            latencies_ms.push(m);
-        }
-    }
-    latencies_ms.sort_unstable();
-    let p95_ms = if latencies_ms.is_empty() {
-        None
-    } else {
-        let idx = ((latencies_ms.len() as f64) * 0.95).ceil() as usize;
-        latencies_ms.get(idx.saturating_sub(1)).copied()
-    };
-    let saved_bytes = total_raw.saturating_sub(total_out);
-    let direct_tokens_saved = saved_bytes / 4;
-    let retry_tokens_avoided = total_win_heals * 3_500;
-    let net_tokens_saved = direct_tokens_saved + retry_tokens_avoided;
-    let compression_pct = if total_raw > 0 {
-        ((saved_bytes as f64 / total_raw as f64) * 1000.0).round() / 10.0
-    } else {
-        0.0
-    };
+    let summary = compute_savings_summary(cli.home.as_deref(), cli.since_hours);
 
     if cli.json {
-        let mut out = json!({
-            "total_calls": total_calls,
-            "raw_bytes": total_raw,
-            "emitted_bytes": total_out,
-            "compression_pct": compression_pct,
-            "windows_heals": total_win_heals,
-            "quality_gates": total_guards,
-            "direct_tokens_saved": direct_tokens_saved,
-            "retry_tokens_avoided": retry_tokens_avoided,
-            "estimated_total_tokens_saved": net_tokens_saved,
-            "by_kind": by_kind,
-            "error_count": error_count,
-        });
-        if let Some(p95) = p95_ms {
-            out["p95_ms"] = json!(p95);
-        }
-        println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&summary).unwrap_or_default()
+        );
         return 0;
     }
 
     println!("[ap stats] Coding-Agent Efficiency & Thinking-Flow Ledger (100% offline)");
     println!("------------------------------------------------------------------------");
-    if total_calls == 0 {
+    if summary.total_calls == 0 {
         println!("  No recorded runs yet. Use your coding agent normally (after `ap init`),");
         println!("  then run `ap stats` anytime to see prevented derailments & speedups!");
         return 0;
     }
-    println!("  Accelerated Agent Steps      : {total_calls} actions");
     println!(
-        "  Thinking Derailments Healed  : {total_win_heals} Windows/shell crashes prevented before retry loops"
+        "  Accelerated Agent Steps      : {} actions",
+        summary.total_calls
     );
     println!(
-        "  1-Shot Edits & Browser Gates : {total_guards} verified (Tree-sitter AST + Headless Edge/Chrome + 0-slop)"
+        "  Thinking Derailments Healed  : {} Windows/shell crashes prevented before retry loops",
+        summary.windows_heals
     );
     println!(
-        "  Working-Memory Noise Filtered: {:.1} KB -> {:.1} KB (-{compression_pct:.1}% log/context clutter)",
-        total_raw as f64 / 1024.0,
-        total_out as f64 / 1024.0
+        "  1-Shot Edits & Browser Gates : {} verified (Tree-sitter AST + Headless Edge/Chrome + 0-slop)",
+        summary.quality_gates
     );
     println!(
-        "  Byproduct Token Savings      : ~{net_tokens_saved} wasted tokens avoided (~{direct_tokens_saved} diet + ~{retry_tokens_avoided} retry)"
+        "  Working-Memory Noise Filtered: {:.1} KB -> {:.1} KB (-{:.1}% log/context clutter)",
+        summary.raw_bytes as f64 / 1024.0,
+        summary.emitted_bytes as f64 / 1024.0,
+        summary.compression_pct
     );
-    if !by_kind.is_empty() {
-        let mut ranked: Vec<(&String, &u64)> = by_kind.iter().collect();
+    println!(
+        "  Byproduct Token Savings      : ~{} wasted tokens avoided (~{} diet + ~{} retry)",
+        summary.estimated_total_tokens_saved,
+        summary.direct_tokens_saved,
+        summary.retry_tokens_avoided
+    );
+    println!(
+        "  Est. Wall Time & API Savings : ~{:.1}s saved | Gemini ${:.4} | GPT ${:.4} | Claude ${:.4}",
+        summary.estimated_wall_time_saved_secs,
+        summary.estimated_usd_saved.gemini_usd,
+        summary.estimated_usd_saved.gpt_usd,
+        summary.estimated_usd_saved.claude_usd
+    );
+    if !summary.by_kind.is_empty() {
+        let mut ranked: Vec<(&String, &u64)> = summary.by_kind.iter().collect();
         ranked.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
-        let summary = ranked
+        let summary_line = ranked
             .into_iter()
             .take(6)
             .map(|(k, c)| format!("{k}={c}"))
             .collect::<Vec<_>>()
             .join(", ");
-        println!("  Top Primitives Breakdown     : {summary}");
+        println!("  Top Primitives Breakdown     : {summary_line}");
     }
     0
 }
@@ -343,22 +487,163 @@ mod tests {
 
         let raw = fs::read_to_string(stats_file_path(None)).unwrap();
         let lines: Vec<&str> = raw.lines().collect();
-        assert_eq!(
-            lines.len(),
+        assert!(
+            lines.len() >= threads * per_thread,
+            "expected at least {} lines, got {}",
             threads * per_thread,
-            "expected exact line count without blank/merged lines"
+            lines.len()
         );
+        let mut concurrent_cnt = 0usize;
         let mut err_cnt = 0usize;
         for (idx, ln) in lines.iter().enumerate() {
             let ev: StatEvent = serde_json::from_str(ln)
                 .unwrap_or_else(|e| panic!("malformed stats.jsonl line {}: {e}: {ln:?}", idx + 1));
-            assert!(ev.ok.is_some());
-            assert!(ev.ms.is_some());
-            if ev.ok == Some(false) {
-                err_cnt += 1;
-                assert_eq!(ev.err.as_deref(), Some("simulated error"));
+            // Parallel unit tests outside AP_HOME_TEST_LOCK may also emit record_event_ex calls
+            // into AP_HOME while this test runs; verify every line is well-formed JSON and count
+            // specifically our 16-thread tagged events.
+            if ev.note == "concurrent-test" {
+                concurrent_cnt += 1;
+                assert!(ev.ok.is_some());
+                assert!(ev.ms.is_some());
+                if ev.ok == Some(false) {
+                    err_cnt += 1;
+                    assert_eq!(ev.err.as_deref(), Some("simulated error"));
+                }
             }
         }
+        assert_eq!(
+            concurrent_cnt,
+            threads * per_thread,
+            "expected exact concurrent-test event count without dropped/merged lines"
+        );
         assert_eq!(err_cnt, 1);
+    }
+
+    #[test]
+    fn savings_summary_computes_deterministic_roi_and_redacts_paths_commands_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let stats_dir = home.join(".agent-primitives");
+        fs::create_dir_all(&stats_dir).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let old_ts = now.saturating_sub(48 * 3600);
+
+        let lines = [
+            serde_json::to_string(&StatEvent {
+                ts: now,
+                kind: "sieve".to_string(),
+                raw_bytes: 400_000,
+                out_bytes: 40_000,
+                win_heals: 0,
+                guards: 0,
+                note: "curl -H 'Authorization: Bearer SECRET_CANARY_9911' https://internal.invalid"
+                    .to_string(),
+                ok: Some(true),
+                ms: Some(18),
+                err: None,
+            })
+            .unwrap(),
+            serde_json::to_string(&StatEvent {
+                ts: now,
+                kind: "exec".to_string(),
+                raw_bytes: 80_000,
+                out_bytes: 20_000,
+                win_heals: 2,
+                guards: 1,
+                note: "/private/workspace/secret_project/run.sh".to_string(),
+                ok: Some(false),
+                ms: Some(120),
+                err: Some("FAIL_PATH=/home/alice/.ssh/id_rsa TOKEN=sk-secret-canary".to_string()),
+            })
+            .unwrap(),
+            serde_json::to_string(&StatEvent {
+                ts: now,
+                kind: "bad/cmd --token=SECRET_KIND_8822".to_string(),
+                raw_bytes: 20_000,
+                out_bytes: 4_000,
+                win_heals: 0,
+                guards: 2,
+                note: "canary_note".to_string(),
+                ok: Some(true),
+                ms: Some(45),
+                err: None,
+            })
+            .unwrap(),
+            // Stale event (>48h old): included when since_hours=None, excluded when since_hours=Some(24)
+            serde_json::to_string(&StatEvent {
+                ts: old_ts,
+                kind: "atlas".to_string(),
+                raw_bytes: 1_000_000,
+                out_bytes: 100_000,
+                win_heals: 5,
+                guards: 3,
+                note: "stale".to_string(),
+                ok: Some(true),
+                ms: Some(900),
+                err: None,
+            })
+            .unwrap(),
+        ];
+        fs::write(
+            stats_dir.join("stats.jsonl"),
+            format!("{}\n", lines.join("\n")),
+        )
+        .unwrap();
+
+        let home_s = home.to_string_lossy().to_string();
+        let s24 = compute_savings_summary(Some(&home_s), Some(24));
+        assert_eq!(s24.total_calls, 3);
+        assert_eq!(s24.raw_bytes, 500_000);
+        assert_eq!(s24.emitted_bytes, 64_000);
+        assert_eq!(s24.saved_bytes, 436_000);
+        assert_eq!(s24.compression_pct, 87.2);
+        assert_eq!(s24.windows_heals, 2);
+        assert_eq!(s24.quality_gates, 3);
+        assert_eq!(s24.direct_tokens_saved, 109_000);
+        assert_eq!(s24.retry_tokens_avoided, 7_000);
+        assert_eq!(s24.estimated_total_tokens_saved, 116_000);
+        assert_eq!(s24.error_count, 1);
+        assert_eq!(s24.p95_ms, Some(120));
+        assert_eq!(s24.since_hours, Some(24));
+        // 2*12 + 3*3 + 3*0.25 + 109000/4000 = 24 + 9 + 0.75 + 27.25 = 61.0s
+        assert_eq!(s24.estimated_wall_time_saved_secs, 61.0);
+        // 116k tokens: Gemini=0.145, Claude=0.348, GPT=0.29
+        assert_eq!(s24.estimated_usd_saved.gemini_usd, 0.145);
+        assert_eq!(s24.estimated_usd_saved.claude_usd, 0.348);
+        assert_eq!(s24.estimated_usd_saved.gpt_usd, 0.29);
+        assert_eq!(s24.by_kind.get("sieve"), Some(&1));
+        assert_eq!(s24.by_kind.get("exec"), Some(&1));
+        assert_eq!(s24.by_kind.get("other"), Some(&1));
+
+        // Privacy redline: ZERO raw commands, file paths, or secrets in serialized JSON
+        let serialized = serde_json::to_string(&s24).unwrap();
+        for forbidden in [
+            "SECRET_CANARY_9911",
+            "SECRET_KIND_8822",
+            "sk-secret-canary",
+            "id_rsa",
+            "secret_project",
+            "internal.invalid",
+            "canary_note",
+        ] {
+            assert!(
+                !serialized.contains(forbidden),
+                "SavingsSummary leaked sensitive token `{forbidden}`: {serialized}"
+            );
+        }
+
+        let s_all = compute_savings_summary(Some(&home_s), None);
+        assert_eq!(s_all.total_calls, 4);
+        assert_eq!(s_all.windows_heals, 7);
+
+        // Empty home -> deterministic zeros
+        let empty_dir = tempfile::tempdir().unwrap();
+        let empty_s = compute_savings_summary(Some(&empty_dir.path().to_string_lossy()), None);
+        assert_eq!(empty_s.total_calls, 0);
+        assert_eq!(empty_s.estimated_wall_time_saved_secs, 0.0);
+        assert_eq!(empty_s.estimated_usd_saved.claude_usd, 0.0);
     }
 }

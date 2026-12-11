@@ -10,7 +10,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "agent-primitives"
-version = "2.115.0"
+version = "2.116.0"
 dependencies = [
  "ap-atlas",
  "ap-baton",
@@ -20,6 +20,7 @@ dependencies = [
  "ap-sieve",
  "ap-splice",
  "base64",
+ "blake3",
  "clap",
  "csv",
  "encoding_rs",
@@ -98,8 +99,9 @@ dependencies = [
 
 [[package]]
 name = "ap-atlas"
-version = "2.115.0"
+version = "2.116.0"
 dependencies = [
+ "blake3",
  "clap",
  "encoding_rs",
  "ignore",
@@ -120,7 +122,7 @@ dependencies = [
 
 [[package]]
 name = "ap-baton"
-version = "2.115.0"
+version = "2.116.0"
 dependencies = [
  "clap",
  "regex",
@@ -130,9 +132,10 @@ dependencies = [
 
 [[package]]
 name = "ap-guard"
-version = "2.115.0"
+version = "2.116.0"
 dependencies = [
  "base64",
+ "blake3",
  "clap",
  "regex",
  "serde",
@@ -142,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "ap-hook"
-version = "2.115.0"
+version = "2.116.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -152,7 +155,7 @@ dependencies = [
 
 [[package]]
 name = "ap-probe"
-version = "2.115.0"
+version = "2.116.0"
 dependencies = [
  "base64",
  "clap",
@@ -172,7 +175,7 @@ dependencies = [
 
 [[package]]
 name = "ap-recall"
-version = "2.115.0"
+version = "2.116.0"
 dependencies = [
  "clap",
  "encoding_rs",
@@ -184,7 +187,7 @@ dependencies = [
 
 [[package]]
 name = "ap-sieve"
-version = "2.115.0"
+version = "2.116.0"
 dependencies = [
  "clap",
  "csv",
@@ -197,7 +200,7 @@ dependencies = [
 
 [[package]]
 name = "ap-splice"
-version = "2.115.0"
+version = "2.116.0"
 dependencies = [
  "base64",
  "clap",
@@ -218,7 +221,13 @@ dependencies = [
 
 [[package]]
 name = "ap-winjob"
-version = "2.115.0"
+version = "2.116.0"
+
+[[package]]
+name = "arrayvec"
+version = "0.7.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "base64"
@@ -231,6 +240,19 @@ name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
+
+[[package]]
+name = "blake3"
+version = "1.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68fe79e887dd9b3d00ffb29973ff39df3d99b81e6fefbde49636989bd56264d6"
+dependencies = [
+ "arrayvec",
+ "cc",
+ "cfg-if",
+ "constant_time_eq",
+ "cpufeatures 0.3.2",
+]
 
 [[package]]
 name = "block-buffer"
@@ -345,6 +367,15 @@ name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "cpufeatures"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "792875f53bfca91efff5671af88fdc4e2522c9f2252002f23045316c3aaaba4f"
 dependencies = [
  "libc",
 ]
@@ -853,7 +884,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
 dependencies = [
  "cfg-if",
- "cpufeatures",
+ "cpufeatures 0.2.17",
  "digest",
 ]
 

@@ -8704,7 +8704,7 @@ export default function (pi: ExtensionAPI) {
 					const res = spawnSync(AP_BIN, ["sieve", "pipe", "--label", "pi-read"], {
 						input: readText,
 						encoding: "utf8",
-						timeout: 4000,
+						timeout: 10000,
 						windowsHide: true,
 						env: { ...process.env, SIEVE_HOME },
 					});
@@ -8908,7 +8908,7 @@ export default function (pi: ExtensionAPI) {
 						const res = spawnSync(AP_BIN, ["sieve", "pipe", "--label", "pi-bash"], {
 							input: rawBody,
 							encoding: "utf8",
-							timeout: 4000,
+							timeout: 10000,
 							windowsHide: true,
 							env: { ...process.env, SIEVE_HOME },
 						});

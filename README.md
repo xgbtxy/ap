@@ -1,7 +1,7 @@
 <div align="center">
   <img src="./assets/logo.svg" width="60" height="60" alt="ap logo" />
   <h1>ap</h1>
-  <p><strong>Install AI-agent superpowers in one command: 38 MCP tools that make coding &amp; desktop agents 2x faster and rock-solid on Windows &amp; macOS.</strong></p>
+  <p><strong>Install AI-agent superpowers in one command: 39 MCP tools that make coding &amp; desktop agents 2x faster and rock-solid on Windows &amp; macOS.</strong></p>
   <p>
     <a href="https://github.com/xgbtxy/ap/actions/workflows/ci.yml"><img src="https://github.com/xgbtxy/ap/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <a href="https://github.com/xgbtxy/ap/releases/latest"><img src="https://img.shields.io/github/v/release/xgbtxy/ap?color=22c55e&label=download" alt="Latest Release" /></a>
@@ -25,10 +25,10 @@ No `Python`, no `Node`, no `Playwright`, no `Docker`, and **zero new commands to
 
 **Pinned & verifiable (recommended):**
 - **Official MCP Registry:** `io.github.xgbtxy/ap` ([search](https://registry.modelcontextprotocol.io/v0/servers?search=io.github.xgbtxy/ap)) — dual distribution via five cross-platform `.mcpb` bundles (SHA-256 pinned) and the multi-arch `oci` image (`ghcr.io/xgbtxy/ap`) in `server.json`.
-- **Try & Inspect Online (Glama):** browse all 38 tools, check the quality score and test the server in the browser at [glama.ai/mcp/servers/xgbtxy/ap](https://glama.ai/mcp/servers/xgbtxy/ap) or with the [MCP Inspector](https://glama.ai/mcp/inspector).
+- **Try & Inspect Online (Glama):** browse all 39 tools, check the quality score and test the server in the browser at [glama.ai/mcp/servers/xgbtxy/ap](https://glama.ai/mcp/servers/xgbtxy/ap) or with the [MCP Inspector](https://glama.ai/mcp/inspector).
 - **Scoop (Windows native bucket):** `scoop bucket add xgbtxy-ap https://github.com/xgbtxy/ap && scoop install xgbtxy-ap/ap` *(auto-updates via `scoop update ap`)*
 - **Homebrew (macOS/Linux native tap):** `brew tap xgbtxy/ap https://github.com/xgbtxy/ap && brew install ap`
-- **Docker / GHCR MCP (`linux/amd64` + `linux/arm64`, 38 tools):** `docker run -i --rm ghcr.io/xgbtxy/ap:latest` (add `-v "$PWD:/workspace:ro"` to inspect a local repository).
+- **Docker / GHCR MCP (`linux/amd64` + `linux/arm64`, 39 tools):** `docker run -i --rm ghcr.io/xgbtxy/ap:latest` (add `-v "$PWD:/workspace:ro"` to inspect a local repository).
 - **Cargo:** `cargo install --git https://github.com/xgbtxy/ap --tag v2.110.0 --locked`
 - **Release binary + checksum:** download from [v2.110.0](https://github.com/xgbtxy/ap/releases/tag/v2.110.0), then verify against `SHA256SUMS` (`sha256sum -c SHA256SUMS --ignore-missing`, or `Get-FileHash -Algorithm SHA256` on Windows).
 - **Antigravity:** copy the self-contained [`plugin/`](./plugin/plugin.json) bundle and run `plugin/install.ps1` / `plugin/install.sh`.
@@ -46,6 +46,8 @@ curl -fsSL https://raw.githubusercontent.com/xgbtxy/ap/main/install.sh | sh
 ```
 
 > **Prefer direct download?** Grab the standalone binary (**[Windows x64 `.zip`](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-pc-windows-msvc.zip)** · **[macOS Apple Silicon](https://github.com/xgbtxy/ap/releases/latest/download/ap-aarch64-apple-darwin.tar.gz)** · **[macOS Intel](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-apple-darwin.tar.gz)** · **[Linux x64](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-unknown-linux-musl.tar.gz)** · **[Linux ARM64](https://github.com/xgbtxy/ap/releases/latest/download/ap-aarch64-unknown-linux-gnu.tar.gz)**) and run `ap init`. Remove cleanly anytime via `ap uninstall`.
+
+> **v2.116.0 RFC-v155 Primitives, BLAKE3 Tamper-Evident Audit Chain (`audit.chain.jsonl`) & Antigravity ACP Readiness (`agy acp --stdio`):** Ships 4 RFC-v155 speed/token primitives — `150ms` orphan-pipe drain (`--pipe-grace-ms` in `ap-winjob`), 0-`anyOf` **`ap_run_batch`** DAG MCP tool (**39** typed MCP tools), `<8.8KB` **`ap digest`** with 1h cache, and `127.0.0.1` **`ap ui`** local dashboard + `<1s` **`ap doctor --bench`** — paired with pure-Rust **BLAKE3 hash-chained `audit.chain.jsonl`** across **`ap guard chain-verify`**, `ap guard pack`, **`ap scan --cra-pack`** (7 deterministic files), and `ap ui`, **OAuth/`id_token` bypass guardrails**, **per-client MCP callback audit**, and **`agy acp --stdio`** Antigravity Agent Client Protocol readiness.
 
 > **v2.115.0 Counter-BLA & Indirect Prompt-Injection Guardrails (`AP-AGENT-POISON-001..003`) & One-Command `google-antigravity` Python SDK / `codex-cli` Setup:** Expands built-in 0-token deterministic rules to **28 zero-FP rules** (`14` CWE + `7` MCP + `4` Agent-Exploit + `3` Counter-BLA/IPI Poison guardrails: `AP-AGENT-POISON-001` `CWE-1007` invisible BiDi Trojan Source / Unicode Tag steganography / zero-width clusters, `AP-AGENT-POISON-002` `CWE-74` dual-signal prompt-override directives in comments/docstrings/Markdown/MCP configs, and `AP-AGENT-POISON-003` `CWE-400` `>=16 KB` repetitive decoy & `>=12 KB` single-line token-bomb comments), wired into SARIF 2.1.0, `--compliance-report` (schema v3), and `--cra-pack`; adds `ap install --target antigravity-sdk` (`google-antigravity` Python SDK `LocalAgentConfig` stdio snippet) and `ap install --target codex` (`config.toml` `--profile deferred`):
 > ```python
@@ -123,7 +125,7 @@ When we audited **101,108 real tool calls** and raw `<thinking>` traces across c
 +-------------------------------------------------------------------+
 ```
 
-- **Universal Core First**: Keep durable physical primitives—reading/searching code, docs, binaries &amp; archives, Tree-sitter AST navigation &amp; safe patching, OS/shell quoting recovery, SQLite SQL, and browser/API verification—inside one dependency-free Rust core usable everywhere via CLI and `38` typed `ap mcp` tools.
+- **Universal Core First**: Keep durable physical primitives—reading/searching code, docs, binaries &amp; archives, Tree-sitter AST navigation &amp; safe patching, OS/shell quoting recovery, SQLite SQL, and browser/API verification—inside one dependency-free Rust core usable everywhere via CLI and `39` typed `ap mcp` tools.
 - **Driven by Multi-Harness &amp; Multi-Model Reality**: Prioritize work from empirical execution friction logs across real harnesses (`Claude Code`, `Codex`, `Pi`, `OpenCode`, `Cursor`, `Gemini CLI`, `Antigravity`, `Grok`, etc.) and model tiers via offline, zero-PII `ap audit --maintainer` rather than speculative prompting.
 - **Composed On Demand**: End users run **Universal `ap` + only the adapters for their chosen harness and model** (e.g., `ap init -a <harness>`, `ap pi patch`, or `--profile deferred`), incurring zero token or runtime tax for unused frameworks and allowing adapters to retire cleanly as upstream hosts or models evolve.
 - **Native CLI Layer for Minimal / Freehand-Style Harnesses (Windows &amp; Linux)**: Built for minimalist agent loops that deliberately avoid MCP tool-schema bloat—giving frontier models zero-prefix CLI observation &amp; editing primitives (`ap sieve` disk-filtering, `ap read --symbol`/`--hashline`, `ap splice`) alongside `ap-winjob` native Windows process-group timeout/kill and `--scrub-secrets` (`*KEY*`/`*SECRET*`/`*TOKEN*`) parity.

@@ -12,7 +12,7 @@
 | **Built-in High-Precision Rules** | **28 deterministic zero-FP rules** (14 CWE + 7 MCP + 4 Agent-Exploit + 3 Counter-BLA/IPI Poison guardrails) | **Extended deep-audit rulepacks** (Web3/DeFi, Cloud/IAM, FFI/Systems & API Auth) |
 | **Post-Quantum CBOM (`--pqc` / `--cbom`)** | **10-language AST PQC scanner + CycloneDX 1.6 CBOM + readiness grade (`A`–`F`)** | Extended PQC policy & compliance rulepacks |
 | **Auditor Compliance Evidence (`--compliance-report`)** | **Offline `.md` / print-ready `.html` SOC 2 Type II + CISA CNSA 2.0 + OWASP MCP + Agent-Exploit report with SHA-256 attestation & zero source retention** | Custom org baseline & continuous compliance packs |
-| **EU CRA Offline Evidence Pack (`--cra-pack <DIR>`)** | **Unified BSI TR-03183-2 CycloneDX 1.6 SBOM+CBOM + ENISA Art. 14 24h & 72h templates (`.md`/`.json`) + `MANIFEST.sha256`** | Custom EU CRA product category baselines |
+| **EU CRA Offline Evidence Pack (`--cra-pack <DIR>`)** | **7 deterministic files: BSI TR-03183-2 CycloneDX 1.6 SBOM+CBOM + ENISA Art. 14 24h & 72h templates (`.md`/`.json`) + BLAKE3 `audit.chain.jsonl` + `MANIFEST.sha256`** | Custom EU CRA product category baselines |
 | **Guard-Regression Detector** | Included (`GUARD-REGRESSION` on removed auth/bounds/reentrancy guards) | Included |
 | **10-Language AST Attack Surface** | Included (`ap atlas surface`) | Included |
 | **Incremental Git-Diff Scoping** | `--diff-ref BASE..HEAD` & `--diff-days N` | `--diff-ref BASE..HEAD` & `--diff-days N` |
@@ -142,7 +142,14 @@ Pass `--cra-pack <DIR>` (with optional `--org` and `--repo-label`) to generate a
 1. **`bom-cyclonedx-1.6.json`**: Unified **CycloneDX 1.6 SBOM + CBOM** aligned with German **BSI TR-03183-2** core fields (`bomFormat`, `specVersion`, `serialNumber`, `version`, `metadata.{timestamp,lifecycles,tools,supplier,component,properties}`, `components`, `dependencies`) — statically parses `Cargo.toml`/`Cargo.lock`, `package.json`/`package-lock.json`, `go.mod`, `requirements.txt`/`pyproject.toml` (PURLs, licenses, lockfile SHA-256/SHA-512 hashes, dependency edges) and merges 10-language AST PQC `cryptoProperties`.
 2. **`enisa-article14-24h-early-warning.{md,json}`**: EU CRA Article 14(2)(a) **24-hour early warning** template pre-filled with scan timestamp, computed `+24h` statutory deadline, component PURLs, zero-source critical/high findings, risk counters (`Agent Exploit`, `OWASP MCP`, `PQC`, `CWE`), and EU CSIRT / ENISA Single Reporting Platform (SRP) checklist placeholders.
 3. **`enisa-article14-72h-notification.{md,json}`**: EU CRA Article 14(2)(b) **72-hour vulnerability notification** template pre-filled with `+72h` deadline, severity assessment, preliminary impact analysis, interim mitigations, CVD/patch-plan placeholders (plus Art. 14(2)(c) 14-day anchor), and EU CRA / SOC 2 / CISA CNSA 2.0 cross-mapping.
-4. **`MANIFEST.sha256`**: Deterministic `sha256sum -c`-compatible SHA-256 verification manifest (`<sha256>  <filename>`) covering all 5 generated evidence files (explicitly self-excluding `MANIFEST.sha256` itself and written atomically last).
+4. **`audit.chain.jsonl`**: Pure-Rust **BLAKE3 tamper-evident hash-chained audit log** linking every evidence entry sequentially (`ap guard chain-verify`, `ap guard pack`, and `ap ui` chain status).
+5. **`MANIFEST.sha256`**: Deterministic `sha256sum -c`-compatible SHA-256 verification manifest (`<sha256>  <filename>`) covering the generated evidence files across the **7-file** `--cra-pack` bundle (explicitly self-excluding `MANIFEST.sha256` itself and written atomically last).
+
+### Tamper-Evident Audit Chain, OAuth/`id_token` Guardrails & ACP Readiness (`v2.116.0`)
+
+- **BLAKE3 Hash-Chained Audit (`audit.chain.jsonl`)**: `ap guard chain-verify` validates sequential BLAKE3 links across `ap guard pack`, `ap scan --cra-pack`, and the `127.0.0.1` `ap ui` dashboard.
+- **OAuth / `id_token` Bypass Guardrails & Per-Client MCP Audit**: Enforces `id_token`/OAuth validation guardrails and records per-client MCP callback audit entries without leaking credentials or local paths.
+- **Antigravity ACP Readiness (`agy acp --stdio`)**: Ready for stdio Agent Client Protocol integration alongside the **39-tool** `ap mcp` catalog (including 0-`anyOf` `ap_run_batch` DAG execution).
 
 ---
 

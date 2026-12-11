@@ -1,5 +1,9 @@
 # Changelog
 
+## v2.116.0
+- feat(rfc-v155,mcp,ui,bench): ship 4 RFC-v155 speed/token primitives: `--pipe-grace-ms` (`150ms` orphan-pipe drain in `ap-winjob`), 0-`anyOf` `ap_run_batch` DAG MCP tool (expanding the typed MCP catalog to **39** tools), `<8.8KB` `ap digest` with 1h memoized cache, and `127.0.0.1` local `ap ui` dashboard + `<1s` `ap doctor --bench`.
+- feat(guard,cra,security,acp): add pure-Rust BLAKE3 tamper-evident hash-chained `audit.chain.jsonl` across `ap guard chain-verify`, `ap guard pack`, `ap scan --cra-pack` (7 deterministic files), and `ap ui`; add OAuth/`id_token` bypass guardrails, per-client MCP callback audit, and `agy acp --stdio` Antigravity ACP readiness.
+
 ## v2.115.0
 - feat(scan,compliance,cra): add 3 zero-FP Counter-BLA & Indirect Prompt-Injection guardrail rules (`AP-AGENT-POISON-001` `CWE-1007` invisible BiDi Trojan Source controls, Unicode Tag steganography runs `>=4` & non-BOM zero-width clusters `>=6`; `AP-AGENT-POISON-002` `CWE-74` dual-signal adversarial prompt-override directives in comments, docstrings, Markdown & MCP configs; `AP-AGENT-POISON-003` `CWE-400` Counter-BLA `>=16 KB` repetitive decoy comment blocks & `>=12 KB` ultra-long single-line token-bomb comments), expanding built-in deterministic rules to **28** (`14` CWE + `7` MCP + `4` Agent-Exploit + `3` Agent-Poison) with full SARIF 2.1.0, `--compliance-report` (schema v3 Section 6 + SOC 2 `CC6.1/CC6.6/CC7.1/CC8.1`), and `--cra-pack` integration.
 - feat(install,sdk): add `ap install --target <harness>` CLI alias (`ap init`), native `ap install --target antigravity-sdk` codegen emitting `google-antigravity` Python SDK `LocalAgentConfig` + `types.McpStdioServer` (`ap mcp --profile deferred`, supports stdout / `--out` / `--here`), and `codex` / `codex-cli` `config.toml` MCP stdio sync defaulting to `--profile deferred`.

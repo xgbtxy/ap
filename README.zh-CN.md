@@ -1,7 +1,7 @@
 <div align="center">
   <img src="./assets/logo.svg" width="60" height="60" alt="ap logo" />
   <h1>ap</h1>
-  <p><strong>一条命令装上 38 个 MCP 工具：让编程与桌面智能体在 Windows / Mac 上快 2 倍、稳如磐石。</strong></p>
+  <p><strong>一条命令装上 39 个 MCP 工具：让编程与桌面智能体在 Windows / Mac 上快 2 倍、稳如磐石。</strong></p>
   <p>
     <a href="https://github.com/xgbtxy/ap/actions/workflows/ci.yml"><img src="https://github.com/xgbtxy/ap/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <a href="https://github.com/xgbtxy/ap/releases/latest"><img src="https://img.shields.io/github/v/release/xgbtxy/ap?color=22c55e&label=%E7%9B%B4%E6%8E%A5%E4%B8%8B%E8%BD%BD" alt="Latest Release" /></a>
@@ -25,10 +25,10 @@
 
 **固定版本、可校验（推荐）：**
 - **官方 MCP Registry：** `io.github.xgbtxy/ap`（[搜索](https://registry.modelcontextprotocol.io/v0/servers?search=io.github.xgbtxy/ap)）—— 双轨分发：五平台 `.mcpb` 包（SHA-256 固化）+ 多架构 `oci` 镜像（`ghcr.io/xgbtxy/ap`），统一声明在 `server.json`。
-- **在线试用与检视（Glama）：** 在 [glama.ai/mcp/servers/xgbtxy/ap](https://glama.ai/mcp/servers/xgbtxy/ap) 浏览全部 38 个工具、查看质量评分，或用 [MCP Inspector](https://glama.ai/mcp/inspector) 在线测试。
+- **在线试用与检视（Glama）：** 在 [glama.ai/mcp/servers/xgbtxy/ap](https://glama.ai/mcp/servers/xgbtxy/ap) 浏览全部 39 个工具、查看质量评分，或用 [MCP Inspector](https://glama.ai/mcp/inspector) 在线测试。
 - **Scoop（Windows 原生 Bucket）：** `scoop bucket add xgbtxy-ap https://github.com/xgbtxy/ap && scoop install xgbtxy-ap/ap` *（支持 `scoop update ap` 自动更新）*
 - **Homebrew（macOS/Linux 原生 Tap）：** `brew tap xgbtxy/ap https://github.com/xgbtxy/ap && brew install ap`
-- **Docker / GHCR MCP（`linux/amd64` + `linux/arm64`，38 个工具）：** `docker run -i --rm ghcr.io/xgbtxy/ap:latest`（挂载本地仓库可附加 `-v "$PWD:/workspace:ro"`）。
+- **Docker / GHCR MCP（`linux/amd64` + `linux/arm64`，39 个工具）：** `docker run -i --rm ghcr.io/xgbtxy/ap:latest`（挂载本地仓库可附加 `-v "$PWD:/workspace:ro"`）。
 - **Cargo：** `cargo install --git https://github.com/xgbtxy/ap --tag v2.110.0 --locked`
 - **发布二进制 + 校验和：** 从 [v2.110.0](https://github.com/xgbtxy/ap/releases/tag/v2.110.0) 下载，对照 `SHA256SUMS` 校验（`sha256sum -c SHA256SUMS --ignore-missing`，Windows 用 `Get-FileHash -Algorithm SHA256`）。
 - **Antigravity：** 复制自包含 [`plugin/`](./plugin/plugin.json) 包并运行 `plugin/install.ps1` / `plugin/install.sh`。
@@ -46,6 +46,8 @@ curl -fsSL https://raw.githubusercontent.com/xgbtxy/ap/main/install.sh | sh
 ```
 
 > **喜欢直接下载单文件？** 点击直链下载（**[Windows 64位 `ap.exe` (.zip)](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-pc-windows-msvc.zip)** · **[macOS M芯片](https://github.com/xgbtxy/ap/releases/latest/download/ap-aarch64-apple-darwin.tar.gz)** · **[macOS Intel](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-apple-darwin.tar.gz)** · **[Linux x64](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-unknown-linux-musl.tar.gz)** · **[Linux ARM64](https://github.com/xgbtxy/ap/releases/latest/download/ap-aarch64-unknown-linux-gnu.tar.gz)**），解压运行 `ap init` 即可。随时可用 `ap uninstall` 一键干净还原。
+
+> **v2.116.0 RFC-v155 极速/省 Token 四原语、BLAKE3 防篡改哈希审计链（`audit.chain.jsonl`）与 Antigravity ACP 就绪（`agy acp --stdio`）：** 落地 4 项 RFC-v155 原语——`ap-winjob` `150ms` 孤儿管道排空（`--pipe-grace-ms`）、零 `anyOf` 的 **`ap_run_batch`** DAG MCP 工具（全量扩展至 **39** 个强类型 MCP 工具）、`<8.8KB` **`ap digest`**（带 1 小时缓存），以及 `127.0.0.1` 本地 **`ap ui`** 面板 + `<1s` **`ap doctor --bench`**；同步内置纯 Rust **BLAKE3 哈希链 `audit.chain.jsonl`**（贯通 **`ap guard chain-verify`**、`ap guard pack`、**`ap scan --cra-pack`** 7 个确定性产物与 `ap ui`）、**OAuth/`id_token` 绕过护栏**、**按客户端隔离的 MCP 回调审计**，以及 **`agy acp --stdio`** Antigravity ACP 协议就绪支持。
 
 > **v2.115.0 Counter-BLA 投毒与间接提示词注入护栏（`AP-AGENT-POISON-001..003`）及 `google-antigravity` Python SDK / `codex-cli` 一键集成：** 内置零误报确定性规则扩展至 **28 条**（`14` CWE + `7` MCP + `4` Agent 越界 + `3` Counter-BLA/IPI 投毒护栏：`AP-AGENT-POISON-001` `CWE-1007` 隐形 BiDi 双向控制符/Unicode Tag 隐写/零宽字符簇、`AP-AGENT-POISON-002` `CWE-74` 注释/文档/Markdown/MCP 配置双信号间接提示词注入、`AP-AGENT-POISON-003` `CWE-400` Counter-BLA `>=16 KB` 高重复诱饵注释与 `>=12 KB` 超长单行 Token-Bomb），全量接入 SARIF 2.1.0、`--compliance-report`（schema v3）与 `--cra-pack`；新增 `ap install --target antigravity-sdk`（一键生成 `google-antigravity` Python SDK `LocalAgentConfig` + `ap mcp --profile deferred` 接入代码）与 `ap install --target codex`（`config.toml` 默认同步 `deferred` profile）。
 
@@ -111,7 +113,7 @@ curl -fsSL https://raw.githubusercontent.com/xgbtxy/ap/main/install.sh | sh
 +-------------------------------------------------------------------+
 |  1. 通用能力底座（`ap` / `ap.exe` 单文件纯 Rust 核心）              |
 |     - 与模型/框架解耦的物理原子能力：读写搜、语法树、二进制/归档、    |
-|       SQLite、HTTP/WS/CDP 验证与 `37` 工具强类型 `ap mcp`          |
+|       SQLite、HTTP/WS/CDP 验证与 `39` 工具强类型 `ap mcp`          |
 +-------------------------------------------------------------------+
 ```
 

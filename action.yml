@@ -35,7 +35,7 @@ inputs:
     required: false
     default: ""
   cra-pack:
-    description: "Optional output directory path for offline EU Cyber Resilience Act (CRA) evidence pack (CycloneDX 1.6 SBOM+CBOM, ENISA Art. 14 24h & 72h templates, MANIFEST.sha256; implicitly enables PQC discovery)."
+    description: "Optional output directory path for offline EU Cyber Resilience Act (CRA) evidence pack (CycloneDX 1.6 SBOM+CBOM, ENISA Art. 14 24h & 72h templates, BLAKE3 audit.chain.jsonl, MANIFEST.sha256; implicitly enables PQC discovery)."
     required: false
     default: ""
   org:

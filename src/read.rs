@@ -6,7 +6,6 @@ use serde_json::json;
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::OnceLock;
 use zip::ZipArchive;
 
@@ -635,10 +634,18 @@ fn find_browser_bin() -> Option<PathBuf> {
 }
 
 fn render_url_via_headless_cdp(url: &str) -> Result<String, String> {
+    let validated = crate::digest::validate_public_http_url(url)?;
     let browser =
         find_browser_bin().ok_or_else(|| "No local Edge/Chrome found for --render".to_string())?;
     let mut sess = ap_probe::cdp::CdpSession::launch(&browser)?;
-    let _ = sess.navigate(url)?;
+    let _ = sess.navigate(&validated)?;
+    let final_href = sess.eval_js("window.location.href || ''")?;
+    let trimmed_href = final_href.trim();
+    if !trimmed_href.is_empty() && trimmed_href != "about:blank" {
+        crate::digest::validate_public_http_url(trimmed_href).map_err(|e| {
+            format!("rendered navigation redirected to blocked destination ({trimmed_href}): {e}")
+        })?;
+    }
     let extract_js = r#"(() => {
         const title = document.title || '(untitled)';
         const headings = Array.from(document.querySelectorAll('h1,h2,h3')).slice(0, 20)
@@ -810,29 +817,8 @@ fn try_extract_image_meta(raw: &[u8], ext: &str) -> Option<String> {
 }
 
 fn fetch_url_bytes(url: &str) -> Result<Vec<u8>, String> {
-    let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
-    let out = Command::new(curl_bin)
-        .args([
-            "-fsSL",
-            "-L",
-            "--noproxy",
-            "127.0.0.1,localhost,::1",
-            "--max-time",
-            "20",
-            "-A",
-            "Mozilla/5.0 ap-reader",
-            url,
-        ])
-        .output()
-        .map_err(|e| format!("failed to invoke {curl_bin}: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "{curl_bin} failed (exit {:?}): {}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(out.stdout)
+    let validated = crate::digest::validate_public_http_url(url)?;
+    crate::digest::fetch_public_url_bytes(&validated)
 }
 
 fn scrub_rendered_and_json(rendered: &mut String, jv: &mut serde_json::Value) {
@@ -1151,10 +1137,17 @@ fn read_single_target(
         );
     };
     let is_url = target.starts_with("http://") || target.starts_with("https://");
+    if !is_url && crate::digest::has_uri_scheme(target) {
+        if let Err(e) = crate::digest::validate_public_http_url(target) {
+            return Err((1, format!("[ap read] {e}")));
+        }
+    }
 
     let (raw_bytes, ext, label) = if is_url {
         if cli.render {
-            match render_url_via_headless_cdp(target) {
+            let validated = crate::digest::validate_public_http_url(target)
+                .map_err(|e| (1, format!("[ap read --render] {e}")))?;
+            match render_url_via_headless_cdp(&validated) {
                 Ok(snap) => (
                     snap.into_bytes(),
                     "rendered-dom".to_string(),
@@ -1172,12 +1165,16 @@ fn read_single_target(
                         || preview.contains("id=\"__next\""))
                         && xre().xml_tag.replace_all(&body_only, "").trim().len() < 180;
                     if looks_empty_spa {
-                        if let Ok(snap) = render_url_via_headless_cdp(target) {
-                            (
-                                snap.into_bytes(),
-                                "rendered-dom".to_string(),
-                                target.to_string(),
-                            )
+                        if crate::digest::validate_public_http_url(target).is_ok() {
+                            if let Ok(snap) = render_url_via_headless_cdp(target) {
+                                (
+                                    snap.into_bytes(),
+                                    "rendered-dom".to_string(),
+                                    target.to_string(),
+                                )
+                            } else {
+                                (b, "html".to_string(), target.to_string())
+                            }
                         } else {
                             (b, "html".to_string(), target.to_string())
                         }
@@ -2940,5 +2937,31 @@ mod tests {
         assert_eq!(rendered.matches("## function first_fn").count(), 1);
         assert_eq!(rendered.matches("## function second_fn").count(), 1);
         assert_eq!(rendered.matches("## function third_fn").count(), 1);
+    }
+
+    #[test]
+    fn read_url_ssrf_guard_rejects_loopback_private_metadata_ipv6_creds_and_file_uri() {
+        let blocked = [
+            "http://127.0.0.1/",
+            "http://169.254.169.254/latest/meta-data",
+            "http://10.0.0.1/",
+            "http://[::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://user:pass@example.com",
+            "file:///etc/passwd",
+        ];
+        for url in blocked {
+            assert!(
+                fetch_url_bytes(url).is_err(),
+                "expected fetch_url_bytes SSRF rejection for {url}"
+            );
+            let mut cli = ReadCli::try_parse_from(["read", url]).unwrap();
+            normalize_read_cli(&mut cli).unwrap();
+            let res = read_single_target(&cli, url);
+            assert!(
+                res.is_err(),
+                "expected read_single_target SSRF rejection for {url}"
+            );
+        }
     }
 }

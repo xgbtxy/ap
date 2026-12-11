@@ -1,10 +1,13 @@
 #![recursion_limit = "256"]
 
 pub mod audit;
+pub mod batch;
 pub mod bench;
 pub mod binary;
 pub mod binary_ext;
+pub mod dashboard;
 pub mod diff_bin;
+pub mod digest;
 pub mod exec;
 pub mod inspect;
 pub mod install;
@@ -77,10 +80,12 @@ enum TopCmd {
         #[arg(long)]
         home: Option<String>,
     },
-    /// Check Windows/macOS shell, UTF-8, headless browser CDP & agent wiring health
+    /// Check Windows/macOS shell, UTF-8, headless browser CDP & agent wiring health (optional <1s `--bench`)
     Doctor {
         #[arg(long)]
         json: bool,
+        #[arg(long)]
+        bench: bool,
     },
     /// Read any file (.docx, .xlsx, .pptx, .pdf, .csv, GBK/UTF-16) or URL without context overflow
     Read { target: Option<String> },
@@ -150,7 +155,7 @@ enum TopCmd {
     },
     /// Start native Model Context Protocol (MCP) stdio JSON-RPC server
     Mcp {
-        /// Exposed tool profile: full (38 tools, default), core (10 tools), scoped (aliases: slim/subagent; 6 everyday tools, sorted for prompt-cache pinning), audit (alias: security; 6 security-audit tools), or deferred (aliases: minimal/lazy; 2 meta-tools)
+        /// Exposed tool profile: full (all tools, default), core (everyday tools), scoped (aliases: slim/subagent; 6 everyday tools, sorted for prompt-cache pinning), audit (alias: security; 6 security-audit tools), or deferred (aliases: minimal/lazy; 2 meta-tools)
         #[arg(long, default_value = "")]
         profile: String,
         /// Optional comma-separated exact tool allowlist (e.g. `ap_read,ap_search,ap_edit,ap_verify`, overrides `--profile`; also via `AP_MCP_TOOLS`)
@@ -299,8 +304,8 @@ fn dispatch_primitive(name: &str, tail_args: &[String]) -> Option<i32> {
             }
             return Some(ls::run_cli(&wc_argv));
         }
-        "cdp" | "http" | "ws" | "tls" | "tcp" | "listen" | "ports" | "ps" | "win" | "ui"
-        | "smoke" | "fuzz" | "mutate" => {
+        "cdp" | "http" | "ws" | "tls" | "tcp" | "listen" | "ports" | "ps" | "win" | "smoke"
+        | "fuzz" | "mutate" => {
             let mut probe_argv = Vec::with_capacity(tail_args.len() + 2);
             probe_argv.push("probe".to_string());
             probe_argv.push(name.to_string());
@@ -309,6 +314,10 @@ fn dispatch_primitive(name: &str, tail_args: &[String]) -> Option<i32> {
             stats_sub = Some(name);
             Some(ap_probe::run_cli(&probe_argv))
         }
+        "ui" => return Some(dashboard::run_ui_or_probe(&sub_argv)),
+        "dashboard" => return Some(dashboard::run_cli(&sub_argv)),
+        "batch" | "run-batch" => return Some(batch::run_cli(&sub_argv)),
+        "digest" | "fetch" => return Some(digest::run_cli(&sub_argv)),
         "query" => return Some(query::run_cli(&sub_argv)),
         "search" => return Some(search::run_cli(&sub_argv)),
         "exec" => return Some(exec::run_cli(&sub_argv)),
@@ -503,7 +512,7 @@ fn main() {
             out.as_deref(),
         ),
         TopCmd::Stats { .. } => stats::run_cli(&args[1..]),
-        TopCmd::Doctor { json } => install::cmd_doctor(json),
+        TopCmd::Doctor { json, bench } => install::cmd_doctor_ex(json, bench),
         TopCmd::Read { .. } => read::run_cli(&args[1..]),
         TopCmd::Ls { .. } => ls::run_cli(&args[1..]),
         TopCmd::Query { .. } => query::run_cli(&args[1..]),
@@ -1009,12 +1018,26 @@ mod tests {
 
         let manifest = std::fs::read_to_string(pack_dir.join("MANIFEST.sha256")).unwrap();
         let lines: Vec<&str> = manifest.lines().collect();
-        assert_eq!(lines.len(), 5, "{manifest}");
+        assert_eq!(lines.len(), 6, "{manifest}");
+        let mut has_audit_chain = false;
         for line in lines {
             let (hex, fname) = line.split_once("  ").unwrap();
+            if fname == "audit.chain.jsonl" {
+                has_audit_chain = true;
+            }
             let raw = std::fs::read(pack_dir.join(fname)).unwrap();
             assert_eq!(ap_atlas::compliance::sha256_hex(&raw), hex);
         }
+        assert!(
+            has_audit_chain,
+            "MANIFEST.sha256 must seal audit.chain.jsonl"
+        );
+        let chain_ver =
+            ap_guard::audit_chain::verify_chain_file(&pack_dir.join("audit.chain.jsonl")).unwrap();
+        assert!(
+            chain_ver.entry_count >= 1 && chain_ver.head_hash.len() == 64,
+            "CRA pack audit.chain.jsonl failed verification: {chain_ver:?}"
+        );
 
         let bom: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(pack_dir.join("bom-cyclonedx-1.6.json")).unwrap(),
@@ -1282,5 +1305,47 @@ mod tests {
         assert!(results.iter().any(|r| r["ruleId"] == "AP-AGENT-POISON-001"));
         assert!(results.iter().any(|r| r["ruleId"] == "AP-AGENT-POISON-002"));
         assert!(results.iter().any(|r| r["ruleId"] == "AP-AGENT-POISON-003"));
+    }
+
+    #[test]
+    fn top_cli_doctor_bench_and_dashboard_ui_dispatch_work() {
+        let parsed = TopCli::try_parse_from(["ap", "doctor", "--bench", "--json"])
+            .expect("ap doctor --bench --json parses");
+        match parsed.cmd {
+            TopCmd::Doctor { json, bench } => {
+                assert!(json);
+                assert!(bench);
+            }
+            other => panic!("expected TopCmd::Doctor, got {other:?}"),
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp_s = tmp.path().to_string_lossy().to_string();
+        assert_eq!(
+            dispatch_primitive(
+                "dashboard",
+                &[
+                    "--json".to_string(),
+                    "--cwd".to_string(),
+                    tmp_s.clone(),
+                    "--home".to_string(),
+                    tmp_s.clone(),
+                ],
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            dispatch_primitive(
+                "ui",
+                &[
+                    "--json".to_string(),
+                    "--cwd".to_string(),
+                    tmp_s.clone(),
+                    "--home".to_string(),
+                    tmp_s,
+                ],
+            ),
+            Some(0)
+        );
     }
 }

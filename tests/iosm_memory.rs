@@ -332,8 +332,8 @@ fn test_iosm_mcp_tool_budget_unchanged_and_baton_recall_dispatch() {
     let tools = list_resp["result"]["tools"].as_array().unwrap();
     assert_eq!(
         tools.len(),
-        38,
-        "core MCP tool surface must stay strictly at 38 tools (got {})",
+        39,
+        "core MCP tool surface must stay strictly at 39 tools (got {})",
         tools.len()
     );
 

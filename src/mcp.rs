@@ -1,10 +1,14 @@
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, Read, Write};
+use std::path::PathBuf;
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-fn mcp_tools_schema() -> Value {
+pub(crate) fn mcp_tools_schema() -> Value {
     let mut tools = json!([
         {
             "name": "ap_read",
@@ -780,6 +784,35 @@ fn mcp_tools_schema() -> Value {
                 }
             }
         }),
+        json!({
+            "name": "ap_run_batch",
+            "description": "Run a redline-gated DAG of shell steps in 1 call: read-only ls/rg/cat/head/tail/wc/stat/sha256sum run in-process (0 shells), others via ap exec; <8.8KB cap + [sieve:id].",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "steps": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "cmd": { "type": "string" },
+                                "cwd": { "type": "string" },
+                                "depends_on": { "type": "array", "items": { "type": "string" } },
+                                "timeout_sec": { "type": "integer" },
+                                "allow_fail": { "type": "boolean" }
+                            },
+                            "required": ["id", "cmd"]
+                        }
+                    },
+                    "max_concurrency": { "type": "integer" },
+                    "fail_fast": { "type": "boolean" },
+                    "inline_budget": { "type": "integer" },
+                    "cwd": { "type": "string" }
+                },
+                "required": ["steps"]
+            }
+        }),
     ];
     if let Value::Array(ref mut arr) = tools {
         arr.append(&mut extra);
@@ -913,7 +946,7 @@ fn meta_tools_schema() -> Vec<Value> {
     vec![
         json!({
             "name": "ap_discover",
-            "description": "Search and load any of ap's 38 specialist tools by keyword/category (binaries, Win32 pipes/reg/acl/services, HTTP AuthZ/CORS, CDP, WebSocket, AST rename, OWASP sec, baton, etc.) without paying 11k schema tokens up front.",
+            "description": "Search and load any of ap's 39 specialist tools by keyword/category (binaries, Win32 pipes/reg/acl/services, HTTP AuthZ/CORS, CDP, WebSocket, AST rename, OWASP sec, baton, etc.) without paying 11k schema tokens up front.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1050,6 +1083,7 @@ fn mcp_tools_for_profile(profile: McpProfile) -> Value {
                 "ap_smoke",
                 "ap_exec",
                 "ap_sieve",
+                "ap_run_batch",
             ];
             let mut picked: Vec<Value> = all
                 .as_array()
@@ -1248,6 +1282,7 @@ fn tool_annotations_for(name: &str) -> (&'static str, bool, bool, bool, bool) {
             true,
             false,
         ),
+        "ap_run_batch" => ("Redline-Gated DAG Batch Runner", false, false, false, true),
         _ => ("Agent Primitive Tool", false, false, false, false),
     }
 }
@@ -1375,6 +1410,15 @@ fn tool_output_schema_for(name: &str) -> Value {
             },
             "additionalProperties": true
         }),
+        "ap_run_batch" => json!({
+            "type": "object",
+            "properties": {
+                "ok": { "type": "boolean" },
+                "text": { "type": "string" },
+                "error": { "type": "string" }
+            },
+            "additionalProperties": true
+        }),
         "ap_sieve" | "ap_baton" | "ap_recall" | "ap_read" | "ap_orient" | "ap_exec"
         | "ap_audit" => json!({
             "type": "object",
@@ -1452,6 +1496,16 @@ fn annotate_mcp_tools(mut tools: Value) -> Value {
         }
     }
     tools
+}
+
+/// Default MCP inline payload budget (bytes) for `ap_exec` / `ap_sieve peek` / `ap_run_batch`;
+/// override via `AP_MCP_INLINE_BUDGET`.
+fn mcp_inline_budget() -> usize {
+    std::env::var("AP_MCP_INLINE_BUDGET")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|n| *n >= 256)
+        .unwrap_or(crate::batch::DEFAULT_INLINE_BUDGET)
 }
 
 fn run_self_captured(args: &[String], stdin_data: Option<&str>) -> (bool, String) {
@@ -2502,7 +2556,17 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
             if args.get("scrub").and_then(Value::as_bool).unwrap_or(false) {
                 cli.push("--scrub".to_string());
             }
-            run_self_captured(&cli, stdin_payload)
+            let (ok, out) = run_self_captured(&cli, stdin_payload);
+            (ok, crate::batch::cap_inline_text(&out, mcp_inline_budget()))
+        }
+        "ap_run_batch" => {
+            let mut a = args.clone();
+            if a.get("inline_budget").and_then(Value::as_u64).is_none() {
+                a["inline_budget"] = json!(mcp_inline_budget());
+            }
+            let (ok, out) = crate::batch::run_batch_mcp(&a);
+            record_sub("batch", 0, out.len() as u64, 0, 1, "mcp-run-batch");
+            (ok, out)
         }
         "ap_smoke" => {
             let cwd = args.get("cwd").and_then(Value::as_str).unwrap_or(".");
@@ -3581,9 +3645,13 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
                         cli.push("--json-path".into());
                         cli.push(jp.into());
                     }
-                    if let Some(mc) = args.get("max_chars").and_then(Value::as_u64) {
+                    let explicit_max = args.get("max_chars").and_then(Value::as_u64);
+                    if let Some(mc) = explicit_max {
                         cli.push("--max-chars".into());
                         cli.push(mc.to_string());
+                    } else {
+                        cli.push("--inline-budget".into());
+                        cli.push(mcp_inline_budget().to_string());
                     }
                     if let Some(co) = args.get("char_offset").and_then(Value::as_u64) {
                         cli.push("--char-offset".into());
@@ -3595,7 +3663,12 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
                     if args.get("pretty").and_then(Value::as_bool) == Some(true) {
                         cli.push("--pretty".into());
                     }
-                    run_self_captured_in(cwd, &cli, None)
+                    let (ok, out) = run_self_captured_in(cwd, &cli, None);
+                    if explicit_max.is_some() {
+                        (ok, out)
+                    } else {
+                        (ok, crate::batch::cap_inline_text(&out, mcp_inline_budget()))
+                    }
                 }
                 "search" => {
                     let q = args
@@ -4874,7 +4947,7 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
                 .get("limit")
                 .and_then(Value::as_u64)
                 .unwrap_or(8)
-                .clamp(1, 38) as usize;
+                .clamp(1, 39) as usize;
 
             let q_tokens: Vec<&str> = query
                 .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
@@ -4915,7 +4988,12 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
                     ),
                     "guard" => matches!(
                         tname,
-                        "ap_verify" | "ap_diff_audit" | "ap_guard_pack" | "ap_exec" | "ap_audit"
+                        "ap_verify"
+                            | "ap_diff_audit"
+                            | "ap_guard_pack"
+                            | "ap_exec"
+                            | "ap_run_batch"
+                            | "ap_audit"
                     ),
                     "baton" => matches!(
                         tname,
@@ -5003,6 +5081,7 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
                     "total_tools": all_tools.len(),
                     "matched": selected.len(),
                     "tools": selected,
+                    "clientAudit": current_client_audit_snapshot(),
                 }))
                 .unwrap_or_default(),
             )
@@ -5307,7 +5386,386 @@ fn get_mcp_prompt(name: &str, args: &Value) -> Result<Value, String> {
     }
 }
 
+fn format_utc_iso8601_now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+
+    // Howard Hinnant civil_from_days algorithm (proleptic Gregorian UTC)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+fn strip_redaction_markers(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(start) = rest.find('[') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start..];
+        if (after.starts_with("[REDACTED") || after.starts_with("[INJECTION-DEFANGED"))
+            && after.contains(']')
+        {
+            if let Some(end) = after.find(']') {
+                rest = &after[end + 1..];
+                continue;
+            }
+        }
+        out.push('[');
+        rest = &after[1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn looks_like_embedded_host_path(raw: &str) -> bool {
+    let low = raw.to_ascii_lowercase();
+    raw.contains('\\')
+        || raw.starts_with('/')
+        || raw.starts_with("~/")
+        || raw.contains("..")
+        || low.contains(":/")
+        || low.contains(":\\")
+        || low.contains("/users/")
+        || low.contains("/home/")
+        || low.contains("/root/")
+        || low.contains("/etc/")
+        || low.contains("/var/")
+        || low.contains("/tmp/")
+}
+
+fn sanitize_mcp_slug(
+    raw: Option<&str>,
+    allow_plus: bool,
+    max_len: usize,
+    fallback: &str,
+) -> String {
+    let Some(input) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return fallback.to_string();
+    };
+    let mut candidate = if looks_like_embedded_host_path(input) {
+        input
+            .split(['/', '\\'])
+            .rev()
+            .map(str::trim)
+            .find(|seg| {
+                !seg.is_empty()
+                    && *seg != "."
+                    && *seg != ".."
+                    && !(seg.len() == 2
+                        && seg.as_bytes()[0].is_ascii_alphabetic()
+                        && seg.as_bytes()[1] == b':')
+            })
+            .unwrap_or("")
+            .to_string()
+    } else {
+        input.to_string()
+    };
+    candidate = ap_guard::audit_chain::sanitize_zero_pii_target(&candidate);
+    candidate = strip_redaction_markers(&candidate);
+    if matches!(
+        candidate.to_ascii_lowercase().as_str(),
+        "" | "unspecified" | "artifact" | "passwd" | "shadow" | "sudoers"
+    ) {
+        return fallback.to_string();
+    }
+
+    let mut slug = String::with_capacity(candidate.len().min(max_len));
+    let mut prev_sep: Option<char> = None;
+    for ch in candidate.chars() {
+        let keep = ch.is_ascii_alphanumeric()
+            || matches!(ch, '.' | '_' | '-')
+            || (allow_plus && ch == '+');
+        let mapped = if keep { ch } else { '-' };
+        if matches!(mapped, '-' | '.') && prev_sep == Some(mapped) {
+            continue;
+        }
+        prev_sep = if matches!(mapped, '-' | '.') {
+            Some(mapped)
+        } else {
+            None
+        };
+        slug.push(mapped);
+        if slug.len() >= max_len {
+            break;
+        }
+    }
+    let trimmed = slug.trim_matches(['-', '.', '_', '+']);
+    if trimmed.is_empty() || !trimmed.chars().any(|c| c.is_ascii_alphanumeric()) {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub(crate) fn sanitize_mcp_client_name(raw: Option<&str>) -> String {
+    sanitize_mcp_slug(raw, false, 48, "unknown-client")
+}
+
+pub(crate) fn sanitize_mcp_client_version(raw: Option<&str>) -> String {
+    sanitize_mcp_slug(raw, true, 32, "unknown")
+}
+
+pub(crate) fn sanitize_mcp_tool_label(raw: &str) -> String {
+    sanitize_mcp_slug(Some(raw), false, 48, "unknown-tool")
+}
+
+pub(crate) fn resolve_mcp_audit_chain_path_from_val(raw: Option<&str>) -> Option<PathBuf> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
+        return None;
+    }
+    if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
+        return Some(
+            crate::audit::default_home_dir()
+                .join(".ap")
+                .join("mcp_audit.chain.jsonl"),
+        );
+    }
+    Some(PathBuf::from(trimmed))
+}
+
+pub(crate) fn resolve_mcp_audit_chain_path_env() -> Option<PathBuf> {
+    let val = std::env::var("AP_MCP_AUDIT_CHAIN").ok();
+    resolve_mcp_audit_chain_path_from_val(val.as_deref())
+}
+
+pub(crate) fn compute_mcp_call_digest_sha256(client: &str, tool: &str, ok: bool) -> String {
+    let payload = serde_json::to_vec(&json!([client, tool, ok])).unwrap_or_default();
+    let mut hasher = Sha256::new();
+    hasher.update(&payload);
+    format!("{:x}", hasher.finalize())
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct McpClientCounters {
+    pub version: String,
+    pub calls: u64,
+    pub errors: u64,
+    pub denied: u64,
+    pub tools_used: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct McpSessionState {
+    pub active_client: String,
+    pub active_version: String,
+    pub clients: BTreeMap<String, McpClientCounters>,
+    pub audit_chain_override: Option<Option<PathBuf>>,
+    pub chain_appended: u64,
+    pub chain_errors: u64,
+    pub last_chain_error_kind: Option<String>,
+}
+
+impl Default for McpSessionState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl McpSessionState {
+    pub fn new() -> Self {
+        let mut clients = BTreeMap::new();
+        clients.insert(
+            "unknown-client".to_string(),
+            McpClientCounters {
+                version: "unknown".to_string(),
+                ..Default::default()
+            },
+        );
+        Self {
+            active_client: "unknown-client".to_string(),
+            active_version: "unknown".to_string(),
+            clients,
+            audit_chain_override: None,
+            chain_appended: 0,
+            chain_errors: 0,
+            last_chain_error_kind: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_audit_chain_path(path: Option<PathBuf>) -> Self {
+        let mut s = Self::new();
+        s.audit_chain_override = Some(path);
+        s
+    }
+
+    fn effective_audit_chain_path(&self) -> Option<PathBuf> {
+        match &self.audit_chain_override {
+            Some(opt) => opt.clone(),
+            None => resolve_mcp_audit_chain_path_env(),
+        }
+    }
+
+    pub fn capture_initialize(&mut self, req: &Value) {
+        let raw_name = req
+            .pointer("/params/clientInfo/name")
+            .and_then(Value::as_str);
+        let raw_ver = req
+            .pointer("/params/clientInfo/version")
+            .and_then(Value::as_str);
+        let name = sanitize_mcp_client_name(raw_name);
+        let ver = sanitize_mcp_client_version(raw_ver);
+        self.active_client = name.clone();
+        self.active_version = ver.clone();
+        let entry = self.clients.entry(name).or_default();
+        entry.version = ver;
+    }
+
+    pub fn record_tool_call(&mut self, raw_tool: &str, ok: bool, denied: bool) {
+        let client = self.active_client.clone();
+        let ver = self.active_version.clone();
+        let tool = sanitize_mcp_tool_label(raw_tool);
+        {
+            let entry = self.clients.entry(client.clone()).or_default();
+            if entry.version.is_empty() {
+                entry.version = ver;
+            }
+            entry.calls = entry.calls.saturating_add(1);
+            if !ok || denied {
+                entry.errors = entry.errors.saturating_add(1);
+            }
+            if denied {
+                entry.denied = entry.denied.saturating_add(1);
+            }
+            entry.tools_used.insert(tool.clone());
+        }
+
+        if let Some(chain_path) = self.effective_audit_chain_path() {
+            let effective_ok = ok && !denied;
+            let grade = if effective_ok {
+                "OK"
+            } else if denied {
+                "DENIED"
+            } else {
+                "ERR"
+            };
+            let draft = ap_guard::audit_chain::AuditChainDraft {
+                ts_utc: format_utc_iso8601_now(),
+                event: "mcp_tool_call".to_string(),
+                target: format!("{client}:{tool}"),
+                grade: grade.to_string(),
+                digest_sha256: compute_mcp_call_digest_sha256(&client, &tool, effective_ok),
+            };
+            // Fail-open append: never crash or block MCP tool calls, and never leak raw OS paths.
+            match ap_guard::audit_chain::append_chain_entry(&chain_path, &draft) {
+                Ok(_) => {
+                    self.chain_appended = self.chain_appended.saturating_add(1);
+                    self.last_chain_error_kind = None;
+                }
+                Err(err) => {
+                    self.chain_errors = self.chain_errors.saturating_add(1);
+                    let kind = if err.contains("tampered audit chain") {
+                        "tampered_chain"
+                    } else if err.contains("parent-directory traversal") || err.contains("symlink")
+                    {
+                        "unsafe_chain_path"
+                    } else {
+                        "append_failed"
+                    };
+                    self.last_chain_error_kind = Some(kind.to_string());
+                }
+            }
+        }
+    }
+
+    pub fn client_audit_json(&self) -> Value {
+        let active = self
+            .clients
+            .get(&self.active_client)
+            .cloned()
+            .unwrap_or_default();
+        let mut per_client = serde_json::Map::new();
+        for (cname, c) in &self.clients {
+            if cname == "unknown-client" && c.calls == 0 && self.active_client != "unknown-client" {
+                continue;
+            }
+            per_client.insert(
+                cname.clone(),
+                json!({
+                    "version": c.version,
+                    "calls": c.calls,
+                    "errors": c.errors,
+                    "denied": c.denied,
+                    "tools_used": c.tools_used,
+                }),
+            );
+        }
+        let chain_enabled = self.effective_audit_chain_path().is_some();
+        json!({
+            "clientName": self.active_client,
+            "clientVersion": self.active_version,
+            "calls": active.calls,
+            "errors": active.errors,
+            "denied": active.denied,
+            "toolsUsed": active.tools_used,
+            "auditChainEnabled": chain_enabled,
+            "chainAppended": self.chain_appended,
+            "chainErrors": self.chain_errors,
+            "lastChainErrorKind": self.last_chain_error_kind,
+            "clients": Value::Object(per_client),
+        })
+    }
+}
+
+#[cfg(test)]
+fn default_mcp_session() -> &'static Mutex<McpSessionState> {
+    static SESSION: OnceLock<Mutex<McpSessionState>> = OnceLock::new();
+    SESSION.get_or_init(|| Mutex::new(McpSessionState::new()))
+}
+
+fn latest_audit_snapshot_slot() -> &'static Mutex<Value> {
+    static SNAP: OnceLock<Mutex<Value>> = OnceLock::new();
+    SNAP.get_or_init(|| Mutex::new(McpSessionState::new().client_audit_json()))
+}
+
+fn sync_client_audit_snapshot(session: &McpSessionState) -> Value {
+    let snap = session.client_audit_json();
+    if let Ok(mut guard) = latest_audit_snapshot_slot().lock() {
+        *guard = snap.clone();
+    }
+    snap
+}
+
+fn current_client_audit_snapshot() -> Value {
+    latest_audit_snapshot_slot()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| McpSessionState::new().client_audit_json())
+}
+
+#[cfg(test)]
 fn handle_rpc_request(req: &Value, cfg: &McpFilterConfig) -> Option<Value> {
+    let mut guard = default_mcp_session()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    handle_rpc_request_with_session(req, cfg, &mut guard)
+}
+
+pub(crate) fn handle_rpc_request_with_session(
+    req: &Value,
+    cfg: &McpFilterConfig,
+    session: &mut McpSessionState,
+) -> Option<Value> {
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let id_opt = req.get("id").cloned();
 
@@ -5317,6 +5775,8 @@ fn handle_rpc_request(req: &Value, cfg: &McpFilterConfig) -> Option<Value> {
 
     match method {
         "initialize" => {
+            session.capture_initialize(req);
+            let client_audit = sync_client_audit_snapshot(session);
             let client_proto = req
                 .pointer("/params/protocolVersion")
                 .and_then(Value::as_str)
@@ -5342,11 +5802,12 @@ fn handle_rpc_request(req: &Value, cfg: &McpFilterConfig) -> Option<Value> {
                         "name": "agent-primitives",
                         "title": "Agent Primitives",
                         "version": env!("CARGO_PKG_VERSION"),
-                        "description": "Pure-Rust single-binary universal execution core & 38-tool MCP server",
+                        "description": "Pure-Rust single-binary universal execution core & 39-tool MCP server",
                         "websiteUrl": "https://github.com/xgbtxy/ap",
                         "profile": cfg.label(),
                         "toolCount": tool_count,
-                        "prefixSha256": prefix_sha256
+                        "prefixSha256": prefix_sha256,
+                        "clientAudit": client_audit
                     }
                 }
             }))
@@ -5427,6 +5888,8 @@ fn handle_rpc_request(req: &Value, cfg: &McpFilterConfig) -> Option<Value> {
             };
             if let Some(ref allow) = enforced_allow {
                 if !allow.iter().any(|x| x == tname) {
+                    session.record_tool_call(tname, false, true);
+                    sync_client_audit_snapshot(session);
                     return Some(json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -5443,6 +5906,9 @@ fn handle_rpc_request(req: &Value, cfg: &McpFilterConfig) -> Option<Value> {
                         .map(str::trim)
                         .unwrap_or("");
                     if inner.is_empty() || !allow.iter().any(|x| x == inner) {
+                        let audit_tool = if inner.is_empty() { tname } else { inner };
+                        session.record_tool_call(audit_tool, false, true);
+                        sync_client_audit_snapshot(session);
                         return Some(json!({
                             "jsonrpc": "2.0",
                             "id": id,
@@ -5461,9 +5927,21 @@ fn handle_rpc_request(req: &Value, cfg: &McpFilterConfig) -> Option<Value> {
             if let Value::Object(ref mut map) = targs {
                 map.retain(|_, v| !v.is_null());
             }
+            sync_client_audit_snapshot(session);
             let t0 = std::time::Instant::now();
-            let (ok, text) = dispatch_tool_call(tname, &targs);
+            let (ok, mut text) = dispatch_tool_call(tname, &targs);
             let elapsed_ms = t0.elapsed().as_millis() as u64;
+            let guard_denied = !ok && (text.contains("[GUARD BLOCKED") || text.contains("BLOCKED"));
+            session.record_tool_call(tname, ok, guard_denied);
+            let updated_audit = sync_client_audit_snapshot(session);
+            if ok && tname == "ap_discover" {
+                if let Ok(Value::Object(mut disc_obj)) = serde_json::from_str::<Value>(&text) {
+                    disc_obj.insert("clientAudit".to_string(), updated_audit);
+                    if let Ok(pretty) = serde_json::to_string_pretty(&disc_obj) {
+                        text = pretty;
+                    }
+                }
+            }
             let err_note = if ok {
                 None
             } else {
@@ -5630,6 +6108,7 @@ pub fn run_mcp_stdio_with_config(cli_profile: &str, cli_tools: &str) -> i32 {
     let stdout = io::stdout();
     let mut reader = stdin.lock();
     let mut writer = stdout.lock();
+    let mut session = McpSessionState::new();
 
     loop {
         let mut line = String::new();
@@ -5663,7 +6142,7 @@ pub fn run_mcp_stdio_with_config(cli_profile: &str, cli_tools: &str) -> i32 {
                 break;
             }
             if let Ok(req) = serde_json::from_slice::<Value>(&body) {
-                if let Some(resp) = handle_rpc_request(&req, &cfg) {
+                if let Some(resp) = handle_rpc_request_with_session(&req, &cfg, &mut session) {
                     let s = resp.to_string();
                     let _ = write!(writer, "Content-Length: {}\r\n\r\n{}", s.len(), s);
                     let _ = writer.flush();
@@ -5674,7 +6153,7 @@ pub fn run_mcp_stdio_with_config(cli_profile: &str, cli_tools: &str) -> i32 {
 
         // Mode B: Standard MCP 2024-11-05 / 2025-03-26 newline-delimited JSON-RPC
         if let Ok(req) = serde_json::from_str::<Value>(trimmed) {
-            if let Some(resp) = handle_rpc_request(&req, &cfg) {
+            if let Some(resp) = handle_rpc_request_with_session(&req, &cfg, &mut session) {
                 let _ = writeln!(writer, "{resp}");
                 let _ = writer.flush();
             }
@@ -5713,17 +6192,148 @@ mod mcp_schema_tests {
     fn full_37_tool_mcp_catalog_fits_within_pi_inline_budget() {
         let catalog = mcp_tools_schema();
         let arr = catalog.as_array().unwrap();
-        assert_eq!(arr.len(), 38);
+        assert_eq!(arr.len(), 39);
         let est_tokens = estimate_pi_codemode_tokens(arr);
         assert!(
             est_tokens < 7000,
-            "38-tool Pi codemode declaration estimate too large: {est_tokens} tokens (expected <7000)"
+            "39-tool Pi codemode declaration estimate too large: {est_tokens} tokens (expected <7000)"
         );
         let raw_bytes = catalog.to_string().len();
         assert!(
-            raw_bytes < 36_000,
-            "raw 38-tool catalog payload too large: {raw_bytes}B"
+            raw_bytes < 37_000,
+            "raw 39-tool catalog payload too large: {raw_bytes}B"
         );
+    }
+
+    fn collect_forbidden_schema_keys(v: &Value, path: &str, out: &mut Vec<String>) {
+        match v {
+            Value::Object(map) => {
+                for (k, child) in map {
+                    if matches!(k.as_str(), "anyOf" | "oneOf" | "allOf" | "$ref" | "not") {
+                        out.push(format!("{path}/{k}"));
+                    }
+                    collect_forbidden_schema_keys(child, &format!("{path}/{k}"), out);
+                }
+            }
+            Value::Array(arr) => {
+                for (i, child) in arr.iter().enumerate() {
+                    collect_forbidden_schema_keys(child, &format!("{path}[{i}]"), out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn all_tool_input_schemas_are_strictly_flat_zero_anyof_oneof_ref() {
+        let mut catalogs = vec![mcp_tools_schema()];
+        for p in [
+            McpProfile::Core,
+            McpProfile::Scoped,
+            McpProfile::Audit,
+            McpProfile::Deferred,
+        ] {
+            catalogs.push(mcp_tools_for_profile(p));
+        }
+        let mut checked = 0usize;
+        for cat in &catalogs {
+            for t in cat.as_array().unwrap() {
+                let name = t["name"].as_str().unwrap_or("?");
+                let mut hits = Vec::new();
+                collect_forbidden_schema_keys(&t["inputSchema"], name, &mut hits);
+                collect_forbidden_schema_keys(&t["outputSchema"], name, &mut hits);
+                assert!(hits.is_empty(), "non-flat schema constructs: {hits:?}");
+                assert_eq!(t["inputSchema"]["type"], "object", "{name}");
+                checked += 1;
+            }
+        }
+        assert!(checked >= 39);
+        let raw = mcp_tools_schema().to_string();
+        for bad in ["\"anyOf\"", "\"oneOf\"", "\"$ref\""] {
+            assert!(!raw.contains(bad), "catalog contains {bad}");
+        }
+    }
+
+    #[test]
+    fn ap_run_batch_is_wired_into_catalog_profiles_annotations_and_dispatch() {
+        let all = mcp_tools_schema();
+        let t = all
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "ap_run_batch")
+            .expect("ap_run_batch in full catalog");
+        assert_eq!(t["inputSchema"]["required"], json!(["steps"]));
+        assert_eq!(
+            t["inputSchema"]["properties"]["steps"]["items"]["required"],
+            json!(["id", "cmd"])
+        );
+        assert_eq!(t["annotations"]["destructiveHint"], false);
+        assert_eq!(t["annotations"]["readOnlyHint"], false);
+        assert_eq!(t["outputSchema"]["type"], "object");
+        let core = mcp_tools_for_profile(McpProfile::Core);
+        assert!(core
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "ap_run_batch"));
+
+        let td = tempfile::tempdir().unwrap();
+        std::fs::write(td.path().join("a.txt"), "x1\nx2\nx3\n").unwrap();
+        let cwd = td.path().to_string_lossy().to_string();
+        let (ok, text) = dispatch_tool_call(
+            "ap_run_batch",
+            &json!({
+                "cwd": cwd,
+                "steps": [
+                    {"id": "count", "cmd": "wc -l a.txt"},
+                    {"id": "tail", "cmd": "tail -n 1 a.txt", "depends_on": ["count"]}
+                ]
+            }),
+        );
+        assert!(ok, "{text}");
+        assert!(
+            text.contains("3 a.txt") && text.contains("\nx3\n"),
+            "{text}"
+        );
+        assert!(text.contains("builtin=2 exec=0"), "{text}");
+        assert!(text.len() <= crate::batch::DEFAULT_INLINE_BUDGET);
+
+        let (ok_c, text_c) = dispatch_tool_call(
+            "ap_run_batch",
+            &json!({
+                "cwd": cwd,
+                "steps": [
+                    {"id": "a", "cmd": "ls", "depends_on": ["b"]},
+                    {"id": "b", "cmd": "ls", "depends_on": ["a"]}
+                ]
+            }),
+        );
+        assert!(!ok_c && text_c.contains("cycle"), "{text_c}");
+
+        let (ok_r, text_r) = dispatch_tool_call(
+            "ap_run_batch",
+            &json!({
+                "cwd": cwd,
+                "steps": [
+                    {"id": "safe", "cmd": "ls"},
+                    {"id": "evil", "cmd": "git push origin main --force"}
+                ]
+            }),
+        );
+        assert!(
+            !ok_r && text_r.contains("BLOCKED") && text_r.contains("0/2 steps executed"),
+            "{text_r}"
+        );
+    }
+
+    #[test]
+    fn mcp_inline_budget_defaults_to_8800_bytes() {
+        if std::env::var("AP_MCP_INLINE_BUDGET").is_err() {
+            assert_eq!(mcp_inline_budget(), 8800);
+        }
+        let capped = crate::batch::cap_inline_text(&"z".repeat(50_000), mcp_inline_budget());
+        assert!(capped.len() <= mcp_inline_budget());
     }
 
     #[test]
@@ -6271,5 +6881,233 @@ contract Vault {
                 .as_str()
                 .unwrap_or("")
                 .contains("require(")));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_client_info_capture_strips_pii_paths_secrets_and_falls_back_cleanly() {
+        assert_eq!(sanitize_mcp_client_name(None), "unknown-client");
+        assert_eq!(sanitize_mcp_client_name(Some("   ")), "unknown-client");
+        assert_eq!(sanitize_mcp_client_name(Some("../../..")), "unknown-client");
+        assert_eq!(
+            sanitize_mcp_client_name(Some("alice@corp.internal")),
+            "unknown-client"
+        );
+        assert_eq!(
+            sanitize_mcp_client_name(Some("/Users/alice/.local/bin/claude-code")),
+            "claude-code"
+        );
+        assert_eq!(
+            sanitize_mcp_client_name(Some(r"C:\ProgramData\bob\bin\codex-cli.exe")),
+            "codex-cli.exe"
+        );
+        let dyn_secret = format!("sk-proj-{}", "Ab12".repeat(6));
+        assert_eq!(
+            sanitize_mcp_client_name(Some(&format!("cursor\u{202E}\n:agent-{dyn_secret}"))),
+            "cursor-agent"
+        );
+        assert_eq!(
+            sanitize_mcp_client_version(Some("2.39.0-rc.1+build.7\n\u{200B}")),
+            "2.39.0-rc.1+build.7"
+        );
+        assert_eq!(sanitize_mcp_client_version(None), "unknown");
+
+        // AP_MCP_AUDIT_CHAIN resolution: "1" -> ~/.ap/mcp_audit.chain.jsonl, "0"/empty -> None, explicit -> PathBuf
+        let default_p = resolve_mcp_audit_chain_path_from_val(Some("1")).expect("1 enables chain");
+        assert!(
+            default_p.ends_with("mcp_audit.chain.jsonl"),
+            "{default_p:?}"
+        );
+        assert!(resolve_mcp_audit_chain_path_from_val(Some("0")).is_none());
+        assert!(resolve_mcp_audit_chain_path_from_val(Some("")).is_none());
+        assert_eq!(
+            resolve_mcp_audit_chain_path_from_val(Some("custom/audit.chain.jsonl")).unwrap(),
+            PathBuf::from("custom/audit.chain.jsonl")
+        );
+    }
+
+    #[test]
+    fn mcp_per_client_audit_appends_zero_pii_blake3_chain_surfaces_metadata_and_rejects_tamper() {
+        let td = tempfile::tempdir().unwrap();
+        let chain_path = td.path().join("mcp_audit.chain.jsonl");
+        let mut session = McpSessionState::with_audit_chain_path(Some(chain_path.clone()));
+        let audit_cfg = McpFilterConfig::from_profile(McpProfile::Audit);
+
+        // 1. Initialize with adversarial PII/path/control clientInfo -> stripped to basename
+        let init_resp = handle_rpc_request_with_session(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "clientInfo": {
+                        "name": "/Users/leaky_user/private/antigravity-ide\u{202E}",
+                        "version": "2.39.0"
+                    }
+                }
+            }),
+            &audit_cfg,
+            &mut session,
+        )
+        .unwrap();
+        let init_audit = &init_resp["result"]["serverInfo"]["clientAudit"];
+        assert_eq!(init_audit["clientName"], "antigravity-ide");
+        assert_eq!(init_audit["clientVersion"], "2.39.0");
+        assert_eq!(init_audit["auditChainEnabled"], true);
+        assert_eq!(init_audit["calls"], 0);
+
+        // 2. Call permitted tool (`ap_orient`) with sensitive-looking args that MUST NOT leak into chain
+        let canary_secret = format!("sk-proj-{}", "Zx98".repeat(6));
+        let canary_path = "/Users/leaky_user/private_vault_dir/secret_payload.txt";
+        let orient_resp = handle_rpc_request_with_session(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "ap_orient",
+                    "arguments": {
+                        "path": td.path().to_string_lossy(),
+                        "canary_secret_arg": canary_secret,
+                        "canary_path_arg": canary_path
+                    }
+                }
+            }),
+            &audit_cfg,
+            &mut session,
+        )
+        .unwrap();
+        assert_eq!(orient_resp["result"]["isError"], false);
+
+        // 3. Call disallowed tool (`ap_exec`) under `audit` profile -> denied=1, errors=1
+        let denied_resp = handle_rpc_request_with_session(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "ap_exec",
+                    "arguments": { "cmd": format!("echo {canary_secret}") }
+                }
+            }),
+            &audit_cfg,
+            &mut session,
+        )
+        .unwrap();
+        assert_eq!(denied_resp["error"]["code"], -32602);
+
+        // 4. Switch to Full profile on same session and verify `ap_discover` surfaces live `clientAudit`
+        //    WITHOUT increasing `mcp_tools_schema()` byte size above 37_000B!
+        let schema_bytes = mcp_tools_schema().to_string().len();
+        println!("MCP_SCHEMA_BYTES={schema_bytes}");
+        assert!(
+            schema_bytes <= 37_000,
+            "mcp_tools_schema() exceeded 37,000B ceiling: {schema_bytes}B"
+        );
+        let full_cfg = McpFilterConfig::from_profile(McpProfile::Full);
+        let disc_resp = handle_rpc_request_with_session(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "ap_discover",
+                    "arguments": { "query": "ap_orient", "limit": 1 }
+                }
+            }),
+            &full_cfg,
+            &mut session,
+        )
+        .unwrap();
+        let sc_audit = &disc_resp["result"]["structuredContent"]["clientAudit"];
+        assert_eq!(sc_audit["clientName"], "antigravity-ide");
+        assert_eq!(sc_audit["calls"], 3);
+        assert_eq!(sc_audit["errors"], 1);
+        assert_eq!(sc_audit["denied"], 1);
+        assert_eq!(
+            sc_audit["toolsUsed"],
+            json!(["ap_discover", "ap_exec", "ap_orient"])
+        );
+        assert_eq!(sc_audit["clients"]["antigravity-ide"]["calls"], json!(3));
+        assert_eq!(sc_audit["clients"]["antigravity-ide"]["denied"], json!(1));
+
+        // 5. Verify BLAKE3 audit chain file integrity & strict ZERO-PII guarantee
+        let raw_chain = std::fs::read_to_string(&chain_path).unwrap();
+        assert!(
+            !raw_chain.contains(&canary_secret),
+            "raw secret leaked: {raw_chain}"
+        );
+        assert!(
+            !raw_chain.contains("leaky_user"),
+            "user path leaked: {raw_chain}"
+        );
+        assert!(
+            !raw_chain.contains("secret_payload"),
+            "arg path leaked: {raw_chain}"
+        );
+        assert!(
+            !raw_chain.contains(&td.path().to_string_lossy().to_string()),
+            "workspace path leaked: {raw_chain}"
+        );
+
+        let verified = ap_guard::audit_chain::verify_chain_file(&chain_path)
+            .expect("BLAKE3 MCP audit chain must verify cleanly");
+        assert_eq!(verified.entry_count, 3);
+        assert_eq!(verified.entries[0].event, "mcp_tool_call");
+        assert_eq!(verified.entries[0].target, "antigravity-ide:ap_orient");
+        assert_eq!(verified.entries[0].grade, "OK");
+        assert_eq!(
+            verified.entries[0].digest_sha256,
+            compute_mcp_call_digest_sha256("antigravity-ide", "ap_orient", true)
+        );
+        assert_eq!(verified.entries[1].target, "antigravity-ide:ap_exec");
+        assert_eq!(verified.entries[1].grade, "DENIED");
+        assert_eq!(
+            verified.entries[1].digest_sha256,
+            compute_mcp_call_digest_sha256("antigravity-ide", "ap_exec", false)
+        );
+        assert_eq!(verified.entries[2].target, "antigravity-ide:ap_discover");
+        assert_eq!(verified.entries[2].grade, "OK");
+
+        // 6. Tamper with line 2 (`DENIED` -> `OK`) -> `verify_chain_file` MUST reject with exact coords,
+        //    and subsequent MCP calls MUST fail-open while preserving tamper evidence on disk!
+        let tampered = raw_chain.replacen("\"grade\":\"DENIED\"", "\"grade\":\"OK\"", 1);
+        assert_ne!(tampered, raw_chain);
+        std::fs::write(&chain_path, &tampered).unwrap();
+
+        let tamper_err = ap_guard::audit_chain::verify_chain_file(&chain_path)
+            .expect_err("tampered MCP audit chain must be rejected");
+        assert_eq!(tamper_err.line, 2);
+        assert_eq!(tamper_err.seq, Some(2));
+        assert_eq!(tamper_err.kind, "HASH-MISMATCH");
+
+        let post_tamper_resp = handle_rpc_request_with_session(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "ap_discover",
+                    "arguments": { "query": "ap_read", "limit": 1 }
+                }
+            }),
+            &full_cfg,
+            &mut session,
+        )
+        .unwrap();
+        assert_eq!(
+            post_tamper_resp["result"]["isError"], false,
+            "MCP server must fail-open when audit chain is tampered"
+        );
+        let post_audit = &post_tamper_resp["result"]["structuredContent"]["clientAudit"];
+        assert_eq!(post_audit["chainErrors"], 1);
+        assert_eq!(post_audit["lastChainErrorKind"], "tampered_chain");
+        // Disk file still holds tampered evidence (not silently overwritten)
+        assert!(ap_guard::audit_chain::verify_chain_file(&chain_path).is_err());
     }
 }

@@ -13,6 +13,7 @@ name = "atlas"
 path = "src/main.rs"
 
 [dependencies]
+blake3.workspace = true
 clap.workspace = true
 encoding_rs.workspace = true
 ignore.workspace = true

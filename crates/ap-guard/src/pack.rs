@@ -248,6 +248,23 @@ pub fn run_pack_audit(
         }
     }
 
+    let chain_path = dir.join(crate::audit_chain::AUDIT_CHAIN_FILENAME);
+    if fs::symlink_metadata(&chain_path).is_ok() {
+        if let Err(err) = crate::audit_chain::verify_chain_file(&chain_path) {
+            let file_label = if err.line > 0 {
+                format!("{}:L{}", crate::audit_chain::AUDIT_CHAIN_FILENAME, err.line)
+            } else {
+                crate::audit_chain::AUDIT_CHAIN_FILENAME.to_string()
+            };
+            issues.push(PackIssue {
+                severity: "ERROR".into(),
+                kind: "AUDIT-CHAIN-TAMPERED".into(),
+                file: file_label,
+                detail: err.to_string(),
+            });
+        }
+    }
+
     for (hi, req_h) in required_headers.iter().enumerate() {
         if !header_seen[hi] {
             issues.push(PackIssue {
@@ -302,5 +319,55 @@ pub fn run_pack_audit(
         0
     } else {
         2
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audit_chain::{build_chain_jsonl, AuditChainDraft, AUDIT_CHAIN_FILENAME};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn pack_audit_verifies_valid_audit_chain_and_blocks_tampered_chain_with_exit_2() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "ap_guard_pack_chain_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let artifact = dir.join("summary.md");
+        fs::write(&artifact, "# Compliance Summary\nClean evidence bundle.\n").unwrap();
+        let art_sha = sha256_file(&artifact).unwrap();
+        fs::write(dir.join("manifest.txt"), format!("summary.md  {art_sha}\n")).unwrap();
+
+        // 1. Bundle without audit.chain.jsonl passes
+        assert_eq!(run_pack_audit(&dir, None, &[], true), 0);
+
+        // 2. Bundle with valid BLAKE3 audit.chain.jsonl passes
+        let valid_chain = build_chain_jsonl(&[AuditChainDraft {
+            ts_utc: "2026-12-08T10:00:00Z".into(),
+            event: "pack_artifact".into(),
+            target: "summary.md".into(),
+            grade: "A".into(),
+            digest_sha256: art_sha,
+        }])
+        .unwrap();
+        let chain_path = dir.join(AUDIT_CHAIN_FILENAME);
+        fs::write(&chain_path, &valid_chain).unwrap();
+        assert_eq!(run_pack_audit(&dir, None, &[], true), 0);
+
+        // 3. Tamper grade inside audit.chain.jsonl -> exit 2 (AUDIT-CHAIN-TAMPERED)
+        let tampered = valid_chain.replace("\"grade\":\"A\"", "\"grade\":\"F\"");
+        fs::write(&chain_path, tampered).unwrap();
+        assert_eq!(run_pack_audit(&dir, None, &[], true), 2);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

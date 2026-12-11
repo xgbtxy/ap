@@ -6,6 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Zero-race, zero-dependency Win32 Job Object sandbox & process-tree runner with RAM/CPU caps, NTFS reparse guard, secret env scrubbing, restricted token, Low-Integrity MIC, UI restrictions, fork-bomb & output-bomb ceilings, priority/EcoQoS scheduling, and unprivileged offline blackholing."
+description = "Zero-race, zero-dependency Win32 Job Object sandbox & process-tree runner with RAM/CPU caps, NTFS reparse guard, secret env scrubbing, restricted token, Low-Integrity MIC, UI restrictions, fork-bomb & output-bomb ceilings, priority/EcoQoS scheduling, 150ms orphan-pipe anti-hang (--pipe-grace-ms), and unprivileged offline blackholing."
 
 [dependencies]

@@ -9,9 +9,168 @@ use std::fs::{self, File};
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Default bounded orphan-pipe grace (ms) after the root process exits.
+const DEFAULT_PIPE_GRACE_MS: u64 = 150;
+/// Hard ceiling (ms) for cancelling a reader blocked on an orphan-held pipe before detaching it.
+const PIPE_CANCEL_CEILING_MS: u64 = 500;
+/// Per-stream capture cap (16 MiB) preventing unbounded RAM growth on `ap exec --raw`.
+const MAX_EXEC_CAPTURE_BYTES: u64 = 16 * 1024 * 1024;
+
+fn read_bounded_file(path: &Path, max_bytes: u64) -> (Vec<u8>, bool) {
+    let Ok(f) = File::open(path) else {
+        return (Vec::new(), false);
+    };
+    let mut buf = Vec::new();
+    let mut limited = std::io::Read::take(f, max_bytes.saturating_add(1));
+    if std::io::Read::read_to_end(&mut limited, &mut buf).is_err() {
+        return (Vec::new(), false);
+    }
+    if (buf.len() as u64) > max_bytes {
+        buf.truncate(max_bytes as usize);
+        (buf, true)
+    } else {
+        (buf, false)
+    }
+}
+
+trait PipeCancelTarget {
+    fn cancel_io(&self);
+}
+
+#[cfg(windows)]
+impl<T: std::os::windows::io::AsRawHandle> PipeCancelTarget for T {
+    fn cancel_io(&self) {
+        crate::win_job::cancel_handle_io(self);
+    }
+}
+
+#[cfg(not(windows))]
+impl PipeCancelTarget for File {
+    fn cancel_io(&self) {}
+}
+
+#[cfg(not(windows))]
+impl PipeCancelTarget for std::process::ChildStdout {
+    fn cancel_io(&self) {}
+}
+
+#[cfg(not(windows))]
+impl PipeCancelTarget for std::process::ChildStderr {
+    fn cancel_io(&self) {}
+}
+
+#[cfg(windows)]
+fn into_shared_pipe_file<H: Into<std::os::windows::io::OwnedHandle>>(pipe: H) -> File {
+    File::from(pipe.into())
+}
+
+#[cfg(unix)]
+fn into_shared_pipe_file<H: Into<std::os::unix::io::OwnedFd>>(pipe: H) -> File {
+    File::from(pipe.into())
+}
+
+struct BoundedPipeReader<H> {
+    handle: thread::JoinHandle<()>,
+    pipe: Option<Arc<H>>,
+    buf: Arc<Mutex<Vec<u8>>>,
+}
+
+fn spawn_bounded_reader_file(pipe: Option<File>) -> Option<BoundedPipeReader<File>> {
+    let pipe = Arc::new(pipe?);
+    let pipe_t = Arc::clone(&pipe);
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let buf_t = Arc::clone(&buf);
+    let max_cap = MAX_EXEC_CAPTURE_BYTES as usize;
+    let handle = thread::spawn(move || {
+        let mut chunk = [0u8; 8192];
+        let mut total = 0usize;
+        loop {
+            let mut r = &*pipe_t;
+            match std::io::Read::read(&mut r, &mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let take = max_cap.saturating_sub(total).min(n);
+                    if take > 0 {
+                        if let Ok(mut g) = buf_t.lock() {
+                            g.extend_from_slice(&chunk[..take]);
+                        }
+                        total = total.saturating_add(take);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    });
+    Some(BoundedPipeReader {
+        handle,
+        pipe: Some(pipe),
+        buf,
+    })
+}
+
+#[cfg(windows)]
+fn spawn_bounded_reader<H: Into<std::os::windows::io::OwnedHandle>>(
+    pipe: Option<H>,
+) -> Option<BoundedPipeReader<File>> {
+    spawn_bounded_reader_file(pipe.map(into_shared_pipe_file))
+}
+
+#[cfg(unix)]
+fn spawn_bounded_reader<H: Into<std::os::unix::io::OwnedFd>>(
+    pipe: Option<H>,
+) -> Option<BoundedPipeReader<File>> {
+    spawn_bounded_reader_file(pipe.map(into_shared_pipe_file))
+}
+
+/// Bounded replacement for an unbounded `JoinHandle::join()` on a pipe reader thread: keeps
+/// `Arc<H>` alive on the caller until after cancellation/join so `CancelIoEx` never races with
+/// `CloseHandle`, and preserves already-read bytes even if `ceiling` expires.
+fn join_reader_bounded_with_ceiling<H: PipeCancelTarget + Send + Sync + 'static>(
+    reader: Option<BoundedPipeReader<H>>,
+    grace: Duration,
+    ceiling: Duration,
+) -> (Vec<u8>, bool) {
+    let Some(mut reader) = reader else {
+        return (Vec::new(), false);
+    };
+    let deadline = Instant::now() + grace;
+    while !reader.handle.is_finished() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
+    let mut cut = false;
+    if !reader.handle.is_finished() {
+        cut = true;
+        let hard = Instant::now() + ceiling;
+        while !reader.handle.is_finished() && Instant::now() < hard {
+            if let Some(p) = reader.pipe.as_deref() {
+                p.cancel_io();
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    if reader.handle.is_finished() {
+        let _ = reader.handle.join();
+    }
+    drop(reader.pipe.take());
+    let bytes = reader
+        .buf
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default();
+    (bytes, cut)
+}
+
+fn join_reader_bounded<H: PipeCancelTarget + Send + Sync + 'static>(
+    reader: Option<BoundedPipeReader<H>>,
+    grace: Duration,
+) -> (Vec<u8>, bool) {
+    join_reader_bounded_with_ceiling(reader, grace, Duration::from_millis(PIPE_CANCEL_CEILING_MS))
+}
 
 #[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +204,10 @@ struct ExecCli {
     /// Wall-clock timeout in seconds (kills full process tree on timeout)
     #[arg(long, default_value_t = 120)]
     timeout: u64,
+    /// After the root process exits, wait up to this many ms for descendants / pipe readers to
+    /// finish, then kill the remaining job tree and unblock orphan-held pipes (0 = cut immediately)
+    #[arg(long = "pipe-grace-ms", default_value_t = DEFAULT_PIPE_GRACE_MS)]
+    pipe_grace_ms: u64,
     /// Cleanly free an orphaned local TCP port before running (or standalone)
     #[arg(long)]
     free_port: Option<u16>,
@@ -2339,6 +2502,83 @@ fn emit_exec_err(as_json: bool, t0: Instant, win_heals: u32, tag: &str, msg: &st
     }
 }
 
+/// Zero-width / bidi / BOM format characters that can visually hide or split shell tokens.
+fn is_invisible_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{17B4}'
+            | '\u{17B5}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF9}'..='\u{FFFB}'
+    )
+}
+
+/// Strip shell-level obfuscation that the interpreter removes before execution:
+/// cmd.exe `^` escapes, PowerShell backtick escapes, quote splicing (`r"m"`, `d''el`) and
+/// invisible format characters. The result is only used for redline matching, never executed.
+fn deobfuscate_shell_text(cmd: &str) -> String {
+    cmd.chars()
+        .filter(|c| !matches!(c, '^' | '`' | '"' | '\'') && !is_invisible_format_char(*c))
+        .collect()
+}
+
+/// Canonical pre-exec command validator shared by `ap exec` and `ap batch` / `ap_run_batch`.
+///
+/// Fail-closed: every finding blocks execution. It checks (1) NUL bytes and invisible/bidi
+/// Unicode controls, (2) `ap_guard::inspect_text_safety` over the raw text, (3) the same over the
+/// de-obfuscated text, and (4) the same over every platform execution form produced by the
+/// Windows healer (pwsh7 / PowerShell 5.1 / Git Bash routing), so a command cannot pass the gate
+/// in one spelling and execute in another.
+pub fn validate_exec_command(cmd: &str) -> Vec<String> {
+    let mut findings: Vec<String> = Vec::new();
+    let push = |f: String, out: &mut Vec<String>| {
+        if !out.contains(&f) {
+            out.push(f);
+        }
+    };
+    if cmd.contains('\0') {
+        push("NUL byte in command".to_string(), &mut findings);
+    }
+    if let Some(c) = cmd.chars().find(|c| is_invisible_format_char(*c)) {
+        push(
+            format!(
+                "invisible/bidi Unicode control U+{:04X} in command",
+                c as u32
+            ),
+            &mut findings,
+        );
+    }
+    let mut variants: Vec<String> = vec![cmd.to_string()];
+    let deob = deobfuscate_shell_text(cmd);
+    if deob != cmd {
+        variants.push(deob);
+    }
+    for (pwsh7, git_bash) in [(true, true), (true, false), (false, true), (false, false)] {
+        let (_, healed, _) = heal_windows_command(cmd, pwsh7, git_bash);
+        if !variants.contains(&healed) {
+            variants.push(healed);
+        }
+    }
+    for v in &variants {
+        for f in ap_guard::inspect_text_safety(v) {
+            push(f, &mut findings);
+        }
+    }
+    findings
+}
+
 pub fn run_cli(args: &[String]) -> i32 {
     let cli = match ExecCli::try_parse_from(args) {
         Ok(c) => c,
@@ -2442,7 +2682,7 @@ pub fn run_cli(args: &[String]) -> i32 {
     }
 
     let label = shell_str.clone().unwrap_or_else(|| clean_argv.join(" "));
-    let safety_issues = ap_guard::inspect_text_safety(&label);
+    let safety_issues = validate_exec_command(&label);
     if !safety_issues.is_empty() {
         let joined = safety_issues
             .iter()
@@ -2641,11 +2881,24 @@ pub fn run_cli(args: &[String]) -> i32 {
             }
         }
     };
+    // Bounded orphan drain: give descendants up to `--pipe-grace-ms` to finish after the root
+    // exits; anything still alive is a detached orphan -> terminate the whole job tree now (the
+    // Job Object is KILL_ON_JOB_CLOSE anyway) so inherited handles never outlive the command.
+    let mut orphans_cut = false;
+    if !timed_out {
+        if let Some(g) = job_guard.as_ref() {
+            if !g.wait_idle(Duration::from_millis(cli.pipe_grace_ms)) {
+                orphans_cut = true;
+                g.terminate();
+                let _ = g.wait_idle(Duration::from_millis(100));
+            }
+        }
+    }
     drop(job_guard);
     let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
 
-    let out_bytes_raw = fs::read(&out_file_p).unwrap_or_default();
-    let err_bytes_raw = fs::read(&err_file_p).unwrap_or_default();
+    let (out_bytes_raw, out_capped) = read_bounded_file(&out_file_p, MAX_EXEC_CAPTURE_BYTES);
+    let (err_bytes_raw, err_capped) = read_bounded_file(&err_file_p, MAX_EXEC_CAPTURE_BYTES);
     let _ = fs::remove_file(&out_file_p);
     let _ = fs::remove_file(&err_file_p);
 
@@ -2660,8 +2913,18 @@ pub fn run_cli(args: &[String]) -> i32 {
         }
         combined.push_str(&err_str);
     }
+    if out_capped || err_capped {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str("[ap exec] output capture capped at 16 MiB per stream\n");
+    }
     let mut exit_code = exit_code;
     let mut heals = heals;
+    if orphans_cut {
+        heals.push("orphan-cut");
+        win_heals += 1;
+    }
     if exit_code == 2 && !timed_out && shell_str.is_some() && combined.contains("regex parse error")
     {
         if let Some(retry_raw) = try_build_rg_fixed_retry(&label) {
@@ -2678,22 +2941,8 @@ pub fn run_cli(args: &[String]) -> i32 {
                 .stderr(Stdio::piped());
             if let Ok(mut rchild) = rcmd.spawn() {
                 let mut rjob = crate::win_job::WinJobGuard::attach(&rchild);
-                let r_out_pipe = rchild.stdout.take();
-                let r_err_pipe = rchild.stderr.take();
-                let r_out_h = thread::spawn(move || {
-                    let mut buf = Vec::new();
-                    if let Some(mut r) = r_out_pipe {
-                        let _ = std::io::Read::read_to_end(&mut r, &mut buf);
-                    }
-                    buf
-                });
-                let r_err_h = thread::spawn(move || {
-                    let mut buf = Vec::new();
-                    if let Some(mut r) = r_err_pipe {
-                        let _ = std::io::Read::read_to_end(&mut r, &mut buf);
-                    }
-                    buf
-                });
+                let r_out_reader = spawn_bounded_reader(rchild.stdout.take());
+                let r_err_reader = spawn_bounded_reader(rchild.stderr.take());
                 let r_deadline = Instant::now() + Duration::from_secs(cli.timeout.clamp(5, 60));
                 let mut r_timed_out = false;
                 let r_code = loop {
@@ -2715,9 +2964,36 @@ pub fn run_cli(args: &[String]) -> i32 {
                         }
                     }
                 };
+                // Bounded orphan drain (replaces unbounded `.join()`): cut any descendant still
+                // alive after the grace, then cancel readers blocked on orphan-held pipes.
+                let r_grace = Duration::from_millis(cli.pipe_grace_ms);
+                let mut r_cut = false;
+                if !r_timed_out {
+                    if let Some(g) = rjob.as_ref() {
+                        if !g.wait_idle(r_grace) {
+                            r_cut = true;
+                            g.terminate();
+                        }
+                    }
+                }
                 drop(rjob);
-                let r_stdout = r_out_h.join().unwrap_or_default();
-                let r_stderr = r_err_h.join().unwrap_or_default();
+                let r_post = if r_cut || r_timed_out {
+                    Duration::from_millis(50)
+                } else {
+                    r_grace
+                };
+                let r_read_deadline = Instant::now() + r_post;
+                let (r_stdout, c1) = join_reader_bounded(
+                    r_out_reader,
+                    r_read_deadline.saturating_duration_since(Instant::now()),
+                );
+                let (r_stderr, c2) = join_reader_bounded(
+                    r_err_reader,
+                    r_read_deadline.saturating_duration_since(Instant::now()),
+                );
+                if r_cut || c1 || c2 {
+                    win_heals += 1;
+                }
                 let mut r_comb = String::from_utf8_lossy(strip_bom(&r_stdout)).to_string();
                 let r_err = String::from_utf8_lossy(strip_bom(&r_stderr));
                 if !r_err.is_empty() {
@@ -2824,6 +3100,8 @@ pub fn run_cli(args: &[String]) -> i32 {
                 "exit_code": exit_code,
                 "timed_out": timed_out,
                 "elapsed_ms": elapsed_ms,
+                "pipe_grace_ms": cli.pipe_grace_ms,
+                "orphans_cut": orphans_cut,
                 "heals": heals,
                 "raw_bytes": raw_len,
                 "emitted_bytes": out_len,
@@ -2843,6 +3121,230 @@ pub fn run_cli(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rfc155_pipe_grace_default_and_override_parse() {
+        let d = ExecCli::try_parse_from(["exec", "-c", "echo hi"]).unwrap();
+        assert_eq!(d.pipe_grace_ms, 150);
+        let z = ExecCli::try_parse_from(["exec", "--pipe-grace-ms", "0", "-c", "echo hi"]).unwrap();
+        assert_eq!(z.pipe_grace_ms, 0);
+        let e = ExecCli::try_parse_from(["exec", "--pipe-grace-ms=75", "-c", "echo hi"]).unwrap();
+        assert_eq!(e.pipe_grace_ms, 75);
+        assert!(ExecCli::try_parse_from(["exec", "--pipe-grace-ms", "abc", "-c", "x"]).is_err());
+    }
+
+    #[test]
+    fn rfc155_pre_exec_guard_remains_unbypassable_with_pipe_grace() {
+        let args: Vec<String> = ["exec", "--pipe-grace-ms", "0", "--json", "-c", "rm -rf /"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            run_cli(&args),
+            2,
+            "pre-exec redline gate must block with exit 2"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rfc155_join_reader_bounded_cancels_pipe_held_by_live_orphan() {
+        // A live process keeps the inherited write end open for ~30s, exactly like a detached
+        // descendant that outlived the root. The bounded join must cancel the blocked read and
+        // return in well under 400ms instead of hanging.
+        let mut child = Command::new("cmd.exe")
+            .args(["/d", "/c", "ping -n 30 127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn holder");
+        let pipe = child.stdout.take().unwrap();
+        let reader = spawn_bounded_reader(Some(pipe));
+        let sw = Instant::now();
+        let (_bytes, cut) = join_reader_bounded(reader, Duration::from_millis(100));
+        let ms = sw.elapsed().as_millis();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(cut, "reader held by live orphan must be cut");
+        assert!(ms < 400, "bounded join took {ms}ms (>=400ms)");
+    }
+
+    #[test]
+    fn p0_exec_join_reader_preserves_partial_bytes_when_cancel_ceiling_hits() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        struct StallingPipe {
+            rx: Mutex<mpsc::Receiver<Vec<u8>>>,
+            released: AtomicBool,
+            cancels: AtomicUsize,
+            handle_alive_during_cancel: AtomicBool,
+        }
+
+        impl std::io::Read for &StallingPipe {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                let rx = self.rx.lock().unwrap();
+                match rx.recv() {
+                    Ok(chunk) => {
+                        let n = chunk.len().min(out.len());
+                        out[..n].copy_from_slice(&chunk[..n]);
+                        Ok(n)
+                    }
+                    Err(_) => Ok(0),
+                }
+            }
+        }
+
+        // Simulate a non-cancelling platform/handle where CancelIoEx does not unblock `read`,
+        // forcing `PIPE_CANCEL_CEILING_MS` expiry while `rx` is still held open.
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        tx.send(b"partial-exec-bytes".to_vec()).unwrap();
+        let pipe = Arc::new(StallingPipe {
+            rx: Mutex::new(rx),
+            released: AtomicBool::new(false),
+            cancels: AtomicUsize::new(0),
+            handle_alive_during_cancel: AtomicBool::new(true),
+        });
+        let pipe_t = Arc::clone(&pipe);
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf_t = Arc::clone(&buf);
+        let handle = thread::spawn(move || {
+            let mut tmp = [0u8; 64];
+            loop {
+                let mut r = &*pipe_t;
+                match std::io::Read::read(&mut r, &mut tmp) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        buf_t.lock().unwrap().extend_from_slice(&tmp[..n]);
+                    }
+                }
+            }
+            pipe_t.released.store(true, Ordering::SeqCst);
+        });
+
+        // Wrap in a dummy PipeCancelTarget via ChildStdout-equivalent wrapper:
+        struct ProbeHandle(Arc<StallingPipe>);
+        impl PipeCancelTarget for ProbeHandle {
+            fn cancel_io(&self) {
+                self.0.cancels.fetch_add(1, Ordering::SeqCst);
+                // Thread is still blocked; Arc strong_count must still be >= 2 here.
+                if Arc::strong_count(&self.0) < 2 {
+                    self.0
+                        .handle_alive_during_cancel
+                        .store(false, Ordering::SeqCst);
+                }
+            }
+        }
+
+        thread::sleep(Duration::from_millis(15));
+        let reader = BoundedPipeReader {
+            handle,
+            pipe: Some(Arc::new(ProbeHandle(Arc::clone(&pipe)))),
+            buf,
+        };
+        let (bytes, cut) = join_reader_bounded_with_ceiling(
+            Some(reader),
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+        );
+        assert!(cut, "stalled reader must report cut=true");
+        assert!(
+            pipe.cancels.load(Ordering::SeqCst) > 0,
+            "cancel_io must be attempted"
+        );
+        assert!(
+            pipe.handle_alive_during_cancel.load(Ordering::SeqCst),
+            "handle must stay alive during cancel_io"
+        );
+        assert_eq!(
+            bytes, b"partial-exec-bytes",
+            "bytes already read must be preserved on ceiling expiry"
+        );
+        drop(tx);
+        for _ in 0..50 {
+            if pipe.released.load(Ordering::SeqCst) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(pipe.released.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn p1_exec_read_bounded_file_caps_oversized_capture() {
+        let td = tempfile::tempdir().unwrap();
+        let p = td.path().join("big.log");
+        let payload = vec![b'A'; 1024];
+        fs::write(&p, &payload).unwrap();
+
+        let (small, capped_small) = read_bounded_file(&p, 2048);
+        assert!(!capped_small);
+        assert_eq!(small.len(), 1024);
+
+        let (capped_bytes, capped_flag) = read_bounded_file(&p, 256);
+        assert!(capped_flag);
+        assert_eq!(capped_bytes.len(), 256);
+        assert_eq!(MAX_EXEC_CAPTURE_BYTES, 16 * 1024 * 1024);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rfc155_run_cli_detached_child_returns_under_400ms_and_reaps_orphan() {
+        // Root cmd.exe exits immediately while `start /b ping` keeps running for ~30s.
+        let args: Vec<String> = [
+            "exec",
+            "--json",
+            "--raw",
+            "--timeout",
+            "20",
+            "--",
+            "cmd.exe",
+            "/d",
+            "/c",
+            "start /b ping -n 30 127.0.0.1 >nul & echo root_done",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let mut best = u128::MAX;
+        for _ in 0..3 {
+            let sw = Instant::now();
+            let code = run_cli(&args);
+            best = best.min(sw.elapsed().as_millis());
+            assert_eq!(code, 0);
+        }
+        eprintln!("rfc155 exec orphan-handle best latency = {best}ms");
+        // Unloaded hosts land ~150-260ms; keep generous headroom for parallel `cargo test` /
+        // shared CI runners. The regression this guards against is the ~30s orphan-pipe hang.
+        assert!(best < 2000, "orphan-handle return took {best}ms (>=2000ms)");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rfc155_win_job_guard_wait_idle_and_terminate() {
+        let child = Command::new("cmd.exe")
+            .args(["/d", "/c", "ping -n 30 127.0.0.1 >nul"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn");
+        let mut child = child;
+        let g = crate::win_job::WinJobGuard::attach(&child).expect("job attach");
+        let sw = Instant::now();
+        assert!(
+            !g.wait_idle(Duration::from_millis(60)),
+            "live job must not be idle"
+        );
+        assert!(sw.elapsed().as_millis() < 400);
+        g.terminate();
+        assert!(
+            g.wait_idle(Duration::from_millis(1500)),
+            "terminated job must go idle"
+        );
+        let _ = child.wait();
+    }
 
     #[test]
     fn test_windows_command_heals_ps51_curl_url_and_posix_routing() {

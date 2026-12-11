@@ -36,6 +36,38 @@ fn has_explicit_sieve_home() -> bool {
 
 pub const DEFAULT_MAX_STORE_BYTES: u64 = 18 * 1024 * 1024;
 pub const PASSTHROUGH_BYTES: usize = 1200;
+pub const DEFAULT_INLINE_BUDGET_BYTES: usize = 8800;
+pub const DEFAULT_DIGEST_TTL_SECS: u64 = 3600;
+pub const MAX_DIGEST_CACHE_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_DIGEST_QUERY_BYTES: usize = 1024;
+const MAX_DIGEST_REGEX_COMPILED_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DigestSectionSpan {
+    pub level: usize,
+    pub title: String,
+    pub start_line: usize,
+    pub end_line: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DigestCacheMeta {
+    pub key: String,
+    pub content_sha256: String,
+    pub source: String,
+    pub format: String,
+    pub created_epoch: u64,
+    pub ttl_secs: u64,
+    pub raw_bytes: usize,
+    pub total_lines: usize,
+    pub sections: Vec<DigestSectionSpan>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DigestCacheEntry {
+    pub meta: DigestCacheMeta,
+    pub text: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SieveResult {
@@ -74,6 +106,9 @@ enum SubCmd {
     Run {
         #[arg(long)]
         json: bool,
+        /// Maximum inline digest byte budget (UTF-8 safe, default: 8800 bytes / <8.8 KB)
+        #[arg(long = "inline-budget", default_value_t = DEFAULT_INLINE_BUDGET_BYTES)]
+        inline_budget: usize,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
     },
@@ -81,15 +116,29 @@ enum SubCmd {
     Pipe {
         #[arg(long, default_value = "stdin")]
         label: String,
+        /// Maximum inline digest byte budget (UTF-8 safe, default: 8800 bytes / <8.8 KB)
+        #[arg(long = "inline-budget", default_value_t = DEFAULT_INLINE_BUDGET_BYTES)]
+        inline_budget: usize,
+        /// Optional 1-based line range drill-down (`A:B` or `A-B`)
+        #[arg(long)]
+        lines: Option<String>,
+        /// Optional structural section heading drill-down
+        #[arg(long, alias = "heading")]
+        section: Option<String>,
+        /// Optional regex/keyword drill-down filter
+        #[arg(short = 'q', long)]
+        query: Option<String>,
         #[arg(long)]
         json: bool,
     },
-    /// Retrieve exact raw slices by archive id
+    /// Retrieve exact raw slices by archive id (or 1h digest cache key)
     Peek {
         id: String,
         #[arg(long)]
         lines: Option<String>,
-        #[arg(long)]
+        #[arg(long, alias = "heading")]
+        section: Option<String>,
+        #[arg(short = 'q', long, alias = "query")]
         grep: Option<String>,
         /// Accepted for grep `-i` muscle-memory compatibility (sieve grep is already case-insensitive)
         #[arg(short = 'i', long = "ignore-case")]
@@ -103,6 +152,9 @@ enum SubCmd {
         /// Maximum output characters to return (UTF-8 safe)
         #[arg(long = "max-chars", alias = "max_chars", alias = "chars")]
         max_chars: Option<usize>,
+        /// Maximum output byte budget (UTF-8 safe)
+        #[arg(long = "inline-budget")]
+        inline_budget: Option<usize>,
         /// Starting character offset for paging huge single-line JSON or text outputs
         #[arg(long = "char-offset", alias = "char_offset", default_value_t = 0)]
         char_offset: usize,
@@ -1158,12 +1210,13 @@ fn decode_basic_entities(s: &str) -> String {
 }
 
 fn summarize_html(raw: &str) -> String {
+    let total_lines = raw.lines().count().max(1);
     let mut skip_depth = 0usize;
     let mut in_title = false;
-    let mut heading_tag: Option<String> = None;
+    let mut heading_tag: Option<(usize, String)> = None;
     let mut title_buf = String::new();
     let mut cur_heading = String::new();
-    let mut headings: Vec<String> = Vec::new();
+    let mut headings: Vec<(usize, String, String)> = Vec::new();
     let mut text_chunks: Vec<String> = Vec::new();
     let mut link_count = 0usize;
     let mut tables: Vec<Vec<Vec<String>>> = Vec::new();
@@ -1173,7 +1226,21 @@ fn summarize_html(raw: &str) -> String {
 
     let bytes = raw.as_bytes();
     let mut i = 0usize;
+    let mut line_scan_pos = 0usize;
+    let mut cur_line = 1usize;
+    let advance_line = |scan_pos: &mut usize, line_no: &mut usize, target: usize| {
+        let end = target.min(bytes.len());
+        if end > *scan_pos {
+            *line_no += bytes[*scan_pos..end]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count();
+            *scan_pos = end;
+        }
+    };
+
     while i < bytes.len() {
+        advance_line(&mut line_scan_pos, &mut cur_line, i);
         if bytes[i] == b'<' {
             if raw[i..].starts_with("<!--") {
                 if let Some(end_c) = raw[i + 4..].find("-->") {
@@ -1203,8 +1270,8 @@ fn summarize_html(raw: &str) -> String {
                     } else if skip_depth == 0 {
                         match tag_name.as_str() {
                             "title" => in_title = true,
-                            "h1" | "h2" | "h3" => {
-                                heading_tag = Some(tag_name.to_uppercase());
+                            "h1" | "h2" | "h3" | "h4" => {
+                                heading_tag = Some((cur_line, tag_name.to_uppercase()));
                                 cur_heading.clear();
                             }
                             "a" => link_count += 1,
@@ -1214,47 +1281,41 @@ fn summarize_html(raw: &str) -> String {
                             _ => {}
                         }
                     }
-                } else {
-                    if matches!(tag_name.as_str(), "script" | "style" | "svg" | "noscript") {
-                        skip_depth = skip_depth.saturating_sub(1);
-                    } else if skip_depth == 0 {
-                        match tag_name.as_str() {
-                            "title" => in_title = false,
-                            "h1" | "h2" | "h3" => {
-                                if let Some(ht) = heading_tag.take() {
-                                    let h = cur_heading
-                                        .split_whitespace()
-                                        .collect::<Vec<_>>()
-                                        .join(" ");
-                                    if !h.is_empty() {
-                                        headings.push(format!("{ht}: {}", trunc_chars(&h, 100)));
-                                    }
+                } else if matches!(tag_name.as_str(), "script" | "style" | "svg" | "noscript") {
+                    skip_depth = skip_depth.saturating_sub(1);
+                } else if skip_depth == 0 {
+                    match tag_name.as_str() {
+                        "title" => in_title = false,
+                        "h1" | "h2" | "h3" | "h4" => {
+                            if let Some((h_line, ht)) = heading_tag.take() {
+                                let h =
+                                    cur_heading.split_whitespace().collect::<Vec<_>>().join(" ");
+                                if !h.is_empty() {
+                                    headings.push((h_line, ht, trunc_chars(&h, 100)));
                                 }
                             }
-                            "th" | "td" => {
-                                if let (Some(cell), Some(row)) = (cur_cell.take(), cur_row.as_mut())
-                                {
-                                    let c = cell.split_whitespace().collect::<Vec<_>>().join(" ");
-                                    row.push(trunc_chars(&c, 80));
-                                }
-                            }
-                            "tr" => {
-                                if let (Some(row), Some(tbl)) = (cur_row.take(), cur_table.as_mut())
-                                {
-                                    if row.iter().any(|c| !c.is_empty()) {
-                                        tbl.push(row);
-                                    }
-                                }
-                            }
-                            "table" => {
-                                if let Some(tbl) = cur_table.take() {
-                                    if !tbl.is_empty() {
-                                        tables.push(tbl);
-                                    }
-                                }
-                            }
-                            _ => {}
                         }
+                        "th" | "td" => {
+                            if let (Some(cell), Some(row)) = (cur_cell.take(), cur_row.as_mut()) {
+                                let c = cell.split_whitespace().collect::<Vec<_>>().join(" ");
+                                row.push(trunc_chars(&c, 80));
+                            }
+                        }
+                        "tr" => {
+                            if let (Some(row), Some(tbl)) = (cur_row.take(), cur_table.as_mut()) {
+                                if row.iter().any(|c| !c.is_empty()) {
+                                    tbl.push(row);
+                                }
+                            }
+                        }
+                        "table" => {
+                            if let Some(tbl) = cur_table.take() {
+                                if !tbl.is_empty() {
+                                    tables.push(tbl);
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 i += gt_rel + 1;
@@ -1290,13 +1351,28 @@ fn summarize_html(raw: &str) -> String {
     };
     let body = text_chunks.join(" ");
     let mut out = vec![format!(
-        "HTML Document | Title: {title} | Links: {link_count} | Tables: {}",
+        "HTML Document | Title: {title} | Lines: L1..L{total_lines} | Links: {link_count} | Tables: {}",
         tables.len()
     )];
-    if !headings.is_empty() {
-        out.push("Outline:".to_string());
-        for h in headings.iter().take(12) {
-            out.push(format!("  - {h}"));
+    out.push(format!("Structural Map [L1..L{total_lines}]:"));
+    if headings.is_empty() {
+        out.push(format!(
+            "  - L1..L{total_lines}: Document body ({}B)",
+            raw.len()
+        ));
+    } else {
+        for (idx, (start_ln, ht, htxt)) in headings.iter().take(14).enumerate() {
+            let end_ln = headings
+                .get(idx + 1)
+                .map(|nxt| nxt.0.saturating_sub(1).max(*start_ln))
+                .unwrap_or(total_lines);
+            out.push(format!("  - L{start_ln}..L{end_ln}: {ht}: {htxt}"));
+        }
+        if headings.len() > 14 {
+            out.push(format!(
+                "  - ... (+{} more headings through L{total_lines})",
+                headings.len() - 14
+            ));
         }
     }
     for (idx, tbl) in tables.iter().take(2).enumerate() {
@@ -1345,6 +1421,10 @@ fn summarize_log(raw: &str) -> String {
     }
 
     let mut sections: Vec<String> = Vec::new();
+    if n >= 12 {
+        let indexed = index_structural_sections(raw);
+        sections.push(build_structural_map(raw, &indexed, 10));
+    }
     let head: Vec<String> = lines
         .iter()
         .enumerate()
@@ -2066,6 +2146,1247 @@ fn slice_chars_window(
     (body, start, end, truncated)
 }
 
+pub fn floor_utf8_boundary(s: &str, max_bytes: usize) -> usize {
+    let mut idx = max_bytes.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+pub fn enforce_inline_budget(body: &str, footer: &str, inline_budget_bytes: usize) -> String {
+    let budget = if inline_budget_bytes == 0 {
+        DEFAULT_INLINE_BUDGET_BYTES
+    } else {
+        inline_budget_bytes
+    };
+    let full = if footer.is_empty() {
+        body.to_string()
+    } else if body.is_empty() {
+        footer.to_string()
+    } else {
+        format!("{body}\n{footer}")
+    };
+    if full.len() <= budget {
+        return full;
+    }
+    if !footer.is_empty() && budget > footer.len() + 48 {
+        let notice = format!("\n... [truncated to {budget}B inline budget]\n{footer}");
+        if budget > notice.len() {
+            let avail = budget - notice.len();
+            let mut cut = floor_utf8_boundary(body, avail);
+            if let Some(nl_pos) = body[..cut].rfind('\n') {
+                if cut.saturating_sub(nl_pos) <= 120 && nl_pos > 0 {
+                    cut = nl_pos;
+                }
+            }
+            return format!("{}{notice}", &body[..cut]);
+        }
+    }
+    if budget > 3 {
+        let cut = floor_utf8_boundary(&full, budget - 3);
+        format!("{}...", &full[..cut])
+    } else {
+        let cut = floor_utf8_boundary(&full, budget);
+        full[..cut].to_string()
+    }
+}
+
+pub fn index_structural_sections(text: &str) -> Vec<DigestSectionSpan> {
+    let lines: Vec<&str> = text.lines().collect();
+    let total_lines = lines.len().max(1);
+    let mut raw_secs: Vec<(usize, usize, String)> = Vec::new();
+    let mut in_fence = false;
+
+    for (idx, &raw_ln) in lines.iter().enumerate() {
+        let lineno = idx + 1;
+        let trimmed = raw_ln.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || trimmed.is_empty() {
+            continue;
+        }
+        // 1. Markdown headings: `# .. ###### Title`
+        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&hashes) && trimmed.as_bytes().get(hashes) == Some(&b' ') {
+            let title = trimmed[hashes..].trim();
+            if !title.is_empty() {
+                raw_secs.push((lineno, hashes, trunc_chars(title, 96)));
+                continue;
+            }
+        }
+        // 2. Unified diff file headers
+        if let Some(rest) = trimmed.strip_prefix("diff --git ") {
+            let path = rest
+                .split_whitespace()
+                .nth(1)
+                .map(|s| s.strip_prefix("b/").unwrap_or(s))
+                .unwrap_or(rest);
+            raw_secs.push((lineno, 1, format!("diff {}", trunc_chars(path, 88))));
+            continue;
+        }
+        // 3. Inline HTML headings `<h1..h6>...</h1..h6>`
+        let low = if trimmed.len() <= 240 {
+            trimmed.to_ascii_lowercase()
+        } else {
+            trunc_chars(trimmed, 240).to_ascii_lowercase()
+        };
+        if let Some(h_lvl) = ["<h1", "<h2", "<h3", "<h4"]
+            .iter()
+            .position(|tag| low.contains(tag))
+            .map(|p| p + 1)
+        {
+            if let Some(gt) = trimmed.find('>') {
+                let after = &trimmed[gt + 1..];
+                let inner = after.split('<').next().unwrap_or("").trim();
+                if !inner.is_empty() {
+                    raw_secs.push((
+                        lineno,
+                        h_lvl,
+                        trunc_chars(&decode_basic_entities(inner), 96),
+                    ));
+                    continue;
+                }
+            }
+        }
+        // 4. CI / Log section banners
+        if (trimmed.starts_with("=== ") && trimmed.len() > 6)
+            || (trimmed.starts_with("##[group]") && trimmed.len() > 9)
+            || (trimmed.starts_with("[Phase ") && trimmed.contains(']'))
+            || (trimmed.starts_with("STEP ") && trimmed.len() > 6)
+        {
+            let clean_banner = trimmed
+                .trim_matches('=')
+                .trim_start_matches("##[group]")
+                .trim();
+            if !clean_banner.is_empty() {
+                raw_secs.push((lineno, 2, trunc_chars(clean_banner, 96)));
+            }
+        }
+    }
+
+    // Fallback to top-level code symbols if no document/log headings were found
+    if raw_secs.is_empty() && lines.len() >= 10 {
+        for (idx, &raw_ln) in lines.iter().enumerate() {
+            let trimmed = raw_ln.trim_start();
+            if raw_ln.starts_with(' ') || raw_ln.starts_with('\t') {
+                continue;
+            }
+            for kw in [
+                "pub fn ",
+                "pub async fn ",
+                "fn ",
+                "pub struct ",
+                "struct ",
+                "pub enum ",
+                "enum ",
+                "impl ",
+                "impl<",
+                "class ",
+                "def ",
+                "async def ",
+                "function ",
+                "export function ",
+                "export async function ",
+                "export class ",
+                "func ",
+            ] {
+                if trimmed.starts_with(kw) {
+                    let sig = trimmed.split('{').next().unwrap_or(trimmed).trim();
+                    raw_secs.push((idx + 1, 2, trunc_chars(sig, 96)));
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut spans = Vec::with_capacity(raw_secs.len());
+    for i in 0..raw_secs.len() {
+        let (start_line, level, ref title) = raw_secs[i];
+        let end_line = raw_secs[i + 1..]
+            .iter()
+            .find(|(_, nxt_lvl, _)| *nxt_lvl <= level)
+            .map(|(nxt_start, _, _)| nxt_start.saturating_sub(1).max(start_line))
+            .unwrap_or(total_lines);
+        spans.push(DigestSectionSpan {
+            level,
+            title: title.clone(),
+            start_line,
+            end_line,
+        });
+    }
+    spans
+}
+
+pub fn build_structural_map(
+    text: &str,
+    sections: &[DigestSectionSpan],
+    max_items: usize,
+) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let total_lines = lines.len().max(1);
+    let cap = max_items.max(1);
+    let mut out = vec![format!("Structural Map [L1..L{total_lines}]:")];
+
+    if !sections.is_empty() {
+        if sections.len() <= cap {
+            for s in sections {
+                let indent = "  ".repeat(s.level.saturating_sub(1).min(2));
+                out.push(format!(
+                    "  {indent}- L{}..L{}: {}",
+                    s.start_line, s.end_line, s.title
+                ));
+            }
+        } else {
+            // Proportionally sample across all sections so L1..LN is covered end-to-end
+            for k in 0..cap {
+                let idx = (k * (sections.len() - 1)) / (cap - 1).max(1);
+                let s = &sections[idx];
+                out.push(format!(
+                    "  - L{}..L{}: {}",
+                    s.start_line, s.end_line, s.title
+                ));
+            }
+            out.push(format!(
+                "  - ... ({} total sections across L1..L{total_lines})",
+                sections.len()
+            ));
+        }
+        return out.join("\n");
+    }
+
+    if total_lines <= 12 {
+        let preview = lines
+            .iter()
+            .find(|l| !l.trim().is_empty())
+            .map(|l| trunc_chars(l.trim(), 90))
+            .unwrap_or_else(|| "(empty)".to_string());
+        out.push(format!("  - L1..L{total_lines}: {preview}"));
+        return out.join("\n");
+    }
+
+    let (err_re, _, _) = log_regexes();
+    let buckets = cap.clamp(3, 6).min(total_lines);
+    let chunk = total_lines.div_ceil(buckets);
+    let mut start = 1usize;
+    while start <= total_lines {
+        let end = (start + chunk - 1).min(total_lines);
+        let slice = &lines[start - 1..end];
+        let mut err_cnt = 0usize;
+        let mut landmark = "";
+        for &ln in slice {
+            let tr = ln.trim();
+            if landmark.is_empty() && !tr.is_empty() {
+                landmark = tr;
+            }
+            let head = if tr.len() > 512 {
+                &tr[..floor_utf8_boundary(tr, 512)]
+            } else {
+                tr
+            };
+            if err_re.is_match(head) {
+                err_cnt += 1;
+            }
+        }
+        let err_tag = if err_cnt > 0 {
+            format!(" [alerts={err_cnt}]")
+        } else {
+            String::new()
+        };
+        let preview = if landmark.is_empty() {
+            "(blank)".to_string()
+        } else {
+            trunc_chars(landmark, 80)
+        };
+        out.push(format!("  - L{start}..L{end}:{err_tag} {preview}"));
+        start = end + 1;
+    }
+    out.join("\n")
+}
+
+pub fn normalize_html_to_text(raw: &str) -> String {
+    let mut skip_depth = 0usize;
+    let mut in_title = false;
+    let mut heading_lvl: Option<usize> = None;
+    let mut in_li = false;
+    let mut in_pre = false;
+    let mut title_buf = String::new();
+    let mut heading_buf = String::new();
+    let mut block_buf = String::new();
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut cur_table: Option<Vec<Vec<String>>> = None;
+    let mut cur_row: Option<Vec<String>> = None;
+    let mut cur_cell: Option<String> = None;
+
+    let flush_block = |buf: &mut String, li: &mut bool, lines: &mut Vec<String>| {
+        let cleaned = buf.split_whitespace().collect::<Vec<_>>().join(" ");
+        buf.clear();
+        if !cleaned.is_empty() {
+            if *li {
+                lines.push(format!("- {cleaned}"));
+            } else {
+                lines.push(cleaned);
+            }
+        }
+        *li = false;
+    };
+
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if raw[i..].starts_with("<!--") {
+                if let Some(end_c) = raw[i + 4..].find("-->") {
+                    i += 4 + end_c + 3;
+                    continue;
+                }
+            }
+            if let Some(gt_rel) = raw[i..].find('>') {
+                let tag_inner = raw[i + 1..i + gt_rel].trim();
+                let is_end = tag_inner.starts_with('/');
+                let is_self_close = tag_inner.ends_with('/');
+                let clean = tag_inner
+                    .trim_start_matches('/')
+                    .trim_end_matches('/')
+                    .trim();
+                let tag_name: String = clean
+                    .split(|c: char| c.is_whitespace() || c == '/')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+
+                if !is_end {
+                    if matches!(tag_name.as_str(), "script" | "style" | "svg" | "noscript")
+                        && !is_self_close
+                    {
+                        skip_depth += 1;
+                    } else if skip_depth == 0 {
+                        match tag_name.as_str() {
+                            "title" => in_title = true,
+                            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                                flush_block(&mut block_buf, &mut in_li, &mut out_lines);
+                                let lvl = (tag_name.as_bytes()[1] - b'0') as usize;
+                                heading_lvl = Some(lvl);
+                                heading_buf.clear();
+                            }
+                            "li" => {
+                                flush_block(&mut block_buf, &mut in_li, &mut out_lines);
+                                in_li = true;
+                            }
+                            "pre" => {
+                                flush_block(&mut block_buf, &mut in_li, &mut out_lines);
+                                in_pre = true;
+                            }
+                            "p" | "div" | "section" | "article" | "header" | "footer" | "main"
+                            | "blockquote" | "br" | "hr" => {
+                                flush_block(&mut block_buf, &mut in_li, &mut out_lines);
+                            }
+                            "table" => {
+                                flush_block(&mut block_buf, &mut in_li, &mut out_lines);
+                                cur_table = Some(Vec::new());
+                            }
+                            "tr" if cur_table.is_some() => cur_row = Some(Vec::new()),
+                            "th" | "td" if cur_row.is_some() => cur_cell = Some(String::new()),
+                            _ => {}
+                        }
+                    }
+                } else if matches!(tag_name.as_str(), "script" | "style" | "svg" | "noscript") {
+                    skip_depth = skip_depth.saturating_sub(1);
+                } else if skip_depth == 0 {
+                    match tag_name.as_str() {
+                        "title" => {
+                            in_title = false;
+                            let t = title_buf.split_whitespace().collect::<Vec<_>>().join(" ");
+                            title_buf.clear();
+                            if !t.is_empty() {
+                                out_lines.insert(0, format!("# {t}"));
+                            }
+                        }
+                        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                            if let Some(lvl) = heading_lvl.take() {
+                                let h =
+                                    heading_buf.split_whitespace().collect::<Vec<_>>().join(" ");
+                                heading_buf.clear();
+                                if !h.is_empty() {
+                                    out_lines.push(format!("{} {h}", "#".repeat(lvl)));
+                                }
+                            }
+                        }
+                        "pre" => {
+                            in_pre = false;
+                            if !block_buf.trim().is_empty() {
+                                for ln in block_buf.lines() {
+                                    out_lines.push(format!("    {}", ln.trim_end()));
+                                }
+                            }
+                            block_buf.clear();
+                        }
+                        "p" | "li" | "div" | "section" | "article" | "blockquote" => {
+                            flush_block(&mut block_buf, &mut in_li, &mut out_lines);
+                        }
+                        "th" | "td" => {
+                            if let (Some(cell), Some(row)) = (cur_cell.take(), cur_row.as_mut()) {
+                                let c = cell.split_whitespace().collect::<Vec<_>>().join(" ");
+                                row.push(c);
+                            }
+                        }
+                        "tr" => {
+                            if let (Some(row), Some(tbl)) = (cur_row.take(), cur_table.as_mut()) {
+                                if row.iter().any(|c| !c.is_empty()) {
+                                    tbl.push(row);
+                                }
+                            }
+                        }
+                        "table" => {
+                            if let Some(tbl) = cur_table.take() {
+                                if !tbl.is_empty() {
+                                    let md_tbl = format_pipe_table(&tbl, 30);
+                                    for ln in md_tbl.lines() {
+                                        out_lines.push(ln.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                i += gt_rel + 1;
+                continue;
+            }
+        }
+        let next_lt = raw[i..].find('<').map(|off| i + off).unwrap_or(raw.len());
+        if skip_depth == 0 && next_lt > i {
+            let text = decode_basic_entities(&raw[i..next_lt]);
+            if in_title {
+                title_buf.push_str(&text);
+            } else if heading_lvl.is_some() {
+                heading_buf.push_str(&text);
+            } else if let Some(cell) = cur_cell.as_mut() {
+                cell.push(' ');
+                cell.push_str(&text);
+            } else if in_pre {
+                block_buf.push_str(&text);
+            } else {
+                block_buf.push(' ');
+                block_buf.push_str(&text);
+            }
+        }
+        i = next_lt.max(i + 1);
+    }
+    flush_block(&mut block_buf, &mut in_li, &mut out_lines);
+    if out_lines.is_empty() {
+        return raw.trim().to_string();
+    }
+    out_lines.join("\n")
+}
+
+pub fn default_digest_cache_dir(cwd: &Path) -> PathBuf {
+    if let Ok(v) = std::env::var("AP_DIGEST_CACHE_DIR") {
+        if !v.trim().is_empty() {
+            return PathBuf::from(v);
+        }
+    }
+    if let Ok(v) = std::env::var("SIEVE_HOME") {
+        if !v.trim().is_empty() {
+            return PathBuf::from(v).join("digest_cache");
+        }
+    }
+    let local_sieve = cwd.join(".sieve");
+    if local_sieve.is_dir() {
+        return local_sieve.join("digest_cache");
+    }
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|h| h.join(".ap").join("digest_cache"))
+        .unwrap_or_else(|| std::env::temp_dir().join("ap-digest-cache"))
+}
+
+pub fn cache_key_sha256(seed: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(seed.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn prune_expired_digest_cache(
+    cache_dir: &Path,
+    now_epoch: u64,
+    fallback_ttl_secs: u64,
+) -> usize {
+    use std::io::{BufRead, BufReader};
+    let Ok(rd) = fs::read_dir(cache_dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    let ttl_fb = if fallback_ttl_secs == 0 {
+        DEFAULT_DIGEST_TTL_SECS
+    } else {
+        fallback_ttl_secs
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if fname.ends_with(".dcache") {
+            let mut first_line = String::new();
+            let parsed_meta = fs::File::open(&p)
+                .ok()
+                .and_then(|f| {
+                    let mut br = BufReader::new(f);
+                    br.read_line(&mut first_line).ok()
+                })
+                .and_then(|_| serde_json::from_str::<DigestCacheMeta>(first_line.trim()).ok());
+            let expired = match parsed_meta {
+                Some(m) => {
+                    let eff_ttl = if m.ttl_secs == 0 { ttl_fb } else { m.ttl_secs };
+                    now_epoch > m.created_epoch.saturating_add(eff_ttl)
+                }
+                None => entry
+                    .metadata()
+                    .ok()
+                    .and_then(|md| md.modified().ok())
+                    .and_then(|mt| mt.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| now_epoch > d.as_secs().saturating_add(ttl_fb))
+                    .unwrap_or(true),
+            };
+            if expired {
+                let _ = fs::remove_file(&p);
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+pub fn cache_put(
+    cache_dir: &Path,
+    key_seed: &str,
+    source: &str,
+    format: &str,
+    raw_bytes: usize,
+    normalized_text: &str,
+    ttl_secs: u64,
+) -> Result<DigestCacheEntry, String> {
+    fs::create_dir_all(cache_dir)
+        .map_err(|e| format!("create digest cache dir {}: {e}", cache_dir.display()))?;
+    let gi = cache_dir.join(".gitignore");
+    if !gi.exists() {
+        let _ = fs::write(&gi, "*\n");
+    }
+    let now = now_epoch_secs();
+    let eff_ttl = if ttl_secs == 0 {
+        DEFAULT_DIGEST_TTL_SECS
+    } else {
+        ttl_secs
+    };
+    let _ = prune_expired_digest_cache(cache_dir, now, eff_ttl);
+
+    let key = cache_key_sha256(key_seed);
+    let content_sha256 = cache_key_sha256(normalized_text);
+    let sections = index_structural_sections(normalized_text);
+    let total_lines = normalized_text.lines().count().max(1);
+    let meta = DigestCacheMeta {
+        key: key.clone(),
+        content_sha256,
+        source: source.to_string(),
+        format: format.to_string(),
+        created_epoch: now,
+        ttl_secs: eff_ttl,
+        raw_bytes,
+        total_lines,
+        sections,
+    };
+    let dcache_path = cache_dir.join(format!("{key}.dcache"));
+    let meta_json =
+        serde_json::to_string(&meta).map_err(|e| format!("serialize cache meta: {e}"))?;
+    let mut payload = Vec::with_capacity(meta_json.len() + 1 + normalized_text.len());
+    payload.extend_from_slice(meta_json.as_bytes());
+    payload.push(b'\n');
+    payload.extend_from_slice(normalized_text.as_bytes());
+    write_file_atomic(&dcache_path, &payload)
+        .map_err(|e| format!("write digest cache {}: {e}", dcache_path.display()))?;
+    let entry = DigestCacheEntry {
+        meta,
+        text: normalized_text.to_string(),
+    };
+    if let Ok(md) = fs::metadata(&dcache_path) {
+        hot_dcache_put(&dcache_path, md.len(), md.modified().ok(), &entry);
+    } else {
+        hot_dcache_evict(&dcache_path);
+    }
+    Ok(entry)
+}
+
+struct HotDigestCacheSlot {
+    path: PathBuf,
+    file_len: u64,
+    modified: Option<SystemTime>,
+    entry: DigestCacheEntry,
+}
+
+fn hot_dcache_slots() -> &'static Mutex<Vec<HotDigestCacheSlot>> {
+    static SLOTS: OnceLock<Mutex<Vec<HotDigestCacheSlot>>> = OnceLock::new();
+    SLOTS.get_or_init(|| Mutex::new(Vec::with_capacity(4)))
+}
+
+fn hot_dcache_evict(path: &Path) {
+    if let Ok(mut guard) = hot_dcache_slots().lock() {
+        guard.retain(|s| s.path != path);
+    }
+}
+
+fn hot_dcache_put(
+    path: &Path,
+    file_len: u64,
+    modified: Option<SystemTime>,
+    entry: &DigestCacheEntry,
+) {
+    if entry.text.len() > 2 * 1024 * 1024 {
+        hot_dcache_evict(path);
+        return;
+    }
+    if let Ok(mut guard) = hot_dcache_slots().lock() {
+        guard.retain(|s| s.path != path);
+        if guard.len() >= 4 {
+            guard.remove(0);
+        }
+        guard.push(HotDigestCacheSlot {
+            path: path.to_path_buf(),
+            file_len,
+            modified,
+            entry: entry.clone(),
+        });
+    }
+}
+
+fn hot_dcache_get(
+    path: &Path,
+    file_len: u64,
+    modified: Option<SystemTime>,
+) -> Option<DigestCacheEntry> {
+    let guard = hot_dcache_slots().lock().ok()?;
+    guard
+        .iter()
+        .rev()
+        .find(|s| s.path == path && s.file_len == file_len && s.modified == modified)
+        .map(|s| s.entry.clone())
+}
+
+fn check_cache_entry_fresh(
+    meta: &DigestCacheMeta,
+    ttl_override_secs: Option<u64>,
+    now: u64,
+) -> bool {
+    let eff_ttl = match ttl_override_secs {
+        Some(t) if t > 0 => t.min(meta.ttl_secs.max(1)),
+        Some(0) => 0,
+        _ => meta.ttl_secs,
+    };
+    eff_ttl > 0 && now <= meta.created_epoch.saturating_add(eff_ttl)
+}
+
+fn is_symlink_or_reparse(md: &fs::Metadata) -> bool {
+    if md.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+const fn unix_o_nofollow_flag() -> i32 {
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "aarch64", target_arch = "arm")
+    ))]
+    {
+        0o100000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(target_arch = "aarch64", target_arch = "arm"))
+    ))]
+    {
+        0o400000
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        0
+    }
+}
+
+pub fn cache_get(
+    cache_dir: &Path,
+    key_or_seed: &str,
+    ttl_override_secs: Option<u64>,
+) -> Option<DigestCacheEntry> {
+    let dir_md = fs::symlink_metadata(cache_dir).ok()?;
+    if is_symlink_or_reparse(&dir_md) || !dir_md.is_dir() {
+        return None;
+    }
+    let trimmed = key_or_seed.trim();
+    let is_hex_64 = trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit());
+    let mut resolved_path: Option<(PathBuf, String, fs::Metadata)> = None;
+    if is_hex_64 {
+        let direct_key = trimmed.to_ascii_lowercase();
+        let direct_p = cache_dir.join(format!("{direct_key}.dcache"));
+        if let Ok(md) = fs::symlink_metadata(&direct_p) {
+            if !is_symlink_or_reparse(&md) && md.is_file() {
+                resolved_path = Some((direct_p, direct_key, md));
+            }
+        }
+    }
+    let (dcache_path, expected_key, md) = match resolved_path {
+        Some(triple) => triple,
+        None => {
+            let key = cache_key_sha256(key_or_seed);
+            let p = cache_dir.join(format!("{key}.dcache"));
+            let md = fs::symlink_metadata(&p).ok()?;
+            if is_symlink_or_reparse(&md) || !md.is_file() {
+                return None;
+            }
+            (p, key, md)
+        }
+    };
+    let file_len = md.len();
+    if file_len > MAX_DIGEST_CACHE_FILE_BYTES {
+        hot_dcache_evict(&dcache_path);
+        return None;
+    }
+    let modified = md.modified().ok();
+    let now = now_epoch_secs();
+
+    if let Some(hit) = hot_dcache_get(&dcache_path, file_len, modified) {
+        if hit.meta.key != expected_key {
+            hot_dcache_evict(&dcache_path);
+            return None;
+        }
+        if !check_cache_entry_fresh(&hit.meta, ttl_override_secs, now) {
+            hot_dcache_evict(&dcache_path);
+            let _ = fs::remove_file(&dcache_path);
+            return None;
+        }
+        return Some(hit);
+    }
+
+    let mut open_opts = OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let nofollow = unix_o_nofollow_flag();
+        if nofollow != 0 {
+            open_opts.custom_flags(nofollow);
+        }
+    }
+    let f = open_opts.open(&dcache_path).ok()?;
+    let opened_md = f.metadata().ok()?;
+    if !opened_md.is_file() || opened_md.len() > MAX_DIGEST_CACHE_FILE_BYTES {
+        hot_dcache_evict(&dcache_path);
+        return None;
+    }
+    let mut raw = Vec::new();
+    f.take(MAX_DIGEST_CACHE_FILE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if (raw.len() as u64) > MAX_DIGEST_CACHE_FILE_BYTES {
+        hot_dcache_evict(&dcache_path);
+        return None;
+    }
+    let nl_pos = raw.iter().position(|&b| b == b'\n')?;
+    let meta: DigestCacheMeta = serde_json::from_slice(&raw[..nl_pos]).ok()?;
+    if meta.key != expected_key {
+        hot_dcache_evict(&dcache_path);
+        return None;
+    }
+    if !check_cache_entry_fresh(&meta, ttl_override_secs, now) {
+        hot_dcache_evict(&dcache_path);
+        let _ = fs::remove_file(&dcache_path);
+        return None;
+    }
+    raw.drain(..=nl_pos);
+    let text = match String::from_utf8(raw) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(&e.into_bytes()).into_owned(),
+    };
+    let entry = DigestCacheEntry { meta, text };
+    hot_dcache_put(&dcache_path, file_len, modified, &entry);
+    Some(entry)
+}
+
+fn compiled_query_regex(q: &str) -> Result<Regex, String> {
+    if q.len() > MAX_DIGEST_QUERY_BYTES {
+        return Err(format!(
+            "query exceeds maximum length ({MAX_DIGEST_QUERY_BYTES} bytes)"
+        ));
+    }
+    static CACHE: OnceLock<Mutex<HashMap<String, Regex>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(re) = guard.get(q) {
+            return Ok(re.clone());
+        }
+    }
+    let built = regex::RegexBuilder::new(q)
+        .case_insensitive(true)
+        .unicode(!q.is_ascii())
+        .size_limit(MAX_DIGEST_REGEX_COMPILED_BYTES)
+        .dfa_size_limit(MAX_DIGEST_REGEX_COMPILED_BYTES)
+        .build()
+        .or_else(|_| {
+            regex::RegexBuilder::new(&regex::escape(q))
+                .case_insensitive(true)
+                .unicode(!q.is_ascii())
+                .size_limit(MAX_DIGEST_REGEX_COMPILED_BYTES)
+                .dfa_size_limit(MAX_DIGEST_REGEX_COMPILED_BYTES)
+                .build()
+        })
+        .map_err(|e| format!("invalid query '{q}': {e}"))?;
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 32 {
+            guard.clear();
+        }
+        guard.insert(q.to_string(), built.clone());
+    }
+    Ok(built)
+}
+
+pub fn drill_down_entry(
+    entry: &DigestCacheEntry,
+    lines_spec: Option<&str>,
+    section_query: Option<&str>,
+    text_query: Option<&str>,
+    inline_budget_bytes: usize,
+    drill_hint_cmd: &str,
+) -> Result<(String, String), String> {
+    let budget = if inline_budget_bytes == 0 {
+        DEFAULT_INLINE_BUDGET_BYTES
+    } else {
+        inline_budget_bytes
+    };
+    let known_total_lines = if entry.meta.total_lines > 0 {
+        entry.meta.total_lines
+    } else {
+        entry.text.lines().count().max(1)
+    };
+    let key_short = &entry.meta.key[..entry.meta.key.len().min(10)];
+    let make_footer = |tot: usize| {
+        format!(
+            "[digest cache={key_short} | lines=L1..L{tot} | drill-down: {drill_hint_cmd} --lines A:B | --section \"<heading>\" | --query \"<term>\"]"
+        )
+    };
+
+    if let Some(ls) = lines_spec.map(str::trim).filter(|s| !s.is_empty()) {
+        let (start, end) = parse_line_range(ls)?;
+        if entry.text.is_empty() || start > known_total_lines {
+            let footer = make_footer(known_total_lines);
+            let body = format!(
+                "[digest lines L{start}..L{} of L1..L{known_total_lines} | source={}]\n(out of range)",
+                end.min(known_total_lines),
+                entry.meta.source
+            );
+            return Ok((
+                "lines".to_string(),
+                enforce_inline_budget(&body, &footer, budget),
+            ));
+        }
+        let s_idx = start - 1;
+        let max_take = end.min(known_total_lines).saturating_sub(s_idx);
+        let footer = make_footer(known_total_lines);
+        let collect_cap = budget.saturating_add(2048);
+        let mut collected_bytes = 0usize;
+        let mut window: Vec<&str> = Vec::new();
+        for ln in entry.text.lines().skip(s_idx).take(max_take) {
+            collected_bytes = collected_bytes.saturating_add(ln.len() + 12);
+            window.push(ln);
+            if collected_bytes >= collect_cap {
+                break;
+            }
+        }
+        if window.is_empty() {
+            let body = format!(
+                "[digest lines L{start}..L{} of L1..L{known_total_lines} | source={}]\n(out of range)",
+                end.min(known_total_lines),
+                entry.meta.source
+            );
+            return Ok((
+                "lines".to_string(),
+                enforce_inline_budget(&body, &footer, budget),
+            ));
+        }
+        let e_excl = s_idx + window.len();
+        let mut out = Vec::with_capacity(window.len() + 1);
+        out.push(format!(
+            "[digest lines L{}..L{} of L1..L{known_total_lines} | source={}]",
+            s_idx + 1,
+            e_excl,
+            entry.meta.source
+        ));
+        for (off, ln) in window.into_iter().enumerate() {
+            out.push(format!("L{}: {ln}", s_idx + off + 1));
+        }
+        return Ok((
+            "lines".to_string(),
+            enforce_inline_budget(&out.join("\n"), &footer, budget),
+        ));
+    }
+
+    if let Some(sec_q) = section_query.map(str::trim).filter(|s| !s.is_empty()) {
+        let q_low = sec_q.to_ascii_lowercase();
+        let matched = entry
+            .meta
+            .sections
+            .iter()
+            .find(|s| s.title.to_ascii_lowercase() == q_low)
+            .or_else(|| {
+                entry
+                    .meta
+                    .sections
+                    .iter()
+                    .find(|s| s.title.to_ascii_lowercase().starts_with(&q_low))
+            })
+            .or_else(|| {
+                entry
+                    .meta
+                    .sections
+                    .iter()
+                    .find(|s| s.title.to_ascii_lowercase().contains(&q_low))
+            });
+        let Some(sec) = matched else {
+            let avail = if entry.meta.sections.is_empty() {
+                "  (no structural headings indexed; use --lines A:B or --query <term>)".to_string()
+            } else {
+                entry
+                    .meta
+                    .sections
+                    .iter()
+                    .take(20)
+                    .map(|s| format!("  - L{}..L{}: {}", s.start_line, s.end_line, s.title))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            return Err(format!(
+                "section '{sec_q}' not found in '{}' (L1..L{known_total_lines}). Available sections:\n{avail}",
+                entry.meta.source
+            ));
+        };
+        let s_idx = sec.start_line.saturating_sub(1);
+        let max_take = sec.end_line.saturating_sub(s_idx);
+        let collect_cap = budget.saturating_add(2048);
+        let mut collected_bytes = 0usize;
+        let mut window: Vec<&str> = Vec::new();
+        for ln in entry.text.lines().skip(s_idx).take(max_take) {
+            collected_bytes = collected_bytes.saturating_add(ln.len() + 12);
+            window.push(ln);
+            if collected_bytes >= collect_cap {
+                break;
+            }
+        }
+        let footer = make_footer(known_total_lines);
+        let mut out = Vec::with_capacity(window.len() + 1);
+        out.push(format!(
+            "[digest section \"{}\" (L{}..L{} of L1..L{known_total_lines}) | source={}]",
+            sec.title, sec.start_line, sec.end_line, entry.meta.source
+        ));
+        for (off, ln) in window.into_iter().enumerate() {
+            out.push(format!("L{}: {ln}", s_idx + off + 1));
+        }
+        return Ok((
+            "section".to_string(),
+            enforce_inline_budget(&out.join("\n"), &footer, budget),
+        ));
+    }
+
+    if let Some(q) = text_query.map(str::trim).filter(|s| !s.is_empty()) {
+        let is_plain_ascii = q.is_ascii()
+            && !q.bytes().any(|b| {
+                matches!(
+                    b,
+                    b'\r'
+                        | b'\n'
+                        | b'\\'
+                        | b'.'
+                        | b'+'
+                        | b'*'
+                        | b'?'
+                        | b'('
+                        | b')'
+                        | b'|'
+                        | b'['
+                        | b']'
+                        | b'{'
+                        | b'}'
+                        | b'^'
+                        | b'$'
+                )
+            });
+
+        let mut shown = HashSet::new();
+        let mut hits = 0usize;
+        let mut out = Vec::new();
+        let mut total_lines = known_total_lines;
+
+        if is_plain_ascii {
+            let needle_low = q.to_ascii_lowercase();
+            let hay_low = entry.text.to_ascii_lowercase();
+            if let Some(first_hit) = hay_low.find(&needle_low) {
+                let mut all_lines = Vec::with_capacity(known_total_lines);
+                all_lines.extend(entry.text.lines());
+                total_lines = all_lines.len().max(1);
+                let base_ptr = entry.text.as_ptr() as usize;
+                let mut cur_hit = first_hit;
+                loop {
+                    let i = all_lines.partition_point(|ln| {
+                        (ln.as_ptr() as usize - base_ptr) + ln.len() <= cur_hit
+                    });
+                    if i >= all_lines.len() {
+                        break;
+                    }
+                    let ln_start = all_lines[i].as_ptr() as usize - base_ptr;
+                    let ln_end = ln_start + all_lines[i].len();
+                    if cur_hit >= ln_start && cur_hit + needle_low.len() <= ln_end {
+                        let m_start = cur_hit - ln_start;
+                        let m_end = m_start + needle_low.len();
+                        hits += 1;
+                        let s = i.saturating_sub(2);
+                        let e = (i + 3).min(all_lines.len());
+                        for (j, &ctx_ln) in all_lines.iter().enumerate().take(e).skip(s) {
+                            if shown.insert(j) {
+                                let marker = if j == i { '>' } else { ' ' };
+                                if ctx_ln.len() > 480 && j == i {
+                                    let ws =
+                                        floor_utf8_boundary(ctx_ln, m_start.saturating_sub(180));
+                                    let mut we = m_end.saturating_add(180).min(ctx_ln.len());
+                                    while we < ctx_ln.len() && !ctx_ln.is_char_boundary(we) {
+                                        we += 1;
+                                    }
+                                    out.push(format!(
+                                        ">L{} [@off={}]: ...{}...",
+                                        j + 1,
+                                        m_start,
+                                        &ctx_ln[ws..we]
+                                    ));
+                                    continue;
+                                }
+                                out.push(format!(
+                                    "{marker}L{}: {}",
+                                    j + 1,
+                                    trunc_chars(ctx_ln, 320)
+                                ));
+                            }
+                        }
+                        if hits >= 25 {
+                            out.push("... (capped at 25 match blocks)".to_string());
+                            break;
+                        }
+                    }
+                    let next_pos = ln_end.saturating_add(1).min(hay_low.len());
+                    if next_pos >= hay_low.len() {
+                        break;
+                    }
+                    match hay_low[next_pos..].find(&needle_low) {
+                        Some(rel) => cur_hit = next_pos + rel,
+                        None => break,
+                    }
+                }
+            }
+        } else {
+            let re = compiled_query_regex(q)?;
+            let mut all_lines = Vec::with_capacity(known_total_lines);
+            all_lines.extend(entry.text.lines());
+            total_lines = all_lines.len().max(1);
+            for (i, &ln) in all_lines.iter().enumerate() {
+                if let Some(m) = re.find(ln) {
+                    hits += 1;
+                    let s = i.saturating_sub(2);
+                    let e = (i + 3).min(all_lines.len());
+                    for (j, &ctx_ln) in all_lines.iter().enumerate().take(e).skip(s) {
+                        if shown.insert(j) {
+                            let marker = if j == i { '>' } else { ' ' };
+                            if ctx_ln.len() > 480 && j == i {
+                                let ws = floor_utf8_boundary(ctx_ln, m.start().saturating_sub(180));
+                                let mut we = m.end().saturating_add(180).min(ctx_ln.len());
+                                while we < ctx_ln.len() && !ctx_ln.is_char_boundary(we) {
+                                    we += 1;
+                                }
+                                out.push(format!(
+                                    ">L{} [@off={}]: ...{}...",
+                                    j + 1,
+                                    m.start(),
+                                    &ctx_ln[ws..we]
+                                ));
+                                continue;
+                            }
+                            out.push(format!("{marker}L{}: {}", j + 1, trunc_chars(ctx_ln, 320)));
+                        }
+                    }
+                    if hits >= 25 {
+                        out.push("... (capped at 25 match blocks)".to_string());
+                        break;
+                    }
+                }
+            }
+        }
+        let footer = make_footer(total_lines);
+        let header = format!(
+            "[digest query {:?} | {hits} hit(s) across L1..L{total_lines} | source={}]",
+            q, entry.meta.source
+        );
+        let body = if out.is_empty() {
+            format!("{header}\n(0 matches)")
+        } else {
+            format!("{header}\n{}", out.join("\n"))
+        };
+        return Ok((
+            "query".to_string(),
+            enforce_inline_budget(&body, &footer, budget),
+        ));
+    }
+
+    let mut all_lines = Vec::with_capacity(known_total_lines);
+    all_lines.extend(entry.text.lines());
+    let total_lines = all_lines.len().max(1);
+    let footer = make_footer(total_lines);
+
+    // Default `<8.8 KB` structural map + high-signal distillation
+    let struct_map = build_structural_map(&entry.text, &entry.meta.sections, 18);
+    let clean_cow = strip_ansi(&entry.text);
+    let clean = clean_cow.as_ref();
+    let stripped = strip_wrapper_prefix_for_json(clean);
+    let signal = if stripped.starts_with('{') || stripped.starts_with('[') {
+        if let Ok(parsed) = serde_json::from_str::<Value>(stripped) {
+            summarize_json(&parsed)
+        } else if let Some(jl) = try_summarize_jsonl(stripped) {
+            jl
+        } else if let Some(pj) = summarize_partial_json(stripped) {
+            pj
+        } else {
+            summarize_distilled_body(&all_lines)
+        }
+    } else if let Some(diff_s) = try_summarize_diff(clean) {
+        diff_s
+    } else if let Some(comp_s) = try_summarize_compiler(clean) {
+        comp_s
+    } else if let Some(test_s) = try_summarize_test_output(clean) {
+        test_s
+    } else if let Some((_, ts)) = try_summarize_tabular(clean) {
+        ts
+    } else if entry.meta.format == "log" {
+        summarize_log_without_map(clean)
+    } else {
+        summarize_distilled_body(&all_lines)
+    };
+
+    let body = format!(
+        "[digest] {} | format={} | raw={}B | lines=L1..L{total_lines}\n{struct_map}\n{signal}",
+        entry.meta.source, entry.meta.format, entry.meta.raw_bytes
+    );
+    Ok((
+        "distill".to_string(),
+        enforce_inline_budget(&body, &footer, budget),
+    ))
+}
+
+fn summarize_log_without_map(raw: &str) -> String {
+    let full = summarize_log(raw);
+    if full.starts_with("Structural Map [L1..L") {
+        // Strip leading Structural Map block since drill_down_entry already rendered it above
+        let mut skip = 0usize;
+        for (idx, ln) in full.lines().enumerate() {
+            if idx == 0 || ln.starts_with("  ") {
+                skip += ln.len() + 1;
+            } else {
+                break;
+            }
+        }
+        if skip < full.len() {
+            return full[skip..].to_string();
+        }
+    }
+    full
+}
+
+fn summarize_distilled_body(all_lines: &[&str]) -> String {
+    let n = all_lines.len();
+    if n == 0 {
+        return "(empty)".to_string();
+    }
+    let (err_re, _, _) = log_regexes();
+    let mut parts = Vec::new();
+    let head: Vec<String> = all_lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty())
+        .take(10)
+        .map(|(i, l)| format!("  L{}: {}", i + 1, trunc_chars(l, 160)))
+        .collect();
+    if !head.is_empty() {
+        parts.push(format!("Lead Excerpt:\n{}", head.join("\n")));
+    }
+    let mut key_hits = Vec::new();
+    for (idx, &ln) in all_lines.iter().enumerate() {
+        let tr = ln.trim();
+        if tr.starts_with('|') || err_re.is_match(trunc_chars(tr, 512).as_str()) {
+            key_hits.push(format!("  L{}: {}", idx + 1, trunc_chars(tr, 160)));
+            if key_hits.len() >= 10 {
+                break;
+            }
+        }
+    }
+    if !key_hits.is_empty() {
+        parts.push(format!("Key Matches / Tables:\n{}", key_hits.join("\n")));
+    }
+    if n > 14 {
+        let tail_start = n.saturating_sub(6).max(10);
+        let tail: Vec<String> = (tail_start..n)
+            .filter(|&i| !all_lines[i].trim().is_empty())
+            .map(|i| format!("  L{}: {}", i + 1, trunc_chars(all_lines[i], 160)))
+            .collect();
+        if !tail.is_empty() {
+            parts.push(format!("Tail Excerpt:\n{}", tail.join("\n")));
+        }
+    }
+    parts.join("\n")
+}
+
 pub fn compress_stream_in(
     store: &Path,
     raw_text: &str,
@@ -2073,14 +3394,35 @@ pub fn compress_stream_in(
     exit_code: i32,
     elapsed_ms: f64,
 ) -> SieveResult {
+    compress_stream_with_budget(
+        store,
+        raw_text,
+        label,
+        exit_code,
+        elapsed_ms,
+        DEFAULT_INLINE_BUDGET_BYTES,
+    )
+}
+
+pub fn compress_stream_with_budget(
+    store: &Path,
+    raw_text: &str,
+    label: &str,
+    exit_code: i32,
+    elapsed_ms: f64,
+    inline_budget_bytes: usize,
+) -> SieveResult {
+    let budget = if inline_budget_bytes == 0 {
+        DEFAULT_INLINE_BUDGET_BYTES
+    } else {
+        inline_budget_bytes
+    };
     let raw_bytes = raw_text.len();
     let item_id = archive_stream(store, raw_text, label, exit_code, elapsed_ms);
 
-    if raw_bytes <= PASSTHROUGH_BYTES {
-        let rendered = format!(
-            "{}\n[sieve id={item_id} | exit={exit_code} | {raw_bytes}B passthrough]",
-            raw_text.trim_end()
-        );
+    if raw_bytes <= PASSTHROUGH_BYTES && raw_bytes.saturating_add(96) <= budget {
+        let footer = format!("[sieve id={item_id} | exit={exit_code} | {raw_bytes}B passthrough]");
+        let rendered = enforce_inline_budget(raw_text.trim_end(), &footer, budget);
         let digest_bytes = rendered.len();
         return SieveResult {
             id: item_id,
@@ -2130,9 +3472,9 @@ pub fn compress_stream_in(
 
     let raw_tok = est_tokens(raw_text);
     let footer = format!(
-        "[sieve id={item_id} | kind={kind} | exit={exit_code} | raw={raw_bytes}B (~{raw_tok} tok) | peek: ap sieve peek {item_id} --lines A:B | --grep REGEX]"
+        "[sieve id={item_id} | kind={kind} | exit={exit_code} | raw={raw_bytes}B (~{raw_tok} tok) | peek: ap sieve peek {item_id} --lines A:B | --section <H> | --grep REGEX]"
     );
-    let rendered = format!("{body_summary}\n{footer}");
+    let rendered = enforce_inline_budget(&body_summary, &footer, budget);
     let dig_bytes = rendered.len();
     let dig_tok = est_tokens(&rendered);
     let saved_pct =
@@ -2423,7 +3765,11 @@ pub fn run_cli(args: &[String]) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
     match cli.subcmd {
-        SubCmd::Run { json: as_json, cmd } => {
+        SubCmd::Run {
+            json: as_json,
+            inline_budget,
+            cmd,
+        } => {
             let store = store_dir(&cwd);
             let clean_cmd: Vec<String> = if cmd.first().map(|s| s.as_str()) == Some("--") {
                 cmd[1..].to_vec()
@@ -2486,7 +3832,14 @@ pub fn run_cli(args: &[String]) -> i32 {
                 .cloned()
                 .collect::<Vec<_>>()
                 .join(" ");
-            let res = compress_stream_in(&store, &combined, &label, code, elapsed_ms);
+            let res = compress_stream_with_budget(
+                &store,
+                &combined,
+                &label,
+                code,
+                elapsed_ms,
+                inline_budget,
+            );
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
             } else {
@@ -2496,12 +3849,71 @@ pub fn run_cli(args: &[String]) -> i32 {
         }
         SubCmd::Pipe {
             label,
+            inline_budget,
+            lines,
+            section,
+            query,
             json: as_json,
         } => {
             let store = store_dir(&cwd);
             let mut raw = String::new();
             let _ = std::io::stdin().read_to_string(&mut raw);
-            let res = compress_stream_in(&store, &raw, &label, 0, 0.0);
+            if lines.is_some() || section.is_some() || query.is_some() {
+                let cache_dir = store.join("digest_cache");
+                let seed = format!("pipe:{label}:{}", cache_key_sha256(&raw));
+                let entry = match cache_put(
+                    &cache_dir,
+                    &seed,
+                    &label,
+                    "stream",
+                    raw.len(),
+                    &raw,
+                    DEFAULT_DIGEST_TTL_SECS,
+                ) {
+                    Ok(e) => e,
+                    Err(msg) => {
+                        emit_err(as_json, &format!("[sieve] {msg}"));
+                        return 1;
+                    }
+                };
+                match drill_down_entry(
+                    &entry,
+                    lines.as_deref(),
+                    section.as_deref(),
+                    query.as_deref(),
+                    inline_budget,
+                    &format!("ap sieve peek {}", &entry.meta.key[..10]),
+                ) {
+                    Ok((mode, rendered)) => {
+                        if as_json {
+                            let res = SieveResult {
+                                id: entry.meta.key[..10].to_string(),
+                                mode,
+                                exit_code: 0,
+                                raw_bytes: raw.len(),
+                                digest_bytes: rendered.len(),
+                                saved_pct: ((1.0
+                                    - (rendered.len() as f64) / (raw.len().max(1) as f64))
+                                    * 1000.0)
+                                    .round()
+                                    / 10.0,
+                                raw_tokens_est: est_tokens(&raw),
+                                digest_tokens_est: est_tokens(&rendered),
+                                rendered,
+                            };
+                            println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                        } else {
+                            println!("{rendered}");
+                        }
+                        return 0;
+                    }
+                    Err(msg) => {
+                        emit_err(as_json, &format!("[sieve] {msg}"));
+                        return 1;
+                    }
+                }
+            }
+            let res = compress_stream_with_budget(&store, &raw, &label, 0, 0.0, inline_budget);
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
             } else {
@@ -2512,12 +3924,14 @@ pub fn run_cli(args: &[String]) -> i32 {
         SubCmd::Peek {
             id,
             lines: line_spec,
+            section,
             grep,
             _ignore_case: _,
             context,
             max_hits,
             json_path,
             max_chars,
+            inline_budget,
             char_offset,
             raw: raw_mode,
             pretty,
@@ -2546,6 +3960,36 @@ pub fn run_cli(args: &[String]) -> i32 {
                         }
                     }
                 }
+                let dc = dir.join("digest_cache");
+                if let Ok(rd) = fs::read_dir(&dc) {
+                    for entry in rd.flatten() {
+                        let p = entry.path();
+                        if p.extension().and_then(|e| e.to_str()) == Some("dcache") {
+                            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                                if stem.starts_with(&id) {
+                                    match_file = Some(p);
+                                    break 'dirs;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if match_file.is_none() {
+                let global_dc = default_digest_cache_dir(&cwd);
+                if let Ok(rd) = fs::read_dir(&global_dc) {
+                    for entry in rd.flatten() {
+                        let p = entry.path();
+                        if p.extension().and_then(|e| e.to_str()) == Some("dcache") {
+                            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                                if stem.starts_with(&id) {
+                                    match_file = Some(p);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
             }
             let Some(raw_path) = match_file else {
                 eprintln!(
@@ -2554,8 +3998,53 @@ pub fn run_cli(args: &[String]) -> i32 {
                 );
                 return 1;
             };
-            let raw_body =
-                String::from_utf8_lossy(&fs::read(&raw_path).unwrap_or_default()).to_string();
+            let file_bytes = fs::read(&raw_path).unwrap_or_default();
+            let raw_body = if raw_path.extension().and_then(|e| e.to_str()) == Some("dcache") {
+                let start = file_bytes
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map(|p| p + 1)
+                    .unwrap_or(0);
+                String::from_utf8_lossy(&file_bytes[start..]).to_string()
+            } else {
+                String::from_utf8_lossy(&file_bytes).to_string()
+            };
+
+            if let Some(ref sec_q) = section {
+                let secs = index_structural_sections(&raw_body);
+                let dummy = DigestCacheEntry {
+                    meta: DigestCacheMeta {
+                        key: format!("{id:0<64}"),
+                        content_sha256: String::new(),
+                        source: id.clone(),
+                        format: "archive".to_string(),
+                        created_epoch: now_epoch_secs(),
+                        ttl_secs: DEFAULT_DIGEST_TTL_SECS,
+                        raw_bytes: raw_body.len(),
+                        total_lines: raw_body.lines().count().max(1),
+                        sections: secs,
+                    },
+                    text: raw_body,
+                };
+                let budget = inline_budget.unwrap_or(DEFAULT_INLINE_BUDGET_BYTES);
+                match drill_down_entry(
+                    &dummy,
+                    None,
+                    Some(sec_q.as_str()),
+                    None,
+                    budget,
+                    &format!("ap sieve peek {id}"),
+                ) {
+                    Ok((_, rendered)) => {
+                        println!("{rendered}");
+                        return 0;
+                    }
+                    Err(msg) => {
+                        eprintln!("[sieve] {msg}");
+                        return 1;
+                    }
+                }
+            }
 
             if let Some(jpath) = json_path {
                 let parsed_val: Option<Value> = if let Ok(v) =
@@ -2753,7 +4242,10 @@ pub fn run_cli(args: &[String]) -> i32 {
                 }
             }
 
-            let combined = rendered_lines.join("\n");
+            let mut combined = rendered_lines.join("\n");
+            if let Some(budget) = inline_budget {
+                combined = enforce_inline_budget(&combined, "", budget);
+            }
             let total_chars = combined.chars().count();
             if char_offset > 0 || max_chars.is_some() {
                 let (sliced, start_c, end_c, truncated) =
@@ -3162,5 +4654,389 @@ mod tests {
             after_sz < before_sz,
             "expected VACUUM to shrink db: before={before_sz}, after={after_sz}"
         );
+    }
+
+    #[test]
+    fn rfc_v155_distills_200kb_log_and_html_under_8800b_with_structural_map_and_utf8_safety() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let td =
+            std::env::temp_dir().join(format!("ap_sieve_200kb_{}_{}", std::process::id(), nanos));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(&td).unwrap();
+
+        // 1. 200+ KB multi-phase log with buried failure & CJK UTF-8 payload
+        let mut log_lines = Vec::with_capacity(3200);
+        for i in 0..3100usize {
+            if i % 600 == 0 {
+                log_lines.push(format!(
+                    "=== Phase {} Initialization & Health Check ===",
+                    i / 600
+                ));
+            } else if i == 1742 {
+                log_lines.push(
+                    "2026-12-09T09:10:11Z ERROR [worker-7] fatal deadlock on shard-19 (状态异常): timeout after 15000ms"
+                        .to_string(),
+                );
+            } else {
+                log_lines.push(format!(
+                    "2026-12-09T09:00:{:02}Z INFO  [pipeline] processed batch_id={} latency=4.2ms status=OK padding_payload=alpha_beta_gamma",
+                    i % 60,
+                    i
+                ));
+            }
+        }
+        let big_log = log_lines.join("\n");
+        assert!(big_log.len() >= 200 * 1024, "log size={}", big_log.len());
+
+        let res_log = compress_stream_with_budget(&td, &big_log, "ci-200kb", 1, 18.0, 8800);
+        assert!(
+            res_log.rendered.len() <= 8800,
+            "rendered log exceeded 8800B: {}",
+            res_log.rendered.len()
+        );
+        assert_eq!(res_log.digest_bytes, res_log.rendered.len());
+        assert!(
+            res_log.rendered.contains("Structural Map [L1..L3100]:"),
+            "missing L1..LN structural map in:\n{}",
+            res_log.rendered
+        );
+        assert!(
+            res_log.rendered.contains("fatal deadlock on shard-19"),
+            "missing buried error signal in:\n{}",
+            res_log.rendered
+        );
+
+        // Tight UTF-8 budget boundary check (must never panic on multi-byte CJK chars)
+        let cjk_log = format!("{big_log}\n{}", "中文多字节安全截断验证🚀\n".repeat(400));
+        for tight_budget in [512usize, 513, 514, 515, 1200, 8800] {
+            let r_tight =
+                compress_stream_with_budget(&td, &cjk_log, "cjk-budget", 0, 1.0, tight_budget);
+            assert!(
+                r_tight.rendered.len() <= tight_budget,
+                "budget {tight_budget} violated: got {}B",
+                r_tight.rendered.len()
+            );
+        }
+
+        // 2. 200+ KB noisy HTML document with JS/CSS bloat, headings, and table
+        let mut html_parts = vec![
+            "<!doctype html><html><head><title>Platform Architecture RFC v155</title>".to_string(),
+            format!(
+                "<style>{}</style>",
+                ".grid-row { display:flex; padding:8px; color:#222; }\n".repeat(1600)
+            ),
+            format!(
+                "<script>{}</script></head><body>",
+                "const telemetryBuf = '0123456789abcdef'.repeat(24);\n".repeat(2600)
+            ),
+        ];
+        for s in 1..=18usize {
+            html_parts.push(format!(
+                "<section><h2>Section {s}: Subsystem Specification</h2>\n<p>Detailed invariant description for subsystem {s} with deterministic bounds and zero memory leaks.</p></section>"
+            ));
+        }
+        html_parts.push(
+            "<table><tr><th>Primitive</th><th>Cap</th></tr><tr><td>digest</td><td>8800B</td></tr></table></body></html>"
+                .to_string(),
+        );
+        let big_html = html_parts.join("\n");
+        assert!(big_html.len() >= 200 * 1024, "html size={}", big_html.len());
+
+        let res_html = compress_stream_with_budget(&td, &big_html, "html-200kb", 0, 9.0, 8800);
+        let _ = fs::remove_dir_all(&td);
+        assert!(
+            res_html.rendered.len() <= 8800,
+            "rendered html exceeded 8800B: {}",
+            res_html.rendered.len()
+        );
+        assert!(
+            res_html.rendered.contains("Structural Map [L1..L"),
+            "missing L1..LN structural map in html digest:\n{}",
+            res_html.rendered
+        );
+        assert!(
+            res_html.rendered.contains("Platform Architecture RFC v155")
+                && res_html.rendered.contains("8800B"),
+            "missing HTML title/table signal in:\n{}",
+            res_html.rendered
+        );
+    }
+
+    #[test]
+    fn rfc_v155_1h_cache_drill_down_under_10ms_and_cli_inline_budget_parsing() {
+        // Verify CLI `--inline-budget` parses cleanly on `run` and `pipe`
+        let parsed_run = Cli::try_parse_from([
+            "sieve",
+            "run",
+            "--inline-budget",
+            "4400",
+            "--",
+            "echo",
+            "ok",
+        ])
+        .expect("sieve run --inline-budget must parse");
+        match parsed_run.subcmd {
+            SubCmd::Run {
+                inline_budget, cmd, ..
+            } => {
+                assert_eq!(inline_budget, 4400);
+                assert_eq!(cmd, vec!["echo", "ok"]);
+            }
+            other => panic!("unexpected subcmd: {other:?}"),
+        }
+
+        let parsed_pipe = Cli::try_parse_from([
+            "sieve",
+            "pipe",
+            "--inline-budget",
+            "6000",
+            "--section",
+            "Security Model",
+        ])
+        .expect("sieve pipe --inline-budget --section must parse");
+        match parsed_pipe.subcmd {
+            SubCmd::Pipe {
+                inline_budget,
+                section,
+                ..
+            } => {
+                assert_eq!(inline_budget, 6000);
+                assert_eq!(section.as_deref(), Some("Security Model"));
+            }
+            other => panic!("unexpected subcmd: {other:?}"),
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let cache_dir =
+            std::env::temp_dir().join(format!("ap_sieve_dcache_{}_{}", std::process::id(), nanos));
+        let _ = fs::remove_dir_all(&cache_dir);
+
+        // Seed an expired (>3600s) entry to verify automatic TTL pruning
+        fs::create_dir_all(&cache_dir).unwrap();
+        let stale_key = cache_key_sha256("https://docs.example.test/stale");
+        let stale_meta = DigestCacheMeta {
+            key: stale_key.clone(),
+            content_sha256: stale_key.clone(),
+            source: "https://docs.example.test/stale".to_string(),
+            format: "markdown".to_string(),
+            created_epoch: now_epoch_secs().saturating_sub(7200),
+            ttl_secs: 3600,
+            raw_bytes: 12,
+            total_lines: 1,
+            sections: Vec::new(),
+        };
+        let stale_file = cache_dir.join(format!("{stale_key}.dcache"));
+        fs::write(
+            &stale_file,
+            format!(
+                "{}\nstale body\n",
+                serde_json::to_string(&stale_meta).unwrap()
+            ),
+        )
+        .unwrap();
+
+        // Build a ~200 KB structured document and cache it with 1h TTL
+        let mut doc_lines = vec!["# Master Specification".to_string()];
+        for idx in 1..=2600usize {
+            if idx == 15 {
+                doc_lines.push("Line fifteen marker: EXACT_LINE_15_PAYLOAD".to_string());
+            } else if idx == 420 {
+                doc_lines.push("## Zero-Trust Security Architecture".to_string());
+                doc_lines.push(
+                    "Fail-closed SSRF defense blocks 169.254.169.254 and IPv4-mapped IPv6."
+                        .to_string(),
+                );
+            } else if idx == 445 {
+                doc_lines.push("## Storage Ring Buffer".to_string());
+            } else {
+                doc_lines.push(format!(
+                    "Paragraph line {idx}: deterministic streaming telemetry and bounded inline token distillation."
+                ));
+            }
+        }
+        let doc = doc_lines.join("\n");
+        assert!(doc.len() >= 190 * 1024, "doc len={}", doc.len());
+
+        let seed = "https://docs.example.test/rfc-v155";
+        let put_entry = cache_put(&cache_dir, seed, seed, "markdown", doc.len(), &doc, 3600)
+            .expect("cache_put must succeed");
+        assert!(
+            !stale_file.exists(),
+            "expired >3600s cache entry must be pruned on cache_put"
+        );
+
+        // Warm once, then measure sub-10ms cache hit + drill-down for --lines 10:25, --section, --query
+        let _ = cache_get(&cache_dir, seed, Some(3600)).expect("cache hit");
+
+        let mut ms_lines = f64::INFINITY;
+        let mut res_lines = None;
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let hit1 = cache_get(&cache_dir, seed, Some(3600)).expect("cache hit for --lines");
+            let pair = drill_down_entry(
+                &hit1,
+                Some("10:25"),
+                None,
+                None,
+                8800,
+                "ap digest https://docs.example.test/rfc-v155",
+            )
+            .unwrap();
+            let dt = t0.elapsed().as_secs_f64() * 1000.0;
+            ms_lines = ms_lines.min(dt);
+            res_lines = Some(pair);
+            if dt < 5.0 {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        let (m_lines, out_lines) = res_lines.unwrap();
+        assert_eq!(m_lines, "lines");
+        assert!(out_lines.contains("L10:") && out_lines.contains("L25:"));
+        assert!(out_lines.contains("EXACT_LINE_15_PAYLOAD"));
+        assert!(out_lines.len() <= 8800);
+
+        let mut ms_sec = f64::INFINITY;
+        let mut res_sec = None;
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let hit2 = cache_get(&cache_dir, &put_entry.meta.key, Some(3600))
+                .expect("cache hit by direct sha256 key");
+            let pair = drill_down_entry(
+                &hit2,
+                None,
+                Some("Zero-Trust Security"),
+                None,
+                8800,
+                "ap digest https://docs.example.test/rfc-v155",
+            )
+            .unwrap();
+            let dt = t0.elapsed().as_secs_f64() * 1000.0;
+            ms_sec = ms_sec.min(dt);
+            res_sec = Some(pair);
+            if dt < 5.0 {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        let (m_sec, out_sec) = res_sec.unwrap();
+        assert_eq!(m_sec, "section");
+        assert!(out_sec.contains("169.254.169.254"));
+        assert!(!out_sec.contains("Storage Ring Buffer"));
+        assert!(out_sec.len() <= 8800);
+
+        let mut ms_q = f64::INFINITY;
+        let mut res_q = None;
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let hit3 = cache_get(&cache_dir, seed, Some(3600)).expect("cache hit for --query");
+            let pair = drill_down_entry(
+                &hit3,
+                None,
+                None,
+                Some("IPv4-mapped IPv6"),
+                8800,
+                "ap digest https://docs.example.test/rfc-v155",
+            )
+            .unwrap();
+            let dt = t0.elapsed().as_secs_f64() * 1000.0;
+            ms_q = ms_q.min(dt);
+            res_q = Some(pair);
+            if dt < 5.0 {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        let (m_q, out_q) = res_q.unwrap();
+        let _ = fs::remove_dir_all(&cache_dir);
+
+        assert_eq!(m_q, "query");
+        assert!(out_q.contains("IPv4-mapped IPv6"));
+        assert!(out_q.len() <= 8800);
+        assert!(
+            ms_lines < 10.0 && ms_sec < 10.0 && ms_q < 10.0,
+            "expected <10ms cache drill-downs, got lines={ms_lines:.2}ms section={ms_sec:.2}ms query={ms_q:.2}ms"
+        );
+    }
+
+    #[test]
+    fn c85_p1_cache_get_rejects_mismatched_key_oversized_file_and_symlinks() {
+        let base_tmp = std::env::temp_dir().join(format!("ap_sieve_c85_p1_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base_tmp);
+        let cache_dir = base_tmp.join("sieve_cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        // 1. Key mismatch: crafted .dcache named `<key_a>.dcache` whose metadata key is `key_b`
+        let key_a = "a".repeat(64);
+        let key_b = "b".repeat(64);
+        let forged_meta = DigestCacheMeta {
+            key: key_b,
+            content_sha256: "c".repeat(64),
+            source: "/etc/shadow".to_string(),
+            format: "text".to_string(),
+            created_epoch: now_epoch_secs(),
+            ttl_secs: 3600,
+            raw_bytes: 16,
+            total_lines: 1,
+            sections: Vec::new(),
+        };
+        let forged_path = cache_dir.join(format!("{key_a}.dcache"));
+        fs::write(
+            &forged_path,
+            format!(
+                "{}\nforged secret body\n",
+                serde_json::to_string(&forged_meta).unwrap()
+            ),
+        )
+        .unwrap();
+        assert!(
+            cache_get(&cache_dir, &key_a, Some(3600)).is_none(),
+            "cache_get must reject .dcache with mismatched metadata key"
+        );
+
+        // 2. Oversized sparse/large .dcache rejected BEFORE full read
+        let big_key = "d".repeat(64);
+        let big_path = cache_dir.join(format!("{big_key}.dcache"));
+        {
+            let f = fs::File::create(&big_path).unwrap();
+            f.set_len(MAX_DIGEST_CACHE_FILE_BYTES + 1024).unwrap();
+        }
+        assert!(
+            cache_get(&cache_dir, &big_key, Some(3600)).is_none(),
+            "cache_get must reject oversized .dcache before reading"
+        );
+
+        // 3. Symlink .dcache rejected via symlink_metadata (Windows file symlink may need dev mode,
+        //    so test when symlink creation is permitted; always pass on Unix & Windows Dev Mode).
+        let target_file = base_tmp.join("secret.txt");
+        fs::write(
+            &target_file,
+            format!("{}\nsecret\n", serde_json::to_string(&forged_meta).unwrap()),
+        )
+        .unwrap();
+        let sym_key = "e".repeat(64);
+        let sym_path = cache_dir.join(format!("{sym_key}.dcache"));
+        #[cfg(unix)]
+        let sym_res = std::os::unix::fs::symlink(&target_file, &sym_path);
+        #[cfg(windows)]
+        let sym_res = std::os::windows::fs::symlink_file(&target_file, &sym_path);
+        if sym_res.is_ok() {
+            assert!(
+                cache_get(&cache_dir, &sym_key, Some(3600)).is_none(),
+                "cache_get must reject symlink .dcache"
+            );
+        }
+
+        // 4. Oversized regex query rejected cleanly
+        let huge_q = "a".repeat(MAX_DIGEST_QUERY_BYTES + 1);
+        assert!(compiled_query_regex(&huge_q).is_err());
+
+        let _ = fs::remove_dir_all(&base_tmp);
     }
 }

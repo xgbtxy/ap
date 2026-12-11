@@ -808,7 +808,7 @@ fn corpus_06_guard_diff_audit_and_mcp_ai_surface_invariants() {
     assert_eq!(resps.len(), 3, "{stdout_s}");
 
     let tools = resps[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 38);
+    assert_eq!(tools.len(), 39);
     let guard_pack = tools.iter().find(|t| t["name"] == "ap_guard_pack").unwrap();
     assert!(
         guard_pack["inputSchema"].get("required").is_none(),

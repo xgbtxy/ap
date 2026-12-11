@@ -6665,7 +6665,7 @@ fn test_v240_mcp_profiles_ast_code_search_and_resilient_splice() {
     );
     assert_eq!(
         full_resps[0]["result"]["tools"].as_array().unwrap().len(),
-        38
+        39
     );
 
     let (core_bytes, core_resps) = mcp_rpc(
@@ -6674,7 +6674,8 @@ fn test_v240_mcp_profiles_ast_code_search_and_resilient_splice() {
         &[json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})],
     );
     let core_tools = core_resps[0]["result"]["tools"].as_array().unwrap();
-    assert_eq!(core_tools.len(), 10);
+    assert_eq!(core_tools.len(), 11);
+    assert!(core_tools.iter().any(|t| t["name"] == "ap_run_batch"));
     assert!(core_bytes < full_bytes / 2);
 
     let (_def_total_bytes, def_resps) = mcp_rpc(
@@ -6697,7 +6698,7 @@ fn test_v240_mcp_profiles_ast_code_search_and_resilient_splice() {
     assert_eq!(def_tools[1]["name"], "ap_call");
 
     let disc_sc = &def_resps[1]["result"]["structuredContent"];
-    assert_eq!(disc_sc["total_tools"].as_u64(), Some(38));
+    assert_eq!(disc_sc["total_tools"].as_u64(), Some(39));
     assert_eq!(disc_sc["tools"][0]["name"], "ap_http");
     assert!(disc_sc["tools"][0]["inputSchema"]["properties"].is_object());
 
@@ -7296,7 +7297,7 @@ fn test_v245_windows_win_probe_msys_shield_tmp_path_and_pi_patch14() {
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .find(|v| v.get("id") == Some(&serde_json::json!(1)))
         .expect("missing ap_discover response");
-    assert_eq!(disc["result"]["structuredContent"]["total_tools"], 38);
+    assert_eq!(disc["result"]["structuredContent"]["total_tools"], 39);
     let tools = disc["result"]["structuredContent"]["tools"]
         .as_array()
         .expect("tools array");
@@ -8178,7 +8179,7 @@ fn test_v249_multi_harness_mcp_git_history_and_post_edit_hook() {
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str::<Value>(l).unwrap())
         .collect();
-    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 38);
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 39);
     let hist_sc = &lines[2]["result"]["structuredContent"];
     assert_eq!(hist_sc["resolved_symbol"], "score_item");
     assert_eq!(
@@ -8300,7 +8301,7 @@ def test_validate():
         resps[0]["result"]["serverInfo"]["websiteUrl"],
         "https://github.com/xgbtxy/ap"
     );
-    assert_eq!(resps[1]["result"]["tools"].as_array().unwrap().len(), 38);
+    assert_eq!(resps[1]["result"]["tools"].as_array().unwrap().len(), 39);
     let m_sc = &resps[2]["result"]["structuredContent"];
     assert_eq!(
         m_sc["matches"][0]["captures"]["URL"],
@@ -8456,7 +8457,7 @@ export function poll() {
         .map(|l| serde_json::from_str::<Value>(l).unwrap())
         .collect();
     let tools = resps[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 38);
+    assert_eq!(tools.len(), 39);
     let rename_tool = tools.iter().find(|t| t["name"] == "ap_rename").unwrap();
     assert!(rename_tool["inputSchema"]["properties"]
         .get("pattern")
@@ -8678,7 +8679,7 @@ fn test_v252_module_deps_graph_named_checkpoints_and_ps_accel() {
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str::<Value>(l).unwrap())
         .collect();
-    assert_eq!(resps[1]["result"]["tools"].as_array().unwrap().len(), 38);
+    assert_eq!(resps[1]["result"]["tools"].as_array().unwrap().len(), 39);
     assert_eq!(resps[2]["result"]["isError"], false, "{}", resps[2]);
     let imp_txt = resps[2]["result"]["content"][0]["text"]
         .as_str()
@@ -8854,7 +8855,7 @@ fn test_v253_dead_code_audit_codex_patch_read_limit_and_sed_accel() {
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str::<Value>(l).unwrap())
         .collect();
-    assert_eq!(resps[1]["result"]["tools"].as_array().unwrap().len(), 38);
+    assert_eq!(resps[1]["result"]["tools"].as_array().unwrap().len(), 39);
     let dead_md = resps[2]["result"]["content"][0]["text"]
         .as_str()
         .unwrap_or("");
@@ -9010,7 +9011,7 @@ fn test_v254_supply_chain_sec_breaking_api_diff_and_mcp_codex_edit() {
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str::<Value>(l).unwrap())
         .collect();
-    assert_eq!(resps[1]["result"]["tools"].as_array().unwrap().len(), 38);
+    assert_eq!(resps[1]["result"]["tools"].as_array().unwrap().len(), 39);
     assert_eq!(resps[2]["result"]["isError"], false, "{}", resps[2]);
     assert!(fs::read_to_string(root.join("src/v83.ts"))
         .unwrap()
@@ -9163,7 +9164,7 @@ fn test_v255_recall_provenance_baton_drift_and_read_tail() {
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str::<Value>(l).unwrap())
         .collect();
-    assert_eq!(resps[1]["result"]["tools"].as_array().unwrap().len(), 38);
+    assert_eq!(resps[1]["result"]["tools"].as_array().unwrap().len(), 39);
     assert_eq!(resps[2]["result"]["isError"], false, "{}", resps[2]);
     assert!(resps[3]["result"]["content"][0]["text"]
         .as_str()
@@ -9312,7 +9313,7 @@ fn test_v256_scrub_sanitizer_enclosing_impact_trace_and_dir_heal() {
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str::<Value>(l).unwrap())
         .collect();
-    assert_eq!(resps[1]["result"]["tools"].as_array().unwrap().len(), 38);
+    assert_eq!(resps[1]["result"]["tools"].as_array().unwrap().len(), 39);
     let r_txt = resps[2]["result"]["content"][0]["text"]
         .as_str()
         .unwrap_or("");
@@ -12548,9 +12549,9 @@ fn test_v273_variants_http_flow_tcp_race_mcp_budget_and_pi_prefix_hash() {
         .collect();
     assert_eq!(
         mcp_resps[0]["result"]["tools"].as_array().unwrap().len(),
-        38
+        39
     );
-    assert!(mcp_resps[0]["result"]["tools"].to_string().len() < 36_000);
+    assert!(mcp_resps[0]["result"]["tools"].to_string().len() < 37_000);
     let vtxt = mcp_resps[1]["result"]["content"][0]["text"]
         .as_str()
         .unwrap();
@@ -14139,7 +14140,7 @@ fn test_wave1_recall_sync_win_combined_excludes_and_har_json_contract() {
         .collect();
     assert_eq!(mlines.len(), 3);
     let tools = mlines[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 38, "MCP tool count must remain strictly 38");
+    assert_eq!(tools.len(), 39, "MCP tool count must remain strictly 39");
     let t_recall = tools.iter().find(|t| t["name"] == "ap_recall").unwrap();
     assert!(t_recall["inputSchema"]["properties"].get("store").is_some());
     assert!(t_recall["inputSchema"]["properties"].get("scope").is_some());
@@ -14449,7 +14450,7 @@ fn test_cycle2_hardening_migration_failclosed_json_contracts_and_mcp_errors() {
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(mlines[1]["result"]["tools"].as_array().unwrap().len(), 38);
+    assert_eq!(mlines[1]["result"]["tools"].as_array().unwrap().len(), 39);
     let err_res = &mlines[2]["result"];
     assert_eq!(err_res["isError"], true, "{err_res}");
     assert_eq!(err_res["structuredContent"]["ok"], false, "{err_res}");
@@ -14704,7 +14705,7 @@ fn test_cycle3_stats_atomicity_cli_telemetry_search_fastpath_recall_prune_and_pr
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 38);
+    assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 39);
     assert_eq!(resps[1]["result"]["isError"], true, "{}", resps[1]);
     assert_eq!(
         resps[1]["result"]["structuredContent"]["ok"], false,
@@ -15013,7 +15014,7 @@ fn test_cycle4_sieve_concurrency_isolation_splice_bom_atlas_and_fail_closed_json
         .collect();
     assert_eq!(
         mcp_lines[0]["result"]["tools"].as_array().unwrap().len(),
-        38
+        39
     );
     let mcp_stats: Vec<Value> = fs::read_to_string(mcp_home.join("stats.jsonl"))
         .unwrap()
@@ -16498,8 +16499,8 @@ fn test_v291_hashline_read_splice_mcp_and_upstream_primitives() {
         .collect();
     assert_eq!(mlines.len(), 3);
     let tools = mlines[0]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 38);
-    assert!(mlines[0]["result"]["tools"].to_string().len() < 36_000);
+    assert_eq!(tools.len(), 39);
+    assert!(mlines[0]["result"]["tools"].to_string().len() < 37_000);
     let read_txt = mlines[1]["result"]["content"][0]["text"].as_str().unwrap();
     assert!(
         read_txt.contains(&format!("6:{h_beta_42}|    return 42;")),
@@ -16776,4 +16777,447 @@ fn test_v294_inline_rust_mod_outline_bidi_sec_and_tag_scrub() {
         sc_s.contains("[INJECTION-DEFANGED: control-token-spoof]"),
         "{sc_s}"
     );
+}
+
+#[test]
+fn test_rfc_v155_run_batch_mcp_schema_digest_cache_and_exec_pipe_grace() {
+    use std::time::Instant;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let root_s = root.to_string_lossy().to_string();
+
+    fn find_forbidden_schema_keys(v: &Value, path: &str, hits: &mut Vec<String>) {
+        match v {
+            Value::Object(map) => {
+                for (k, child) in map {
+                    if matches!(k.as_str(), "anyOf" | "oneOf" | "allOf" | "$ref" | "not") {
+                        hits.push(format!("{path}/{k}"));
+                    }
+                    find_forbidden_schema_keys(child, &format!("{path}/{k}"), hits);
+                }
+            }
+            Value::Array(arr) => {
+                for (i, child) in arr.iter().enumerate() {
+                    find_forbidden_schema_keys(child, &format!("{path}[{i}]"), hits);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 1. MCP profile tool counts & strict flat schema invariant (0 anyOf/oneOf/allOf/$ref/not)
+    let list_req = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}})
+        .to_string()
+        + "\n";
+    for (profile, expected_len) in [
+        ("full", 39usize),
+        ("core", 11usize),
+        ("scoped", 6usize),
+        ("audit", 6usize),
+        ("deferred", 2usize),
+    ] {
+        let out = run_ap(root, &["mcp", "--profile", profile], Some(&list_req), &[]);
+        assert!(
+            out.status.success(),
+            "ap mcp --profile {profile} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let resp: Value = serde_json::from_str(
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .expect("non-empty tools/list response"),
+        )
+        .unwrap();
+        let tools = resp["result"]["tools"].as_array().unwrap();
+        assert_eq!(
+            tools.len(),
+            expected_len,
+            "profile `{profile}` tool count mismatch"
+        );
+        let mut bad_keys = Vec::new();
+        for t in tools {
+            let name = t["name"].as_str().unwrap_or("?");
+            find_forbidden_schema_keys(&t["inputSchema"], name, &mut bad_keys);
+            find_forbidden_schema_keys(&t["outputSchema"], name, &mut bad_keys);
+        }
+        assert!(
+            bad_keys.is_empty(),
+            "profile `{profile}` has forbidden schema keys: {bad_keys:?}"
+        );
+        if profile == "full" {
+            let tools_bytes = resp["result"]["tools"].to_string().len();
+            assert!(
+                tools_bytes < 37_000,
+                "39-tool full catalog exceeded 37KB budget: {tools_bytes}B"
+            );
+            let batch_tool = tools
+                .iter()
+                .find(|t| t["name"] == "ap_run_batch")
+                .expect("ap_run_batch missing from full profile");
+            assert_eq!(
+                batch_tool["inputSchema"]["required"],
+                serde_json::json!(["steps"])
+            );
+            assert_eq!(
+                batch_tool["inputSchema"]["properties"]["steps"]["items"]["required"],
+                serde_json::json!(["id", "cmd"])
+            );
+        }
+        if profile == "core" {
+            assert!(
+                tools.iter().any(|t| t["name"] == "ap_run_batch"),
+                "ap_run_batch missing from core profile"
+            );
+        }
+    }
+
+    // 2. MCP `ap_run_batch`: DAG `depends_on` (0 shells), cycle rejection, redline gate, and <8.8KB cap + [sieve:id]
+    fs::write(root.join("sample.txt"), "alpha\nRFC155_DAG_MARKER\nomega\n").unwrap();
+    let big_body: String = (0..600)
+        .map(|i| format!("line-{i:04}: payload_chunk_0123456789_abcdef_rfc155_budget\n"))
+        .collect();
+    assert!(big_body.len() > 25_000);
+    fs::write(root.join("big.log"), &big_body).unwrap();
+
+    let batch_mcp_req = [
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "ap_run_batch",
+                "arguments": {
+                    "cwd": root_s,
+                    "steps": [
+                        {"id": "count", "cmd": "wc -l sample.txt"},
+                        {"id": "find", "cmd": "rg RFC155_DAG_MARKER sample.txt", "depends_on": ["count"]},
+                        {"id": "tail", "cmd": "tail -n 1 sample.txt", "depends_on": ["find"]}
+                    ]
+                }
+            }
+        })
+        .to_string(),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "ap_run_batch",
+                "arguments": {
+                    "cwd": root_s,
+                    "steps": [
+                        {"id": "a", "cmd": "ls", "depends_on": ["b"]},
+                        {"id": "b", "cmd": "ls", "depends_on": ["a"]}
+                    ]
+                }
+            }
+        })
+        .to_string(),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "ap_run_batch",
+                "arguments": {
+                    "cwd": root_s,
+                    "steps": [
+                        {"id": "safe", "cmd": "ls"},
+                        {"id": "blocked", "cmd": "git push origin main --force"}
+                    ]
+                }
+            }
+        })
+        .to_string(),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "ap_run_batch",
+                "arguments": {
+                    "cwd": root_s,
+                    "steps": [
+                        {"id": "huge", "cmd": "cat big.log"}
+                    ]
+                }
+            }
+        })
+        .to_string(),
+    ]
+    .join("\n")
+        + "\n";
+    let batch_mcp = run_ap(
+        root,
+        &["mcp", "--profile", "full"],
+        Some(&batch_mcp_req),
+        &[],
+    );
+    assert!(
+        batch_mcp.status.success(),
+        "mcp ap_run_batch stderr: {}",
+        String::from_utf8_lossy(&batch_mcp.stderr)
+    );
+    let b_resps: Vec<Value> = String::from_utf8_lossy(&batch_mcp.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(b_resps.len(), 4);
+
+    // 2a. Valid DAG passes in-process with zero shells and <= 8800B
+    assert_ne!(b_resps[0]["result"]["isError"], true, "{}", b_resps[0]);
+    let dag_txt = b_resps[0]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        dag_txt.contains("ok=true")
+            && dag_txt.contains("builtin=3 exec=0")
+            && dag_txt.contains("RFC155_DAG_MARKER")
+            && dag_txt.contains("omega"),
+        "{dag_txt}"
+    );
+    assert!(
+        dag_txt.len() <= 8800,
+        "dag output exceeded 8800B: {}",
+        dag_txt.len()
+    );
+
+    // 2b. Cyclic DAG rejected fail-closed
+    assert_eq!(b_resps[1]["result"]["isError"], true, "{}", b_resps[1]);
+    let cyc_txt = b_resps[1]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(cyc_txt.contains("cycle"), "{cyc_txt}");
+
+    // 2c. Redline gate blocks entire batch before step #1 runs
+    assert_eq!(b_resps[2]["result"]["isError"], true, "{}", b_resps[2]);
+    let red_txt = b_resps[2]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        red_txt.contains("BLOCKED") && red_txt.contains("0/2 steps executed"),
+        "{red_txt}"
+    );
+
+    // 2d. Oversized batch output capped at <= 8800B with lossless [sieve:<id>] reference
+    assert_ne!(b_resps[3]["result"]["isError"], true, "{}", b_resps[3]);
+    let cap_txt = b_resps[3]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        cap_txt.len() <= 8800,
+        "oversized batch output exceeded 8800B: {}",
+        cap_txt.len()
+    );
+    assert!(
+        cap_txt.contains("[sieve:"),
+        "missing sieve drill-down ref: {cap_txt}"
+    );
+
+    // 3. `ap digest`: >200KB file distilled strictly <= 8800B + 1h local cache drill-down + SSRF fail-closed
+    let digest_doc = root.join("spec_200kb.md");
+    let digest_cache = root.join("digest_cache_iso");
+    let mut doc_lines = Vec::with_capacity(2800);
+    doc_lines.push("# RFC-v155 Architecture Spec".to_string());
+    for i in 2..=2600usize {
+        if i == 18 {
+            doc_lines.push("Line 18 anchor: RFC155_LINES_WINDOW_HIT".to_string());
+        } else if i == 600 {
+            doc_lines.push("## Target Section Alpha".to_string());
+            doc_lines.push("Alpha invariant: deterministic 1h local drill-down cache.".to_string());
+        } else if i == 620 {
+            doc_lines.push("## Other Section Beta".to_string());
+            doc_lines.push("Beta unrelated content.".to_string());
+        } else if i == 1950 {
+            doc_lines.push(
+                "2026-12-09T12:00:00Z ERROR [kernel] DIGEST_BURIED_TOKEN_155 quorum fault"
+                    .to_string(),
+            );
+        } else {
+            doc_lines.push(format!(
+                "Paragraph {i:04}: bounded distillation telemetry line padding_0123456789_abcdef_rfc155"
+            ));
+        }
+    }
+    let doc_body = doc_lines.join("\n");
+    assert!(
+        doc_body.len() > 200 * 1024,
+        "doc_body len={}",
+        doc_body.len()
+    );
+    fs::write(&digest_doc, &doc_body).unwrap();
+
+    let doc_s = digest_doc.to_string_lossy().to_string();
+    let cache_s = digest_cache.to_string_lossy().to_string();
+
+    let d_cold = run_ap(
+        root,
+        &["digest", &doc_s, "--cache-dir", &cache_s, "--json"],
+        None,
+        &[],
+    );
+    assert!(
+        d_cold.status.success(),
+        "ap digest cold failed: {}",
+        String::from_utf8_lossy(&d_cold.stderr)
+    );
+    let dj_cold: Value = serde_json::from_slice(&d_cold.stdout).unwrap();
+    assert_eq!(dj_cold["ok"], true);
+    assert_eq!(dj_cold["cache_hit"], false);
+    assert_eq!(dj_cold["ttl_secs"], 3600);
+    let cold_content = dj_cold["content"].as_str().unwrap();
+    assert!(
+        cold_content.len() <= 8800 && dj_cold["emitted_bytes"].as_u64().unwrap() <= 8800,
+        "cold digest exceeded 8800B: {}",
+        cold_content.len()
+    );
+    assert!(
+        cold_content.contains("Structural Map [L1..L"),
+        "missing structural map: {cold_content}"
+    );
+
+    // 3b. Warm 1h cache drill-downs: --section, --lines, --query
+    let d_sec = run_ap(
+        root,
+        &[
+            "digest",
+            &doc_s,
+            "--cache-dir",
+            &cache_s,
+            "--section",
+            "Target Section Alpha",
+            "--json",
+        ],
+        None,
+        &[],
+    );
+    assert!(d_sec.status.success());
+    let dj_sec: Value = serde_json::from_slice(&d_sec.stdout).unwrap();
+    assert_eq!(dj_sec["cache_hit"], true, "{dj_sec}");
+    assert_eq!(dj_sec["mode"], "section");
+    let sec_txt = dj_sec["content"].as_str().unwrap();
+    assert!(sec_txt.len() <= 8800);
+    assert!(
+        sec_txt.contains("Alpha invariant") && !sec_txt.contains("## Other Section Beta"),
+        "{sec_txt}"
+    );
+
+    let d_lines = run_ap(
+        root,
+        &[
+            "digest",
+            &doc_s,
+            "--cache-dir",
+            &cache_s,
+            "--lines",
+            "10:25",
+            "--json",
+        ],
+        None,
+        &[],
+    );
+    assert!(d_lines.status.success());
+    let dj_lines: Value = serde_json::from_slice(&d_lines.stdout).unwrap();
+    assert_eq!(dj_lines["cache_hit"], true);
+    assert_eq!(dj_lines["mode"], "lines");
+    assert!(dj_lines["content"]
+        .as_str()
+        .unwrap()
+        .contains("RFC155_LINES_WINDOW_HIT"));
+
+    let d_query = run_ap(
+        root,
+        &[
+            "digest",
+            &doc_s,
+            "--cache-dir",
+            &cache_s,
+            "--query",
+            "DIGEST_BURIED_TOKEN_155",
+            "--json",
+        ],
+        None,
+        &[],
+    );
+    assert!(d_query.status.success());
+    let dj_query: Value = serde_json::from_slice(&d_query.stdout).unwrap();
+    assert_eq!(dj_query["cache_hit"], true);
+    assert_eq!(dj_query["mode"], "query");
+    assert!(dj_query["content"]
+        .as_str()
+        .unwrap()
+        .contains("DIGEST_BURIED_TOKEN_155"));
+
+    // 3c. `ap fetch` SSRF guard fails closed on cloud metadata IP
+    let d_ssrf = run_ap(
+        root,
+        &["fetch", "http://169.254.169.254/latest/meta-data", "--json"],
+        None,
+        &[],
+    );
+    assert!(!d_ssrf.status.success());
+    let dj_ssrf: Value = serde_json::from_slice(&d_ssrf.stdout).unwrap();
+    assert_eq!(dj_ssrf["ok"], false);
+    assert!(dj_ssrf["error"].as_str().unwrap_or("").contains("SSRF"));
+
+    // 4. `ap exec --pipe-grace-ms` bounded orphan-pipe return (must NOT hang on 30s detached child)
+    let sw = Instant::now();
+    #[cfg(windows)]
+    let exec_args = [
+        "exec",
+        "--pipe-grace-ms",
+        "150",
+        "--json",
+        "--raw",
+        "--timeout",
+        "15",
+        "--",
+        "cmd.exe",
+        "/d",
+        "/c",
+        "start /b ping -n 30 127.0.0.1 & echo RFC155_ORPHAN_ROOT_DONE",
+    ];
+    #[cfg(not(windows))]
+    let exec_args = [
+        "exec",
+        "--pipe-grace-ms",
+        "150",
+        "--json",
+        "--raw",
+        "--timeout",
+        "15",
+        "--",
+        "sh",
+        "-c",
+        "sleep 30 & echo RFC155_ORPHAN_ROOT_DONE",
+    ];
+    let ex_out = run_ap(root, &exec_args, None, &[]);
+    let wall_ms = sw.elapsed().as_millis();
+    assert!(
+        ex_out.status.success(),
+        "ap exec --pipe-grace-ms failed: {}",
+        String::from_utf8_lossy(&ex_out.stderr)
+    );
+    let ej: Value = serde_json::from_slice(&ex_out.stdout).unwrap();
+    assert_eq!(ej["ok"], true, "{ej}");
+    assert_eq!(ej["timed_out"], false, "{ej}");
+    assert_eq!(ej["pipe_grace_ms"], 150, "{ej}");
+    assert!(
+        ej["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("RFC155_ORPHAN_ROOT_DONE"),
+        "{ej}"
+    );
+    assert!(
+        wall_ms < 5000,
+        "ap exec --pipe-grace-ms hung on orphan pipe: {wall_ms}ms ({ej})"
+    );
+    #[cfg(windows)]
+    {
+        assert_eq!(ej["orphans_cut"], true, "{ej}");
+        assert!(
+            ej["heals"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|h| h == "orphan-cut"),
+            "{ej}"
+        );
+    }
 }

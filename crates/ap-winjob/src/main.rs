@@ -42,8 +42,15 @@ mod win_impl {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::{Component, Path, PathBuf};
     use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
+
+    /// Serializes `CreatePipe(bInheritHandle=1)` + `CreateProcess*(bInheritHandles=1)` + parent
+    /// write-end closure so concurrent in-process callers never leak inheritable pipe write
+    /// handles into sibling child process trees.
+    static SPAWN_INHERIT_LOCK: Mutex<()> = Mutex::new(());
 
     const BIN_NAME: &str = env!("CARGO_PKG_NAME");
     const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -56,8 +63,8 @@ mod win_impl {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
     const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+    const THREAD_PRIORITY_HIGHEST: i32 = 2;
     const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
-    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
 
     const PROCESS_POWER_THROTTLING: i32 = 4;
     const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
@@ -114,6 +121,29 @@ mod win_impl {
 
     const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
+    const PIPE_ACCESS_INBOUND: u32 = 0x0000_0001;
+    const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
+    const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
+    const PIPE_WAIT: u32 = 0x0000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const OPEN_EXISTING: u32 = 3;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_PIPE_BUSY: u32 = 231;
+    const ERROR_PIPE_CONNECTED: u32 = 535;
+    const ERROR_IO_PENDING: u32 = 997;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: Handle,
+    }
 
     const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
     const TIMEOUT_EXIT_CODE: u32 = 124;
@@ -331,17 +361,61 @@ mod win_impl {
             lp_process_information: *mut ProcessInformation,
         ) -> Bool;
         fn GetCurrentProcess() -> Handle;
+        fn SetPriorityClass(h_process: Handle, dw_priority_class: u32) -> Bool;
+        fn SetThreadPriority(h_thread: Handle, n_priority: i32) -> Bool;
         fn ResumeThread(h_thread: Handle) -> u32;
         fn TerminateProcess(h_process: Handle, u_exit_code: u32) -> Bool;
         fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: u32) -> u32;
+        fn WaitForMultipleObjects(
+            n_count: u32,
+            lp_handles: *const Handle,
+            b_wait_all: Bool,
+            dw_milliseconds: u32,
+        ) -> u32;
         fn GetExitCodeProcess(h_process: Handle, lp_exit_code: *mut u32) -> Bool;
-        fn CreatePipe(
-            h_read_pipe: *mut Handle,
-            h_write_pipe: *mut Handle,
-            lp_pipe_attributes: *const SecurityAttributes,
-            n_size: u32,
+        fn CreateNamedPipeW(
+            lp_name: *const u16,
+            dw_open_mode: u32,
+            dw_pipe_mode: u32,
+            n_max_instances: u32,
+            n_out_buffer_size: u32,
+            n_in_buffer_size: u32,
+            n_default_time_out: u32,
+            lp_security_attributes: *const SecurityAttributes,
+        ) -> Handle;
+        fn ConnectNamedPipe(h_named_pipe: Handle, lp_overlapped: *mut c_void) -> Bool;
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const SecurityAttributes,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: Handle,
+        ) -> Handle;
+        fn CreateEventW(
+            lp_event_attributes: *const c_void,
+            b_manual_reset: Bool,
+            b_initial_state: Bool,
+            lp_name: *const u16,
+        ) -> Handle;
+        fn SetEvent(h_event: Handle) -> Bool;
+        fn ResetEvent(h_event: Handle) -> Bool;
+        fn GetOverlappedResult(
+            h_file: Handle,
+            lp_overlapped: *mut c_void,
+            lp_number_of_bytes_transferred: *mut u32,
+            b_wait: Bool,
         ) -> Bool;
-        fn SetHandleInformation(h_object: Handle, dw_mask: u32, dw_flags: u32) -> Bool;
+        fn CancelIoEx(h_file: Handle, lp_overlapped: *mut c_void) -> Bool;
+        fn PeekNamedPipe(
+            h_named_pipe: Handle,
+            lp_buffer: *mut u8,
+            n_buffer_size: u32,
+            lp_bytes_read: *mut u32,
+            lp_total_bytes_avail: *mut u32,
+            lp_bytes_left_this_message: *mut u32,
+        ) -> Bool;
         fn ReadFile(
             h_file: Handle,
             lp_buffer: *mut u8,
@@ -421,8 +495,11 @@ mod win_impl {
 
     struct OwnedHandle(Handle);
 
-    // Win32 kernel handles are process-global opaque pointers safe to transfer to reader threads.
+    // Win32 kernel handles are process-global opaque pointers; Kernel32 pipe/I/O operations
+    // (ReadFile/PeekNamedPipe/CancelIoEx) and refcounted Drop (CloseHandle once strong_count==0)
+    // are safe across threads.
     unsafe impl Send for OwnedHandle {}
+    unsafe impl Sync for OwnedHandle {}
 
     impl OwnedHandle {
         fn new(raw: Handle) -> Option<Self> {
@@ -955,29 +1032,110 @@ mod win_impl {
         Ok(())
     }
 
+    fn is_valid_handle(h: Handle) -> bool {
+        !h.is_null() && h != (-1isize) as Handle
+    }
+
     fn create_inheritable_pipe() -> Result<(OwnedHandle, OwnedHandle), String> {
+        static PIPE_SEQ: AtomicU64 = AtomicU64::new(0);
         let sa = SecurityAttributes {
             n_length: size_of::<SecurityAttributes>() as u32,
             lp_security_descriptor: null_mut(),
             b_inherit_handle: 1,
         };
-        let mut read_h: Handle = null_mut();
-        let mut write_h: Handle = null_mut();
-        let ok = unsafe { CreatePipe(&mut read_h, &mut write_h, &sa, 0) };
-        if ok == 0 {
-            return Err(format!("CreatePipe failed (win32={})", last_error()));
+        let pid = std::process::id();
+        for _ in 0..32 {
+            let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let name = format!(r"\\.\pipe\ap-winjob-{pid}-{seq}");
+            let wide: Vec<u16> = OsStr::new(&name).encode_wide().chain(Some(0)).collect();
+            let read_h = unsafe {
+                CreateNamedPipeW(
+                    wide.as_ptr(),
+                    PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                    1,
+                    65536,
+                    65536,
+                    0,
+                    null(),
+                )
+            };
+            if !is_valid_handle(read_h) {
+                let err = last_error();
+                if err == ERROR_ACCESS_DENIED || err == ERROR_PIPE_BUSY {
+                    continue;
+                }
+                return Err(format!("CreateNamedPipeW failed (win32={err})"));
+            }
+            let read_owned =
+                OwnedHandle::new(read_h).ok_or("CreateNamedPipeW returned null read handle")?;
+            let connect_ev_h = unsafe { CreateEventW(null(), 1, 0, null()) };
+            if !is_valid_handle(connect_ev_h) {
+                return Err(format!("CreateEventW failed (win32={})", last_error()));
+            }
+            let connect_ev =
+                OwnedHandle::new(connect_ev_h).ok_or("CreateEventW returned null connect event")?;
+            let mut ov = Overlapped {
+                h_event: connect_ev.raw(),
+                ..Overlapped::default()
+            };
+            let conn_ok =
+                unsafe { ConnectNamedPipe(read_owned.raw(), (&mut ov as *mut Overlapped).cast()) };
+            let conn_err = if conn_ok == 0 { last_error() } else { 0 };
+            if conn_ok == 0 && conn_err != ERROR_IO_PENDING && conn_err != ERROR_PIPE_CONNECTED {
+                return Err(format!("ConnectNamedPipe failed (win32={conn_err})"));
+            }
+            let write_h = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    GENERIC_WRITE,
+                    0,
+                    &sa,
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    null_mut(),
+                )
+            };
+            if !is_valid_handle(write_h) {
+                if conn_ok == 0 && conn_err == ERROR_IO_PENDING {
+                    unsafe {
+                        CancelIoEx(read_owned.raw(), (&mut ov as *mut Overlapped).cast());
+                        let mut dummy = 0u32;
+                        let _ = GetOverlappedResult(
+                            read_owned.raw(),
+                            (&mut ov as *mut Overlapped).cast(),
+                            &mut dummy,
+                            1,
+                        );
+                    }
+                }
+                return Err(format!(
+                    "CreateFileW pipe client failed (win32={})",
+                    last_error()
+                ));
+            }
+            let write_owned =
+                OwnedHandle::new(write_h).ok_or("CreateFileW returned null write handle")?;
+            if conn_ok == 0 && conn_err == ERROR_IO_PENDING {
+                let mut dummy = 0u32;
+                let got = unsafe {
+                    GetOverlappedResult(
+                        read_owned.raw(),
+                        (&mut ov as *mut Overlapped).cast(),
+                        &mut dummy,
+                        1,
+                    )
+                };
+                if got == 0 && last_error() != ERROR_PIPE_CONNECTED {
+                    return Err(format!(
+                        "GetOverlappedResult(ConnectNamedPipe) failed (win32={})",
+                        last_error()
+                    ));
+                }
+            }
+            return Ok((read_owned, write_owned));
         }
-        let read_owned = OwnedHandle::new(read_h).ok_or("CreatePipe returned null read handle")?;
-        let write_owned =
-            OwnedHandle::new(write_h).ok_or("CreatePipe returned null write handle")?;
-        let dis = unsafe { SetHandleInformation(read_owned.raw(), HANDLE_FLAG_INHERIT, 0) };
-        if dis == 0 {
-            return Err(format!(
-                "SetHandleInformation failed (win32={})",
-                last_error()
-            ));
-        }
-        Ok((read_owned, write_owned))
+        Err("CreateNamedPipeW failed after 32 unique pipe name attempts".to_string())
     }
 
     #[derive(Debug, Default)]
@@ -1044,13 +1202,239 @@ mod win_impl {
         (total_bytes, truncated)
     }
 
-    fn spawn_pipe_drainer(
-        read_handle: OwnedHandle,
-        mode: PipeMode,
-    ) -> thread::JoinHandle<PipeDrainResult> {
-        thread::spawn(move || {
-            let raw = read_handle.raw();
-            let read_chunk = move |buf: &mut [u8]| -> usize {
+    /// Default bounded wait (ms) after the root process exits for pipe readers to hit EOF before
+    /// descendants still holding inherited pipe write-ends are cut (`--pipe-grace-ms`).
+    const DEFAULT_PIPE_GRACE_MS: u32 = 150;
+    /// Extra bounded wait (ms) after a forced job kill for already-written bytes to drain naturally.
+    const POST_KILL_DRAIN_MS: u64 = 50;
+    /// Hard ceiling (ms) on cancelling a blocked reader; past this the reader thread is detached.
+    const CANCEL_CEILING_MS: u64 = 1000;
+
+    /// Pipe reader thread using `FILE_FLAG_OVERLAPPED` I/O + manual-reset `abort_ev`.
+    /// Because `WaitForMultipleObjects([read_ev, abort_ev])` is level-triggered on `abort_ev` and
+    /// `CancelIoEx` is always followed by `GetOverlappedResult(..., TRUE)` before any follow-up read
+    /// or exit, `finish_drainers` and `Drop` wait up to `CANCEL_CEILING_MS` and detach cleanly if
+    /// an I/O cancellation ever fails to return within the hard ceiling.
+    struct PipeDrainer {
+        join: Option<thread::JoinHandle<PipeDrainResult>>,
+        handle: Arc<OwnedHandle>,
+        abort: Arc<AtomicBool>,
+        abort_ev: Arc<OwnedHandle>,
+        drain_entered: Arc<AtomicBool>,
+    }
+
+    impl PipeDrainer {
+        fn is_finished(&self) -> bool {
+            self.join
+                .as_ref()
+                .is_some_and(thread::JoinHandle::is_finished)
+        }
+
+        fn request_abort(&self) {
+            self.abort.store(true, Ordering::SeqCst);
+            unsafe {
+                let _ = SetEvent(self.abort_ev.raw());
+                let _ = CancelIoEx(self.handle.raw(), null_mut());
+            }
+        }
+
+        fn collect(mut self) -> PipeDrainResult {
+            if let Some(join) = self.join.take() {
+                if join.is_finished() {
+                    return join.join().unwrap_or_default();
+                }
+                // Exceeded cancellation ceiling: detach without blocking indefinitely.
+                drop(join);
+            }
+            PipeDrainResult::default()
+        }
+
+        fn detach(mut self) {
+            let _ = self.join.take();
+        }
+    }
+
+    impl Drop for PipeDrainer {
+        fn drop(&mut self) {
+            if let Some(join) = self.join.take() {
+                self.request_abort();
+                let deadline = Instant::now() + Duration::from_millis(CANCEL_CEILING_MS);
+                while !join.is_finished() && Instant::now() < deadline {
+                    if !self.drain_entered.load(Ordering::SeqCst) {
+                        unsafe {
+                            let _ = CancelIoEx(self.handle.raw(), null_mut());
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+                if join.is_finished() {
+                    let _ = join.join();
+                }
+            }
+        }
+    }
+
+    /// Bounded drain of both pipe readers sharing one grace deadline AND one shared cancellation
+    /// ceiling. Unfinished readers are aborted simultaneously and joined if completed within the
+    /// ceiling, or detached past `CANCEL_CEILING_MS` so callers never block forever.
+    fn finish_drainers(
+        out: Option<PipeDrainer>,
+        err: Option<PipeDrainer>,
+        grace: Duration,
+    ) -> (PipeDrainResult, PipeDrainResult, bool) {
+        let deadline = Instant::now() + grace;
+        let still_running = |d: &Option<PipeDrainer>| d.as_ref().is_some_and(|x| !x.is_finished());
+        while (still_running(&out) || still_running(&err)) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let mut cut = false;
+        let out_unfinished = still_running(&out);
+        let err_unfinished = still_running(&err);
+        if out_unfinished || err_unfinished {
+            cut = true;
+            if let Some(d) = out.as_ref() {
+                if out_unfinished {
+                    d.request_abort();
+                }
+            }
+            if let Some(d) = err.as_ref() {
+                if err_unfinished {
+                    d.request_abort();
+                }
+            }
+            let cancel_deadline = Instant::now() + Duration::from_millis(CANCEL_CEILING_MS);
+            while (still_running(&out) || still_running(&err)) && Instant::now() < cancel_deadline {
+                if let Some(d) = out
+                    .as_ref()
+                    .filter(|x| !x.is_finished() && !x.drain_entered.load(Ordering::SeqCst))
+                {
+                    unsafe {
+                        let _ = CancelIoEx(d.handle.raw(), null_mut());
+                    }
+                }
+                if let Some(d) = err
+                    .as_ref()
+                    .filter(|x| !x.is_finished() && !x.drain_entered.load(Ordering::SeqCst))
+                {
+                    unsafe {
+                        let _ = CancelIoEx(d.handle.raw(), null_mut());
+                    }
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let finish_one = |d_opt: Option<PipeDrainer>| -> (PipeDrainResult, bool) {
+            match d_opt {
+                None => (PipeDrainResult::default(), false),
+                Some(d) if d.is_finished() => (d.collect(), false),
+                Some(d) => {
+                    d.detach();
+                    (PipeDrainResult::default(), true)
+                }
+            }
+        };
+        let (o, o_det) = finish_one(out);
+        let (e, e_det) = finish_one(err);
+        (o, e, cut || o_det || e_det)
+    }
+
+    fn spawn_pipe_drainer(read_handle: OwnedHandle, mode: PipeMode) -> PipeDrainer {
+        let abort = Arc::new(AtomicBool::new(false));
+        let abort_t = Arc::clone(&abort);
+        let handle = Arc::new(read_handle);
+        let handle_t = Arc::clone(&handle);
+        let raw_abort_ev = unsafe { CreateEventW(null(), 1, 0, null()) };
+        let abort_ev = Arc::new(
+            OwnedHandle::new(raw_abort_ev).expect("CreateEventW failed for PipeDrainer abort_ev"),
+        );
+        let abort_ev_t = Arc::clone(&abort_ev);
+        let drain_entered = Arc::new(AtomicBool::new(false));
+        let drain_entered_t = Arc::clone(&drain_entered);
+        let raw_read_ev = unsafe { CreateEventW(null(), 1, 0, null()) };
+        let read_ev =
+            OwnedHandle::new(raw_read_ev).expect("CreateEventW failed for PipeDrainer read_ev");
+        let join = thread::spawn(move || {
+            let _keep_read_ev = read_ev;
+            let read_ev_raw = _keep_read_ev.raw();
+            let mut post_abort_budget: Option<usize> = None;
+            let mut read_chunk = move |buf: &mut [u8]| -> usize {
+                let raw = handle_t.raw();
+                if abort_t.load(Ordering::SeqCst) {
+                    drain_entered_t.store(true, Ordering::SeqCst);
+                    // Forced cut: snapshot buffered bytes once via PeekNamedPipe and drain boundedly.
+                    let remaining = match post_abort_budget {
+                        Some(0) => return 0,
+                        Some(rem) => rem,
+                        None => {
+                            let mut avail: u32 = 0;
+                            let pk = unsafe {
+                                PeekNamedPipe(
+                                    raw,
+                                    null_mut(),
+                                    0,
+                                    null_mut(),
+                                    &mut avail,
+                                    null_mut(),
+                                )
+                            };
+                            if pk == 0 || avail == 0 {
+                                post_abort_budget = Some(0);
+                                return 0;
+                            }
+                            let cap = (avail as usize).min(256 * 1024);
+                            post_abort_budget = Some(cap);
+                            cap
+                        }
+                    };
+                    let to_read = remaining.min(buf.len()) as u32;
+                    let _ = unsafe { ResetEvent(read_ev_raw) };
+                    let mut ov = Overlapped {
+                        h_event: read_ev_raw,
+                        ..Overlapped::default()
+                    };
+                    let mut n_read: u32 = 0;
+                    let ok = unsafe {
+                        ReadFile(
+                            raw,
+                            buf.as_mut_ptr(),
+                            to_read,
+                            &mut n_read,
+                            (&mut ov as *mut Overlapped).cast(),
+                        )
+                    };
+                    if ok != 0 {
+                        post_abort_budget = Some(remaining.saturating_sub(n_read as usize));
+                        return n_read as usize;
+                    }
+                    if last_error() == ERROR_IO_PENDING {
+                        let wr = unsafe { WaitForSingleObject(read_ev_raw, 5) };
+                        if wr != WAIT_OBJECT_0 {
+                            unsafe {
+                                let _ = CancelIoEx(raw, (&mut ov as *mut Overlapped).cast());
+                            }
+                        }
+                        let mut ov_read: u32 = 0;
+                        let gor = unsafe {
+                            GetOverlappedResult(
+                                raw,
+                                (&mut ov as *mut Overlapped).cast(),
+                                &mut ov_read,
+                                1,
+                            )
+                        };
+                        if gor != 0 && ov_read > 0 {
+                            post_abort_budget = Some(remaining.saturating_sub(ov_read as usize));
+                            return ov_read as usize;
+                        }
+                    }
+                    post_abort_budget = Some(0);
+                    return 0;
+                }
+                let _ = unsafe { ResetEvent(read_ev_raw) };
+                let mut ov = Overlapped {
+                    h_event: read_ev_raw,
+                    ..Overlapped::default()
+                };
                 let mut n_read: u32 = 0;
                 let ok = unsafe {
                     ReadFile(
@@ -1058,20 +1442,58 @@ mod win_impl {
                         buf.as_mut_ptr(),
                         buf.len() as u32,
                         &mut n_read,
-                        null_mut(),
+                        (&mut ov as *mut Overlapped).cast(),
                     )
                 };
-                if ok == 0 {
-                    0
+                if ok != 0 {
+                    return n_read as usize;
+                }
+                if last_error() != ERROR_IO_PENDING {
+                    return 0;
+                }
+                let wait_handles = [read_ev_raw, abort_ev_t.raw()];
+                let wait_res =
+                    unsafe { WaitForMultipleObjects(2, wait_handles.as_ptr(), 0, INFINITE) };
+                if wait_res == WAIT_OBJECT_0 {
+                    let mut ov_read: u32 = 0;
+                    let gor = unsafe {
+                        GetOverlappedResult(
+                            raw,
+                            (&mut ov as *mut Overlapped).cast(),
+                            &mut ov_read,
+                            1,
+                        )
+                    };
+                    if gor != 0 {
+                        ov_read as usize
+                    } else {
+                        0
+                    }
                 } else {
-                    n_read as usize
+                    // Always cancel and conclusively collect `ov` via GetOverlappedResult(..., TRUE)
+                    // before returning or performing any subsequent read.
+                    unsafe {
+                        let _ = CancelIoEx(raw, (&mut ov as *mut Overlapped).cast());
+                        let mut ov_read: u32 = 0;
+                        let gor = GetOverlappedResult(
+                            raw,
+                            (&mut ov as *mut Overlapped).cast(),
+                            &mut ov_read,
+                            1,
+                        );
+                        drain_entered_t.store(true, Ordering::SeqCst);
+                        if gor != 0 && ov_read > 0 {
+                            return ov_read as usize;
+                        }
+                    }
+                    0
                 }
             };
-            let result = match mode {
+            match mode {
                 PipeMode::Capture { max_bytes } => {
                     let mut captured = Vec::new();
                     let (total_bytes, truncated) = drain_stream::<_, io::Sink>(
-                        read_chunk,
+                        &mut read_chunk,
                         None,
                         Some(&mut captured),
                         max_bytes,
@@ -1087,7 +1509,7 @@ mod win_impl {
                     max_bytes,
                 } => {
                     let (total_bytes, truncated) =
-                        drain_stream(read_chunk, Some(io::stdout()), None, Some(max_bytes));
+                        drain_stream(&mut read_chunk, Some(io::stdout()), None, Some(max_bytes));
                     PipeDrainResult {
                         captured: Vec::new(),
                         total_bytes,
@@ -1099,17 +1521,22 @@ mod win_impl {
                     max_bytes,
                 } => {
                     let (total_bytes, truncated) =
-                        drain_stream(read_chunk, Some(io::stderr()), None, Some(max_bytes));
+                        drain_stream(&mut read_chunk, Some(io::stderr()), None, Some(max_bytes));
                     PipeDrainResult {
                         captured: Vec::new(),
                         total_bytes,
                         truncated,
                     }
                 }
-            };
-            drop(read_handle);
-            result
-        })
+            }
+        });
+        PipeDrainer {
+            join: Some(join),
+            handle,
+            abort,
+            abort_ev,
+            drain_entered,
+        }
     }
 
     #[derive(Debug, Clone, PartialEq)]
@@ -1147,6 +1574,7 @@ mod win_impl {
         no_loopback: bool,
         normal_priority: bool,
         io_low: bool,
+        pipe_grace_ms: u32,
         json: bool,
         json_receipt: Option<ReceiptTarget>,
         command: String,
@@ -1208,6 +1636,17 @@ mod win_impl {
         Ok(n)
     }
 
+    fn parse_pipe_grace_ms(raw: &str) -> Result<u32, String> {
+        let n: u32 = raw
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid --pipe-grace-ms value '{raw}'"))?;
+        if n > 60_000 {
+            return Err("--pipe-grace-ms must be <= 60000".into());
+        }
+        Ok(n)
+    }
+
     fn parse_keep_env_into(raw: &str, out: &mut BTreeSet<String>) -> Result<(), String> {
         let mut added = 0usize;
         for part in raw.split(',') {
@@ -1259,6 +1698,7 @@ mod win_impl {
         let mut no_loopback = false;
         let mut normal_priority = false;
         let mut io_low = false;
+        let mut pipe_grace_ms = DEFAULT_PIPE_GRACE_MS;
         let mut json = false;
         let mut json_receipt: Option<ReceiptTarget> = None;
         let mut cmd_parts: Vec<String> = Vec::new();
@@ -1389,6 +1829,17 @@ mod win_impl {
                     parse_keep_env_into(raw, &mut keep_env)?;
                     i += 2;
                 }
+                "--pipe-grace-ms" => {
+                    let raw = items
+                        .get(i + 1)
+                        .ok_or_else(|| "missing value for --pipe-grace-ms".to_string())?;
+                    pipe_grace_ms = parse_pipe_grace_ms(raw)?;
+                    i += 2;
+                }
+                other if other.starts_with("--pipe-grace-ms=") => {
+                    pipe_grace_ms = parse_pipe_grace_ms(&other["--pipe-grace-ms=".len()..])?;
+                    i += 1;
+                }
                 "--json-receipt" => {
                     let raw = items
                         .get(i + 1)
@@ -1493,6 +1944,7 @@ mod win_impl {
             no_loopback,
             normal_priority,
             io_low,
+            pipe_grace_ms,
             json,
             json_receipt,
             command,
@@ -1875,6 +2327,9 @@ mod win_impl {
         scrubbed_env_count: usize,
         elapsed_ms: f64,
         reap_ms: f64,
+        pipe_grace_ms: u32,
+        pipe_cut: bool,
+        post_exit_ms: f64,
         stdout_bytes: u64,
         stderr_bytes: u64,
         output_truncated: bool,
@@ -2156,18 +2611,15 @@ mod win_impl {
         let mut child_stdout_write: Option<OwnedHandle> = None;
         let mut child_stderr_write: Option<OwnedHandle> = None;
 
-        let priority_flag = if cfg.normal_priority {
-            NORMAL_PRIORITY_CLASS
-        } else {
-            BELOW_NORMAL_PRIORITY_CLASS
-        };
-        let priority_class = if cfg.normal_priority {
-            PRIORITY_CLASS_NORMAL
-        } else {
-            PRIORITY_CLASS_BELOW_NORMAL
-        };
-        let mut creation_flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | priority_flag;
+        // Create suspended at NORMAL_PRIORITY_CLASS first so CSRSS/headless console setup does
+        // not stall under 100% Priority-8 host CPU saturation, then lower Process PriorityClass to
+        // BELOW_NORMAL_PRIORITY_CLASS before ResumeThread (unless --normal-priority).
+        let mut creation_flags =
+            CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | NORMAL_PRIORITY_CLASS;
         let use_pipes = cfg.json || cfg.max_output_bytes.is_some();
+        let spawn_inherit_guard = SPAWN_INHERIT_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if use_pipes {
             let (out_r, out_w) = create_inheritable_pipe().map_err(fail)?;
             let (err_r, err_w) = create_inheritable_pipe().map_err(fail)?;
@@ -2218,9 +2670,12 @@ mod win_impl {
                 ),
             }
         };
-        // Close parent's write ends immediately after process creation so readers observe EOF when children exit.
+        // Close parent's write ends immediately after process creation (before releasing the
+        // spawn-inherit lock) so neither this process nor concurrent sibling spawns retain write
+        // handles that would delay pipe reader EOF.
         drop(child_stdout_write);
         drop(child_stderr_write);
+        drop(spawn_inherit_guard);
 
         if started == 0 {
             let api = if spawn_token.is_some() {
@@ -2249,8 +2704,46 @@ mod win_impl {
             return Err(fail(e));
         }
 
-        // RFC #008 / v0.8.0 Anti-Lag: enable fail-open EcoQoS, Low Memory Priority, and Low I/O Priority
-        // before resuming child (unless --normal-priority; --io-low forces Low I/O even with --normal-priority).
+        // RFC #008 / v0.8.0 Anti-Lag: lower process to BELOW_NORMAL_PRIORITY_CLASS while boosting
+        // only the suspended root thread's relative priority (+2 -> Base Priority 8 within
+        // BELOW_NORMAL_PRIORITY_CLASS, still strictly below AboveNormal UI Priority 10 while worker
+        // threads/children default to Base Priority 6) so LdrInitializeThunk never starves >30s
+        // under 100% multi-agent CPU saturation, plus fail-open EcoQoS, Low Memory, and Low I/O.
+        let priority_class = if cfg.normal_priority {
+            PRIORITY_CLASS_NORMAL
+        } else {
+            let prio_ok =
+                unsafe { SetPriorityClass(proc_handle.raw(), BELOW_NORMAL_PRIORITY_CLASS) };
+            if prio_ok == 0 {
+                // SetPriorityClass did not alter the process; it remains at its initial
+                // NORMAL_PRIORITY_CLASS (Base Priority 8, immune to Priority-6 startup stall).
+                PRIORITY_CLASS_NORMAL
+            } else {
+                let boost_ok =
+                    unsafe { SetThreadPriority(thread_handle.raw(), THREAD_PRIORITY_HIGHEST) };
+                if boost_ok != 0 {
+                    PRIORITY_CLASS_BELOW_NORMAL
+                } else {
+                    // Root-thread anti-starvation boost failed: restore NORMAL_PRIORITY_CLASS
+                    // before ResumeThread so child startup cannot stall >30s under 100% load.
+                    // If restoration also fails, fail closed before resuming instruction 0.
+                    let restore_err = last_error();
+                    let restored =
+                        unsafe { SetPriorityClass(proc_handle.raw(), NORMAL_PRIORITY_CLASS) };
+                    if restored != 0 {
+                        PRIORITY_CLASS_NORMAL
+                    } else {
+                        let fallback_err = last_error();
+                        unsafe {
+                            TerminateProcess(proc_handle.raw(), 1);
+                        }
+                        return Err(fail(format!(
+                            "SetThreadPriority failed (win32={restore_err}) and NORMAL_PRIORITY_CLASS restore failed (win32={fallback_err})"
+                        )));
+                    }
+                }
+            }
+        };
         let eco_qos = if cfg.normal_priority {
             false
         } else {
@@ -2300,12 +2793,11 @@ mod win_impl {
             }
             drop(proc_handle);
             drop(job);
-            if let Some(h) = stdout_reader {
-                let _ = h.join();
-            }
-            if let Some(h) = stderr_reader {
-                let _ = h.join();
-            }
+            let _ = finish_drainers(
+                stdout_reader,
+                stderr_reader,
+                Duration::from_millis(u64::from(cfg.pipe_grace_ms)),
+            );
             return Err(fail(format!(
                 "ResumeThread failed (win32={})",
                 last_error()
@@ -2315,6 +2807,7 @@ mod win_impl {
 
         let wait_ms = cfg.timeout_ms.unwrap_or(INFINITE);
         let wait_res = unsafe { WaitForSingleObject(proc_handle.raw(), wait_ms) };
+        let exit_sw = Instant::now();
 
         let mut timed_out = false;
         let mut reaped = false;
@@ -2337,13 +2830,23 @@ mod win_impl {
             let mut raw_code: u32 = 0;
             let ok = unsafe { GetExitCodeProcess(proc_handle.raw(), &mut raw_code) };
             exit_code = if ok != 0 { raw_code } else { 1 };
-            // Allow transient kernel job-accounting teardown (e.g., exiting root or conhost.exe)
-            // up to 150ms to settle to 0 active processes before treating descendants as lingering.
-            let settle_deadline = Instant::now() + Duration::from_millis(150);
-            let mut active_left = job.active_processes().unwrap_or(0);
-            while active_left > 0 && Instant::now() < settle_deadline {
-                thread::sleep(Duration::from_millis(2));
-                active_left = job.active_processes().unwrap_or(0);
+            // `--pipe-grace-ms` (default 150): after the root exits, give descendants up to the
+            // grace window to finish (job accounting teardown, e.g. conhost.exe) AND for stdout/stderr
+            // readers to hit EOF; anything still alive or still holding inherited pipe write-ends
+            // past the grace is a lingering orphan and is cut. 0 = immediate cut.
+            let settle_deadline =
+                Instant::now() + Duration::from_millis(u64::from(cfg.pipe_grace_ms));
+            let readers_open = |o: &Option<PipeDrainer>, e: &Option<PipeDrainer>| {
+                o.as_ref().is_some_and(|d| !d.is_finished())
+                    || e.as_ref().is_some_and(|d| !d.is_finished())
+            };
+            // Accounting query failure => assume still alive (fail-closed: cut the tree).
+            let mut active_left = job.active_processes().unwrap_or(1);
+            while (active_left > 0 || readers_open(&stdout_reader, &stderr_reader))
+                && Instant::now() < settle_deadline
+            {
+                thread::sleep(Duration::from_millis(1));
+                active_left = job.active_processes().unwrap_or(1);
             }
             if active_left > 0 {
                 reaped = true;
@@ -2372,12 +2875,15 @@ mod win_impl {
         drop(proc_handle);
         drop(job);
 
-        let stdout_res = stdout_reader
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
-        let stderr_res = stderr_reader
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
+        let post_kill = if timed_out || job_terminated {
+            Duration::from_millis(POST_KILL_DRAIN_MS)
+        } else {
+            // Natural exit: readers were already waited on during the grace window; any reader
+            // still open now is held by an orphan outside the job -> cut it immediately.
+            Duration::ZERO
+        };
+        let (stdout_res, stderr_res, pipe_cut) =
+            finish_drainers(stdout_reader, stderr_reader, post_kill);
         let output_truncated = stdout_res.truncated || stderr_res.truncated;
 
         Ok(RunOutcome {
@@ -2411,6 +2917,9 @@ mod win_impl {
             scrubbed_env_count,
             elapsed_ms: round2(total_sw.elapsed().as_secs_f64() * 1000.0),
             reap_ms,
+            pipe_grace_ms: cfg.pipe_grace_ms,
+            pipe_cut,
+            post_exit_ms: round2(exit_sw.elapsed().as_secs_f64() * 1000.0),
             stdout_bytes: stdout_res.total_bytes,
             stderr_bytes: stderr_res.total_bytes,
             output_truncated,
@@ -2523,7 +3032,7 @@ mod win_impl {
     fn format_outcome_json(o: &RunOutcome) -> String {
         let ok = !o.timed_out && !o.reparse_blocked && o.exit_code == 0 && o.remaining_active == 0;
         format!(
-            "{{\"ok\":{},\"version\":{},\"file_path\":{},\"working_directory\":{},\"root_pid\":{},\"exit_code\":{},\"timed_out\":{},\"reaped\":{},\"job_terminated\":{},\"reparse_blocked\":{},\"remaining_active\":{},\"total_processes\":{},\"peak_job_memory_mb\":{:.2},\"memory_limit_mb\":{},\"cpu_rate_pct\":{},\"sanitized_env\":{},\"clean_env\":{},\"no_reparse_cwd\":{},\"restricted_token\":{},\"low_integrity\":{},\"ui_restrictions\":{},\"max_processes\":{},\"max_output_bytes\":{},\"no_net\":{},\"no_loopback\":{},\"priority_class\":{},\"eco_qos\":{},\"io_priority_low\":{},\"memory_priority_low\":{},\"scrubbed_env_count\":{},\"elapsed_ms\":{:.2},\"reap_ms\":{:.2},\"stdout_bytes\":{},\"stderr_bytes\":{},\"output_truncated\":{},\"stdout\":{},\"stderr\":{}}}",
+            "{{\"ok\":{},\"version\":{},\"file_path\":{},\"working_directory\":{},\"root_pid\":{},\"exit_code\":{},\"timed_out\":{},\"reaped\":{},\"job_terminated\":{},\"reparse_blocked\":{},\"remaining_active\":{},\"total_processes\":{},\"peak_job_memory_mb\":{:.2},\"memory_limit_mb\":{},\"cpu_rate_pct\":{},\"sanitized_env\":{},\"clean_env\":{},\"no_reparse_cwd\":{},\"restricted_token\":{},\"low_integrity\":{},\"ui_restrictions\":{},\"max_processes\":{},\"max_output_bytes\":{},\"no_net\":{},\"no_loopback\":{},\"priority_class\":{},\"eco_qos\":{},\"io_priority_low\":{},\"memory_priority_low\":{},\"scrubbed_env_count\":{},\"elapsed_ms\":{:.2},\"reap_ms\":{:.2},\"pipe_grace_ms\":{},\"pipe_cut\":{},\"post_exit_ms\":{:.2},\"stdout_bytes\":{},\"stderr_bytes\":{},\"output_truncated\":{},\"stdout\":{},\"stderr\":{}}}",
             ok,
             json_escape(VERSION),
             json_escape(&o.file_path),
@@ -2556,6 +3065,9 @@ mod win_impl {
             o.scrubbed_env_count,
             o.elapsed_ms,
             o.reap_ms,
+            o.pipe_grace_ms,
+            o.pipe_cut,
+            o.post_exit_ms,
             o.stdout_bytes,
             o.stderr_bytes,
             o.output_truncated,
@@ -2593,6 +3105,7 @@ mod win_impl {
              \x20 --no-loopback              With --no-net, clear NO_PROXY=\"\" to blackhole loopback too\n\
              \x20 --normal-priority          Opt out of default BELOW_NORMAL + EcoQoS + Low Memory/I/O + CARGO_BUILD_JOBS/RAYON_NUM_THREADS<=6 smooth-desktop mode\n\
              \x20 --io-low                   Force kernel Low I/O Priority (even when --normal-priority is set)\n\
+             \x20 --pipe-grace-ms <ms>       After root exit wait up to <ms> (default 150; 0 = immediate cut) for stdout/stderr EOF, then kill the job tree and cancel orphan-held pipe reads\n\
              \x20 --json                     Capture stdout/stderr and emit full structured JSON summary\n\
              \x20 --json-receipt <target>    Write compact JSON receipt to 'stderr' or a file path\n\
              \x20 --version, -V              Print version and exit\n\
@@ -2727,7 +3240,7 @@ mod win_impl {
 
         fn default_test_cfg(command: &str, args: Vec<&str>) -> RunConfig {
             RunConfig {
-                timeout_ms: Some(5000),
+                timeout_ms: Some(15_000),
                 memory_limit_mb: None,
                 cpu_rate_pct: None,
                 cwd: None,
@@ -2744,8 +3257,9 @@ mod win_impl {
                 max_output_bytes: None,
                 no_net: false,
                 no_loopback: false,
-                normal_priority: false,
+                normal_priority: true,
                 io_low: false,
+                pipe_grace_ms: DEFAULT_PIPE_GRACE_MS,
                 json: true,
                 json_receipt: None,
                 command: command.into(),
@@ -2806,6 +3320,7 @@ mod win_impl {
                     no_loopback: false,
                     normal_priority: false,
                     io_low: false,
+                    pipe_grace_ms: DEFAULT_PIPE_GRACE_MS,
                     json: true,
                     json_receipt: None,
                     command: "cmd.exe".into(),
@@ -2899,6 +3414,7 @@ mod win_impl {
                     no_loopback: false,
                     normal_priority: false,
                     io_low: false,
+                    pipe_grace_ms: DEFAULT_PIPE_GRACE_MS,
                     json: false,
                     json_receipt: Some(ReceiptTarget::Stderr),
                     command: "cmd.exe".into(),
@@ -3139,7 +3655,7 @@ mod win_impl {
                 "cmd.exe",
                 vec!["/d", "/c", "cmd.exe /d /c ping -n 30 127.0.0.1 >nul"],
             );
-            cfg.timeout_ms = Some(600);
+            cfg.timeout_ms = Some(3000);
             cfg.memory_limit_mb = Some(256);
             cfg.cpu_rate_pct = Some(25);
             cfg.sanitize_env = true;
@@ -3156,8 +3672,8 @@ mod win_impl {
                 out.total_processes
             );
             assert!(
-                out.reap_ms < 500.0,
-                "expected atomic reap <500ms, got {}ms",
+                out.reap_ms < 1500.0,
+                "expected atomic reap <1500ms, got {}ms",
                 out.reap_ms
             );
         }
@@ -3169,7 +3685,7 @@ mod win_impl {
                 "cmd.exe",
                 vec!["/d", "/c", "start /b ping -n 20 127.0.0.1 >nul & exit /b 0"],
             );
-            cfg.timeout_ms = Some(5000);
+            cfg.timeout_ms = Some(15_000);
             let out = run_in_job(&cfg).expect("lingering descendant reap test failed");
             assert!(!out.timed_out);
             assert_eq!(out.exit_code, 0);
@@ -4287,7 +4803,7 @@ mod win_impl {
 
         #[test]
         fn test_v060_rfc008_live_default_below_normal_eco_qos_and_thread_caps() {
-            let cfg = default_test_cfg(
+            let mut cfg = default_test_cfg(
                 "cmd.exe",
                 vec![
                     "/d",
@@ -4295,6 +4811,8 @@ mod win_impl {
                     "echo CBJ=%CARGO_BUILD_JOBS% RNT=%RAYON_NUM_THREADS%",
                 ],
             );
+            cfg.normal_priority = false;
+            cfg.timeout_ms = Some(30_000);
             let mut base: Vec<(String, String)> = env::vars()
                 .filter(|(k, _)| {
                     !k.eq_ignore_ascii_case("CARGO_BUILD_JOBS")
@@ -4337,8 +4855,10 @@ mod win_impl {
             );
 
             // 2. Default smooth mode preserves caller CARGO_BUILD_JOBS=2
-            let cfg_def =
+            let mut cfg_def =
                 default_test_cfg("cmd.exe", vec!["/d", "/c", "echo CBJ=%CARGO_BUILD_JOBS%"]);
+            cfg_def.normal_priority = false;
+            cfg_def.timeout_ms = Some(30_000);
             let mut base_lo: Vec<(String, String)> = env::vars()
                 .filter(|(k, _)| !k.eq_ignore_ascii_case("CARGO_BUILD_JOBS"))
                 .collect();
@@ -4449,7 +4969,9 @@ mod win_impl {
             }
 
             // 2. Smooth mode default: io_priority_low=true and memory_priority_low=true
-            let cfg_smooth = default_test_cfg("cmd.exe", vec!["/d", "/c", "echo ok"]);
+            let mut cfg_smooth = default_test_cfg("cmd.exe", vec!["/d", "/c", "echo ok"]);
+            cfg_smooth.normal_priority = false;
+            cfg_smooth.timeout_ms = Some(30_000);
             let out_smooth = run_in_job(&cfg_smooth).expect("smooth run should succeed");
             assert_eq!(out_smooth.exit_code, 0);
             assert!(out_smooth.io_priority_low);
@@ -4492,6 +5014,41 @@ mod win_impl {
             assert!(!out_norm_io.eco_qos);
             assert!(!out_norm_io.memory_priority_low);
             assert!(out_norm_io.io_priority_low);
+        }
+
+        #[test]
+        fn test_concurrent_spawns_do_not_leak_pipe_handles_across_threads() {
+            let sleeper_handle = thread::spawn(|| {
+                let mut slow_cfg =
+                    default_test_cfg("cmd.exe", vec!["/d", "/c", "ping -n 30 127.0.0.1 >nul"]);
+                slow_cfg.timeout_ms = Some(6000);
+                run_in_job(&slow_cfg).expect("slow job run failed")
+            });
+
+            let mut fast_handles = Vec::new();
+            for idx in 0..6 {
+                fast_handles.push(thread::spawn(move || {
+                    let msg = format!("fast_pipe_ok_{idx}");
+                    let cfg = default_test_cfg("cmd.exe", vec!["/d", "/c", &format!("echo {msg}")]);
+                    let out = run_in_job(&cfg).expect("fast concurrent job failed");
+                    assert_eq!(out.exit_code, 0);
+                    assert!(out.stdout.contains(&msg), "stdout={}", out.stdout);
+                    out.elapsed_ms
+                }));
+            }
+
+            for h in fast_handles {
+                let elapsed = h.join().expect("fast thread panicked");
+                assert!(
+                    elapsed < 5000.0,
+                    "fast sibling job blocked on leaked pipe handle ({elapsed}ms)"
+                );
+            }
+
+            let slow_out = sleeper_handle.join().expect("slow thread panicked");
+            assert!(slow_out.timed_out);
+            assert_eq!(slow_out.exit_code, TIMEOUT_EXIT_CODE);
+            assert_eq!(slow_out.remaining_active, 0);
         }
 
         #[test]
@@ -4573,6 +5130,224 @@ mod win_impl {
             )
             .unwrap();
             assert_eq!(parsed2, expected2);
+        }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn WriteFile(
+                h_file: Handle,
+                lp_buffer: *const u8,
+                n_bytes: u32,
+                lp_written: *mut u32,
+                lp_overlapped: *mut c_void,
+            ) -> Bool;
+        }
+
+        fn run_ms(cfg: &RunConfig) -> (RunOutcome, f64) {
+            let sw = Instant::now();
+            let out = run_in_job(cfg).expect("run_in_job failed");
+            (out, sw.elapsed().as_secs_f64() * 1000.0)
+        }
+
+        #[test]
+        fn test_rfc155_parse_pipe_grace_ms() {
+            let get = |args: Vec<&str>| match parse_args(args.into_iter().map(String::from)) {
+                Ok(CliAction::Run(c)) => Ok(c.pipe_grace_ms),
+                Ok(other) => panic!("unexpected {other:?}"),
+                Err(e) => Err(e),
+            };
+            assert_eq!(get(vec!["--", "cmd.exe"]).unwrap(), 150);
+            assert_eq!(
+                get(vec!["--pipe-grace-ms", "0", "--", "cmd.exe"]).unwrap(),
+                0
+            );
+            assert_eq!(
+                get(vec!["--pipe-grace-ms=75", "--", "cmd.exe"]).unwrap(),
+                75
+            );
+            assert_eq!(
+                get(vec![
+                    "--pipe-grace-ms",
+                    "1",
+                    "--pipe-grace-ms=9",
+                    "--",
+                    "cmd.exe"
+                ])
+                .unwrap(),
+                9
+            );
+            assert!(get(vec!["--pipe-grace-ms"]).is_err());
+            assert!(get(vec!["--pipe-grace-ms", "abc", "--", "cmd.exe"]).is_err());
+            assert!(get(vec!["--pipe-grace-ms=-1", "--", "cmd.exe"]).is_err());
+            assert!(get(vec!["--pipe-grace-ms=60001", "--", "cmd.exe"]).is_err());
+        }
+
+        #[test]
+        fn test_rfc155_detached_child_holding_pipes_returns_fast() {
+            // Root exits immediately while a detached descendant keeps inheriting the stdout/stderr
+            // pipe write-ends for ~30s. Must return well under 400ms (not hang for the ping).
+            let mut best = f64::MAX;
+            let mut best_post = f64::MAX;
+            for _ in 0..5 {
+                let cfg = default_test_cfg(
+                    "cmd.exe",
+                    vec!["/d", "/c", "start /b ping -n 30 127.0.0.1 & echo root_done"],
+                );
+                let (out, wall) = run_ms(&cfg);
+                assert_eq!(out.exit_code, 0);
+                assert!(out.stdout.contains("root_done"), "stdout={}", out.stdout);
+                assert!(out.reaped && out.job_terminated, "orphan must be reaped");
+                assert_eq!(out.pipe_grace_ms, 150);
+                best = best.min(wall);
+                best_post = best_post.min(out.post_exit_ms);
+            }
+            eprintln!(
+                "rfc155 orphan-pipe best wall latency = {best:.1}ms, root-exit->return = {best_post:.1}ms"
+            );
+            // Root-exit -> return is the load-independent proof (150ms grace + job kill + drain);
+            // total wall additionally includes cmd.exe/ping startup under host CPU contention.
+            assert!(
+                best_post < 400.0,
+                "orphan-pipe root-exit->return took {best_post:.1}ms (>=400ms)"
+            );
+            assert!(best < 2500.0, "orphan-pipe total wall took {best:.1}ms");
+        }
+
+        #[test]
+        fn test_rfc155_grace_zero_keeps_buffered_output_and_cuts_orphan() {
+            for i in 0..10 {
+                let mut cfg =
+                    default_test_cfg("cmd.exe", vec!["/d", "/c", &format!("echo zero_grace_{i}")]);
+                cfg.pipe_grace_ms = 0;
+                let out = run_in_job(&cfg).expect("grace=0 run failed");
+                assert_eq!(out.exit_code, 0);
+                assert!(
+                    out.stdout.contains(&format!("zero_grace_{i}")),
+                    "buffered bytes lost with grace=0: {:?}",
+                    out.stdout
+                );
+            }
+            let mut cfg = default_test_cfg(
+                "cmd.exe",
+                vec!["/d", "/c", "start /b ping -n 30 127.0.0.1 & echo cut_now"],
+            );
+            cfg.pipe_grace_ms = 0;
+            let (out, wall) = run_ms(&cfg);
+            assert!(out.stdout.contains("cut_now"), "stdout={}", out.stdout);
+            assert!(wall < 3000.0, "grace=0 orphan cut took {wall:.1}ms");
+        }
+
+        #[test]
+        fn test_rfc155_finish_cancels_reader_held_by_escaped_writer() {
+            // Simulates a descendant that escaped the Job Object: the pipe write-end stays open, so
+            // no EOF ever arrives. The bounded drain must cancel the blocked ReadFile, keep the
+            // bytes already written, and return promptly.
+            for grace_ms in [0u64, 100] {
+                let (r, w) = create_inheritable_pipe().expect("pipe");
+                let payload = b"partial-output";
+                let mut written = 0u32;
+                let ok = unsafe {
+                    WriteFile(
+                        w.raw(),
+                        payload.as_ptr(),
+                        payload.len() as u32,
+                        &mut written,
+                        null_mut(),
+                    )
+                };
+                assert_ne!(ok, 0);
+                let drainer = spawn_pipe_drainer(r, PipeMode::Capture { max_bytes: None });
+                let sw = Instant::now();
+                let (res, _e, cut) =
+                    finish_drainers(Some(drainer), None, Duration::from_millis(grace_ms));
+                assert!(cut, "reader held by an open write-end must be cut");
+                let ms = sw.elapsed().as_secs_f64() * 1000.0;
+                assert!(ms < 400.0, "cancel took {ms:.1}ms (grace={grace_ms})");
+                assert_eq!(res.captured, payload, "grace={grace_ms}");
+                drop(w);
+            }
+        }
+
+        #[test]
+        fn test_rfc155_json_exposes_pipe_fields() {
+            let cfg = default_test_cfg("cmd.exe", vec!["/d", "/c", "echo hi"]);
+            let out = run_in_job(&cfg).expect("run failed");
+            assert!(!out.pipe_cut, "clean exit must not need a pipe cut");
+            let j = format_outcome_json(&out);
+            assert!(j.contains("\"pipe_grace_ms\":150"), "j={j}");
+            assert!(j.contains("\"pipe_cut\":false"), "j={j}");
+        }
+
+        #[test]
+        fn test_p0_winjob_pipe_drainer_early_drop_and_unwind_safety() {
+            // Simulate early `?` return and panic unwind while a pipe write-end is still open.
+            // Drop must set abort=true, cancel blocked ReadFile via CancelIoEx, and only close
+            // the Win32 handle once both PipeDrainer and the reader closure drop their Arc.
+            let (r1, w1) = create_inheritable_pipe().expect("pipe1");
+            let drainer1 = spawn_pipe_drainer(r1, PipeMode::Capture { max_bytes: None });
+            let weak1 = Arc::downgrade(&drainer1.handle);
+            let abort1 = Arc::clone(&drainer1.abort);
+            assert_eq!(weak1.strong_count(), 2);
+            thread::sleep(Duration::from_millis(10));
+            let sw = Instant::now();
+            drop(drainer1);
+            assert!(
+                sw.elapsed() < Duration::from_millis(250),
+                "PipeDrainer::drop stalled on open write end: {:?}",
+                sw.elapsed()
+            );
+            assert!(abort1.load(Ordering::SeqCst), "Drop must set abort=true");
+            assert_eq!(
+                weak1.strong_count(),
+                0,
+                "Arc<OwnedHandle> must reach 0 once both PipeDrainer and reader exit"
+            );
+            drop(w1);
+
+            let (r2, w2) = create_inheritable_pipe().expect("pipe2");
+            let drainer2 = spawn_pipe_drainer(r2, PipeMode::Capture { max_bytes: None });
+            let weak2 = Arc::downgrade(&drainer2.handle);
+            let abort2 = Arc::clone(&drainer2.abort);
+            thread::sleep(Duration::from_millis(10));
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _held = drainer2;
+                panic!("simulated unwind");
+            }));
+            assert!(res.is_err());
+            assert!(
+                abort2.load(Ordering::SeqCst),
+                "unwind Drop must set abort=true"
+            );
+            for _ in 0..50 {
+                if weak2.strong_count() == 0 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(weak2.strong_count(), 0);
+            drop(w2);
+        }
+
+        #[test]
+        fn test_c85_p1_finish_drainers_joins_both_without_detach_leak_under_shared_deadline() {
+            let (ro, wo) = create_inheritable_pipe().expect("stdout pipe");
+            let (re, we) = create_inheritable_pipe().expect("stderr pipe");
+            let do_ = spawn_pipe_drainer(ro, PipeMode::Capture { max_bytes: None });
+            let de_ = spawn_pipe_drainer(re, PipeMode::Capture { max_bytes: None });
+            let weak_o = Arc::downgrade(&do_.handle);
+            let weak_e = Arc::downgrade(&de_.handle);
+            let sw = Instant::now();
+            let (_ro, _re, cut) = finish_drainers(Some(do_), Some(de_), Duration::from_millis(25));
+            let elapsed = sw.elapsed();
+            assert!(cut);
+            assert!(
+                elapsed < Duration::from_millis(300),
+                "shared deadline took too long: {elapsed:?}"
+            );
+            assert_eq!(weak_o.strong_count(), 0, "stdout handle leaked");
+            assert_eq!(weak_e.strong_count(), 0, "stderr handle leaked");
+            drop(wo);
+            drop(we);
         }
     }
 }

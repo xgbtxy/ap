@@ -597,7 +597,7 @@ const PATCH_SPECS: &[PatchSpec] = &[
                 old: "                const tool = tools.find((candidate) => candidate.name === name || toCodemodeIdentifier(candidate.name) === name);",
                 alt_olds: &[],
                 new: "                let tool = tools.find((candidate) => candidate.name === name || toCodemodeIdentifier(candidate.name) === name);\n                if (!tool) { const _suf = \"__\" + name; const _m = tools.filter((c) => c.name.endsWith(_suf) || toCodemodeIdentifier(c.name).endsWith(_suf)); if (_m.length === 1) tool = _m[0]; }",
-                already_present_markers: &[],
+                already_present_markers: &["createDiscoveryGlobals("],
             },
             PatchHunk {
                 id: "bundle_execute_describe_tool_mcp_alias",
@@ -693,7 +693,9 @@ const PATCH_SPECS: &[PatchSpec] = &[
                 id: "bundle_temp_log_cap_fields",
                 rel_hint: None,
                 old: r#"finished=!1;tempFile;constructor(options={}){this.maxLines=options.maxLines??2e3,this.maxBytes=options.maxBytes??51200,this.maxRollingBytes=Math.max(this.maxBytes*2,1),this.tempFilePrefix=options.tempFilePrefix??"pi-output"}append(data){if(this.finished)throw new Error("Cannot append to a finished output accumulator");this.totalRawBytes+=data.length,this.appendDecodedText(this.decoder.decode(data,{stream:!0})),this.tempFile||this.shouldUseTempFile()?(this.ensureTempFile(),this.tempFile.write(data)):data.length>0&&this.rawChunks.push(data)}"#,
-                alt_olds: &[],
+                alt_olds: &[
+                    r#"finished=!1;tempFile;constructor(options={}){this.maxLines=options.maxLines??2e3,this.maxBytes=options.maxBytes??51200,this.maxRollingBytes=Math.max(this.maxBytes*2,1),this.tempFilePrefix=options.tempFilePrefix??"pi-output"}append(data){if(this.finished)throw new Error("Cannot append to a finished output accumulator");this.totalRawBytes+=data.length,this.appendDecodedText(this.decoder.decode(data,{stream:!0})),this.tempFile||this.shouldUseTempFile()?this.ensureTempFile().write(data):data.length>0&&this.rawChunks.push(data)}"#,
+                ],
                 new: r#"finished=!1;tempFile;tempFileBytesWritten=0;tempFileCapped=!1;maxTempFileBytes=Math.max(65536,Number(process.env.PI_TEMP_LOG_MAX_BYTES)||33554432);constructor(options={}){this.maxLines=options.maxLines??2e3,this.maxBytes=options.maxBytes??51200,this.maxRollingBytes=Math.max(this.maxBytes*2,1),this.tempFilePrefix=options.tempFilePrefix??"pi-output"}append(data){if(this.finished)throw new Error("Cannot append to a finished output accumulator");this.totalRawBytes+=data.length,this.appendDecodedText(this.decoder.decode(data,{stream:!0})),this.tempFile||this.shouldUseTempFile()?(this.ensureTempFile(),this.writeTempChunk(data)):data.length>0&&this.rawChunks.push(data)}"#,
                 already_present_markers: &[],
             },
@@ -702,6 +704,7 @@ const PATCH_SPECS: &[PatchSpec] = &[
                 rel_hint: None,
                 old: r#"ensureTempFile(){if(this.tempFile)return this.tempFile;let tempFile=createOutputFileStream(this.tempFilePrefix,".log");this.tempFile=tempFile;for(let chunk of this.rawChunks)this.tempFile.write(chunk);return this.rawChunks=[],tempFile}"#,
                 alt_olds: &[
+                    r#"ensureTempFile(){if(this.tempFile)return this.tempFile;let tempFile=createOutputFileStream(this.tempFilePrefix,".log");this.tempFile=tempFile;for(let chunk of this.rawChunks)tempFile.write(chunk);return this.rawChunks=[],tempFile}"#,
                     r#"writeTempChunk(chunk){if(!this.tempFile||this.tempFileCapped||!chunk||chunk.length===0)return;let rem=this.maxTempFileBytes-this.tempFileBytesWritten;if(rem<=0){this.tempFileCapped=!0;return}chunk.length<=rem?(this.tempFile.write(chunk),this.tempFileBytesWritten+=chunk.length):(this.tempFile.write(chunk.subarray(0,rem)),this.tempFile.write(Buffer.from("\n[pi-patch19: temp log capped at "+this.maxTempFileBytes+" bytes to protect system drive]\n")),this.tempFileBytesWritten=this.maxTempFileBytes,this.tempFileCapped=!0)}ensureTempFile(){if(this.tempFile)return this.tempFile;if(!globalThis.__piPatch19GcRan){globalThis.__piPatch19GcRan=!0;Promise.all([import("node:fs/promises"),import("node:os"),import("node:path")]).then(async([fsp,osMod,pathMod])=>{try{let tmp=osMod.tmpdir(),cutoff=Date.now()-432e5,names=await fsp.readdir(tmp);for(let nm of names){if(!nm.startsWith("pi-bash-")||!nm.endsWith(".log"))continue;let fp=pathMod.join(tmp,nm);try{let st=await fsp.stat(fp);st.isFile()&&st.mtimeMs<cutoff&&await fsp.unlink(fp)}catch{}}}catch{}}).catch(()=>{})}let tempFile=createOutputFileStream(this.tempFilePrefix,".log");this.tempFile=tempFile;for(let chunk of this.rawChunks)this.writeTempChunk(chunk);return this.rawChunks=[],tempFile}"#,
                 ],
                 new: r#"writeTempChunk(chunk){if(!this.tempFile||this.tempFileCapped||!chunk||chunk.length===0)return;let rem=this.maxTempFileBytes-this.tempFileBytesWritten;if(rem<=0){this.tempFileCapped=!0;return}chunk.length<=rem?(this.tempFile.write(chunk),this.tempFileBytesWritten+=chunk.length):(this.tempFile.write(chunk.subarray(0,rem)),this.tempFile.write(Buffer.from("\n[pi-patch19: temp log capped at "+this.maxTempFileBytes+" bytes to protect system drive]\n")),this.tempFileBytesWritten=this.maxTempFileBytes,this.tempFileCapped=!0)}ensureTempFile(){if(this.tempFile)return this.tempFile;if(!globalThis.__piPatch19GcRan){globalThis.__piPatch19GcRan=!0;Promise.all([import("node:fs/promises"),import("node:os"),import("node:path")]).then(async([fsp,osMod,pathMod])=>{try{let tmp=osMod.tmpdir(),cutoff=Date.now()-432e5,names=await fsp.readdir(tmp);for(let nm of names){if(!((nm.startsWith("pi-bash-")&&nm.endsWith(".log"))||(nm.startsWith("pi-codemode-")&&nm.endsWith(".txt"))))continue;let fp=pathMod.join(tmp,nm);try{let st=await fsp.stat(fp);st.isFile()&&st.mtimeMs<cutoff&&await fsp.unlink(fp)}catch{}}}catch{}}).catch(()=>{})}let tempFile=createOutputFileStream(this.tempFilePrefix,".log");this.tempFile=tempFile;for(let chunk of this.rawChunks)this.writeTempChunk(chunk);return this.rawChunks=[],tempFile}"#,
@@ -716,7 +719,9 @@ const PATCH_SPECS: &[PatchSpec] = &[
                 id: "core_temp_log_cap_fields",
                 rel_hint: Some("dist/core/tools/output-accumulator.js"),
                 old: "    finished = false;\n    tempFile;\n    constructor(options = {}) {\n        this.maxLines = options.maxLines ?? DEFAULT_MAX_LINES;\n        this.maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;\n        this.maxRollingBytes = Math.max(this.maxBytes * 2, 1);\n        this.tempFilePrefix = options.tempFilePrefix ?? \"pi-output\";\n    }\n    append(data) {\n        if (this.finished) {\n            throw new Error(\"Cannot append to a finished output accumulator\");\n        }\n        this.totalRawBytes += data.length;\n        this.appendDecodedText(this.decoder.decode(data, { stream: true }));\n        if (this.tempFile || this.shouldUseTempFile()) {\n            this.ensureTempFile();\n            this.tempFile.write(data);\n        }",
-                alt_olds: &[],
+                alt_olds: &[
+                    "    finished = false;\n    tempFile;\n    constructor(options = {}) {\n        this.maxLines = options.maxLines ?? DEFAULT_MAX_LINES;\n        this.maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;\n        this.maxRollingBytes = Math.max(this.maxBytes * 2, 1);\n        this.tempFilePrefix = options.tempFilePrefix ?? \"pi-output\";\n    }\n    append(data) {\n        if (this.finished) {\n            throw new Error(\"Cannot append to a finished output accumulator\");\n        }\n        this.totalRawBytes += data.length;\n        this.appendDecodedText(this.decoder.decode(data, { stream: true }));\n        if (this.tempFile || this.shouldUseTempFile()) {\n            this.ensureTempFile().write(data);\n        }",
+                ],
                 new: "    finished = false;\n    tempFile;\n    tempFileBytesWritten = 0;\n    tempFileCapped = false;\n    maxTempFileBytes = Math.max(65536, Number(process.env.PI_TEMP_LOG_MAX_BYTES) || 32 * 1024 * 1024);\n    constructor(options = {}) {\n        this.maxLines = options.maxLines ?? DEFAULT_MAX_LINES;\n        this.maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;\n        this.maxRollingBytes = Math.max(this.maxBytes * 2, 1);\n        this.tempFilePrefix = options.tempFilePrefix ?? \"pi-output\";\n    }\n    append(data) {\n        if (this.finished) {\n            throw new Error(\"Cannot append to a finished output accumulator\");\n        }\n        this.totalRawBytes += data.length;\n        this.appendDecodedText(this.decoder.decode(data, { stream: true }));\n        if (this.tempFile || this.shouldUseTempFile()) {\n            this.ensureTempFile();\n            this.writeTempChunk(data);\n        }",
                 already_present_markers: &["PI_TEMP_LOG_MAX_BYTES", "this.writeTempChunk(data)"],
             },
@@ -725,6 +730,7 @@ const PATCH_SPECS: &[PatchSpec] = &[
                 rel_hint: Some("dist/core/tools/output-accumulator.js"),
                 old: "    ensureTempFile() {\n        if (this.tempFile) {\n            return this.tempFile;\n        }\n        const tempFile = createOutputFileStream(this.tempFilePrefix, \".log\");\n        this.tempFile = tempFile;\n        for (const chunk of this.rawChunks) {\n            this.tempFile.write(chunk);\n        }\n        this.rawChunks = [];\n        return tempFile;\n    }",
                 alt_olds: &[
+                    "    ensureTempFile() {\n        if (this.tempFile) {\n            return this.tempFile;\n        }\n        const tempFile = createOutputFileStream(this.tempFilePrefix, \".log\");\n        this.tempFile = tempFile;\n        for (const chunk of this.rawChunks) {\n            tempFile.write(chunk);\n        }\n        this.rawChunks = [];\n        return tempFile;\n    }",
                     "    writeTempChunk(chunk) {\n        if (!this.tempFile || this.tempFileCapped || !chunk || chunk.length === 0) return;\n        const rem = this.maxTempFileBytes - this.tempFileBytesWritten;\n        if (rem <= 0) { this.tempFileCapped = true; return; }\n        if (chunk.length <= rem) {\n            this.tempFile.write(chunk);\n            this.tempFileBytesWritten += chunk.length;\n        } else {\n            this.tempFile.write(chunk.subarray(0, rem));\n            this.tempFile.write(Buffer.from(\"\\n[pi-patch19: temp log capped at \" + this.maxTempFileBytes + \" bytes to protect system drive]\\n\"));\n            this.tempFileBytesWritten = this.maxTempFileBytes;\n            this.tempFileCapped = true;\n        }\n    }\n    ensureTempFile() {\n        if (this.tempFile) {\n            return this.tempFile;\n        }\n        if (!globalThis.__piPatch19GcRan) {\n            globalThis.__piPatch19GcRan = true;\n            Promise.all([import(\"node:fs/promises\"), import(\"node:os\"), import(\"node:path\")]).then(async ([fsp, osMod, pathMod]) => {\n                try {\n                    const tmp = osMod.tmpdir();\n                    const cutoff = Date.now() - 12 * 3600 * 1000;\n                    const names = await fsp.readdir(tmp);\n                    for (const nm of names) {\n                        if (!nm.startsWith(\"pi-bash-\") || !nm.endsWith(\".log\")) continue;\n                        const fp = pathMod.join(tmp, nm);\n                        try { const st = await fsp.stat(fp); if (st.isFile() && st.mtimeMs < cutoff) await fsp.unlink(fp); } catch {}\n                    }\n                } catch {}\n            }).catch(() => {});\n        }\n\n        const tempFile = createOutputFileStream(this.tempFilePrefix, \".log\");\n        this.tempFile = tempFile;\n        for (const chunk of this.rawChunks) {\n            this.writeTempChunk(chunk);\n        }\n        this.rawChunks = [];\n        return tempFile;\n    }",
                 ],
                 new: "    writeTempChunk(chunk) {\n        if (!this.tempFile || this.tempFileCapped || !chunk || chunk.length === 0) return;\n        const rem = this.maxTempFileBytes - this.tempFileBytesWritten;\n        if (rem <= 0) { this.tempFileCapped = true; return; }\n        if (chunk.length <= rem) {\n            this.tempFile.write(chunk);\n            this.tempFileBytesWritten += chunk.length;\n        } else {\n            this.tempFile.write(chunk.subarray(0, rem));\n            this.tempFile.write(Buffer.from(\"\\n[pi-patch19: temp log capped at \" + this.maxTempFileBytes + \" bytes to protect system drive]\\n\"));\n            this.tempFileBytesWritten = this.maxTempFileBytes;\n            this.tempFileCapped = true;\n        }\n    }\n    ensureTempFile() {\n        if (this.tempFile) {\n            return this.tempFile;\n        }\n        if (!globalThis.__piPatch19GcRan) {\n            globalThis.__piPatch19GcRan = true;\n            Promise.all([import(\"node:fs/promises\"), import(\"node:os\"), import(\"node:path\")]).then(async ([fsp, osMod, pathMod]) => {\n                try {\n                    const tmp = osMod.tmpdir();\n                    const cutoff = Date.now() - 12 * 3600 * 1000;\n                    const names = await fsp.readdir(tmp);\n                    for (const nm of names) {\n                        if (!((nm.startsWith(\"pi-bash-\") && nm.endsWith(\".log\")) || (nm.startsWith(\"pi-codemode-\") && nm.endsWith(\".txt\")))) continue;\n                        const fp = pathMod.join(tmp, nm);\n                        try { const st = await fsp.stat(fp); if (st.isFile() && st.mtimeMs < cutoff) await fsp.unlink(fp); } catch {}\n                    }\n                } catch {}\n            }).catch(() => {});\n        }\n\n        const tempFile = createOutputFileStream(this.tempFilePrefix, \".log\");\n        this.tempFile = tempFile;\n        for (const chunk of this.rawChunks) {\n            this.writeTempChunk(chunk);\n        }\n        this.rawChunks = [];\n        return tempFile;\n    }",
@@ -739,50 +745,119 @@ const PATCH_SPECS: &[PatchSpec] = &[
     },
     PatchSpec {
         id: "windows_bash_cmd_spill",
-        summary: "Strip NUL bytes and spill >20KB Windows bash/powershell commands to %TEMP%/pi-cmd-spill/pi-cmd-*.{sh,ps1} with guaranteed finally cleanup",
+        summary: "Strip NUL bytes and spill >20KB Windows bash/powershell commands to private mkdtempSync/wx spill files with unlinkSync+rmdirSync synchronous-throw and finally cleanup",
         hunks: &[
             PatchHunk {
                 id: "bundle_windows_bash_cmd_spill",
                 rel_hint: None,
                 old: r#"let commandFromStdin=shellConfig.commandTransport==="stdin",child={{PI_ID}}(shellConfig.shell,commandFromStdin?shellConfig.args:[...shellConfig.args,command],"#,
-                alt_olds: &[],
-                new: r#"let commandFromStdin=shellConfig.commandTransport==="stdin",__piCleanCmd=typeof command==="string"&&command.indexOf("\0")!==-1?command.replace(/\0/g,""):command,__piSpillFile,__piExecCmd=__piCleanCmd;if(process.platform==="win32"&&!commandFromStdin&&Buffer.byteLength(__piCleanCmd,"utf8")>20000){try{let __fs=require("node:fs"),__os=require("node:os"),__pt=require("node:path"),__dir=__pt.join(__os.tmpdir(),"pi-cmd-spill"),__st=`${Date.now()}-${Math.random().toString(36).slice(2,8)}`;__fs.mkdirSync(__dir,{recursive:!0});if(shellName==="powershell"){__piSpillFile=__pt.join(__dir,`pi-cmd-${__st}.ps1`);__fs.writeFileSync(__piSpillFile,"\uFEFF"+__piCleanCmd,"utf8");__piExecCmd=`& '${__piSpillFile.replace(/'/g,"''")}'`;}else{__piSpillFile=__pt.join(__dir,`pi-cmd-${__st}.sh`);__fs.writeFileSync(__piSpillFile,__piCleanCmd.replace(/\r\n/g,"\n"),"utf8");__piExecCmd=`. "${__piSpillFile.replace(/\\/g,"/")}"`;}}catch{__piSpillFile=void 0;__piExecCmd=__piCleanCmd}}let child={{PI_ID}}(shellConfig.shell,commandFromStdin?shellConfig.args:[...shellConfig.args,__piExecCmd],"#,
-                already_present_markers: &["cmd-spill", "pi-cmd-", "Buffer.byteLength("],
+                alt_olds: &[
+                    r#"let commandFromStdin=shellConfig.commandTransport==="stdin",__piCleanCmd=typeof command==="string"&&command.indexOf("\0")!==-1?command.replace(/\0/g,""):command,__piSpillFile,__piExecCmd=__piCleanCmd;if(process.platform==="win32"&&!commandFromStdin&&Buffer.byteLength(__piCleanCmd,"utf8")>20000){try{let __fs=require("node:fs"),__os=require("node:os"),__pt=require("node:path"),__dir=__pt.join(__os.tmpdir(),"pi-cmd-spill"),__st=`${Date.now()}-${Math.random().toString(36).slice(2,8)}`;__fs.mkdirSync(__dir,{recursive:!0});if(shellName==="powershell"){__piSpillFile=__pt.join(__dir,`pi-cmd-${__st}.ps1`);__fs.writeFileSync(__piSpillFile,"\uFEFF"+__piCleanCmd,"utf8");__piExecCmd=`& '${__piSpillFile.replace(/'/g,"''")}'`;}else{__piSpillFile=__pt.join(__dir,`pi-cmd-${__st}.sh`);__fs.writeFileSync(__piSpillFile,__piCleanCmd.replace(/\r\n/g,"\n"),"utf8");__piExecCmd=`. "${__piSpillFile.replace(/\\/g,"/")}"`;}}catch{__piSpillFile=void 0;__piExecCmd=__piCleanCmd}}let child={{PI_ID}}(shellConfig.shell,commandFromStdin?shellConfig.args:[...shellConfig.args,__piExecCmd],"#,
+                ],
+                new: r#"let commandFromStdin=shellConfig.commandTransport==="stdin",__piCleanCmd=typeof command==="string"&&command.indexOf("\0")!==-1?command.replace(/\0/g,""):command,__piSpillDir,__piSpillFile,__piExecCmd=__piCleanCmd;if(process.platform==="win32"&&!commandFromStdin&&Buffer.byteLength(__piCleanCmd,"utf8")>20000){try{let __fs=require("node:fs"),__os=require("node:os"),__pt=require("node:path"),__st=`${Date.now()}-${Math.random().toString(36).slice(2,8)}`;__piSpillDir=__fs.mkdtempSync(__pt.join(__os.tmpdir(),"pi-cmd-spill-"));if(shellName==="powershell"){__piSpillFile=__pt.join(__piSpillDir,`pi-cmd-${__st}.ps1`);__fs.writeFileSync(__piSpillFile,"\uFEFF"+__piCleanCmd,{encoding:"utf8",flag:"wx",mode:384});__piExecCmd=`& '${__piSpillFile.replace(/'/g,"''")}'`;}else{__piSpillFile=__pt.join(__piSpillDir,`pi-cmd-${__st}.sh`);__fs.writeFileSync(__piSpillFile,__piCleanCmd.replace(/\r\n/g,"\n"),{encoding:"utf8",flag:"wx",mode:384});__piExecCmd=`. "${__piSpillFile.replace(/\\/g,"/")}"`;}}catch{let __fs=require("node:fs");if(__piSpillFile){try{__fs.unlinkSync(__piSpillFile)}catch{}}if(__piSpillDir){try{__fs.rmdirSync(__piSpillDir)}catch{}}__piSpillDir=void 0;__piSpillFile=void 0;__piExecCmd=__piCleanCmd}}let child={{PI_ID}}(shellConfig.shell,commandFromStdin?shellConfig.args:[...shellConfig.args,__piExecCmd],"#,
+                already_present_markers: &["pi-cmd-spill-", "\"wx\"", "rmdirSync"],
             },
             PatchHunk {
                 id: "bundle_windows_bash_cmd_spill_cleanup",
                 rel_hint: None,
                 old: r#"}finally{child.pid&&untrackDetachedChildPid(child.pid),timeoutHandle&&clearTimeout(timeoutHandle),signal&&signal.removeEventListener("abort",onAbort)}}"#,
-                alt_olds: &[],
-                new: r#"}finally{if(__piSpillFile){try{require("node:fs").unlinkSync(__piSpillFile)}catch{}}child.pid&&untrackDetachedChildPid(child.pid),timeoutHandle&&clearTimeout(timeoutHandle),signal&&signal.removeEventListener("abort",onAbort)}}"#,
-                already_present_markers: &["unlinkSync(", "untrackDetachedChildPid(child.pid)"],
+                alt_olds: &[
+                    r#"}finally{if(__piSpillFile){try{require("node:fs").unlinkSync(__piSpillFile)}catch{}}child.pid&&untrackDetachedChildPid(child.pid),timeoutHandle&&clearTimeout(timeoutHandle),signal&&signal.removeEventListener("abort",onAbort)}}"#,
+                ],
+                new: r#"}finally{let __fs=require("node:fs");if(__piSpillFile){try{__fs.unlinkSync(__piSpillFile)}catch{}}if(__piSpillDir){try{__fs.rmdirSync(__piSpillDir)}catch{}}child.pid&&untrackDetachedChildPid(child.pid),timeoutHandle&&clearTimeout(timeoutHandle),signal&&signal.removeEventListener("abort",onAbort)}}"#,
+                already_present_markers: &["__piSpillDir", "rmdirSync(__piSpillDir", "untrackDetachedChildPid(child.pid)"],
             },
             PatchHunk {
                 id: "core_bash_cmd_spill_imports",
                 rel_hint: Some("dist/core/tools/bash.js"),
                 old: "import { constants } from \"node:fs\";\nimport { access as fsAccess } from \"node:fs/promises\";\nimport { constants as osConstants } from \"node:os\";",
-                alt_olds: &[],
-                new: "import { constants, mkdirSync as __piMkdirSync, unlinkSync as __piUnlinkSync, writeFileSync as __piWriteFileSync } from \"node:fs\";\nimport { access as fsAccess } from \"node:fs/promises\";\nimport { constants as osConstants, tmpdir as __piTmpdir } from \"node:os\";\nimport { join as __piJoin } from \"node:path\";",
-                already_present_markers: &["mkdirSync", "unlinkSync", "writeFileSync", "tmpdir", "cmd-spill"],
+                alt_olds: &[
+                    "import { constants, mkdirSync as __piMkdirSync, unlinkSync as __piUnlinkSync, writeFileSync as __piWriteFileSync } from \"node:fs\";\nimport { access as fsAccess } from \"node:fs/promises\";\nimport { constants as osConstants, tmpdir as __piTmpdir } from \"node:os\";\nimport { join as __piJoin } from \"node:path\";",
+                ],
+                new: "import { constants, mkdtempSync as __piMkdtempSync, rmdirSync as __piRmdirSync, unlinkSync as __piUnlinkSync, writeFileSync as __piWriteFileSync } from \"node:fs\";\nimport { access as fsAccess } from \"node:fs/promises\";\nimport { constants as osConstants, tmpdir as __piTmpdir } from \"node:os\";\nimport { join as __piJoin } from \"node:path\";",
+                already_present_markers: &["__piMkdtempSync", "__piRmdirSync", "__piWriteFileSync", "__piTmpdir"],
             },
             PatchHunk {
                 id: "core_bash_cmd_spill",
                 rel_hint: Some("dist/core/tools/bash.js"),
                 old: "            const commandFromStdin = shellConfig.commandTransport === \"stdin\";\n            const child = spawn(shellConfig.shell, commandFromStdin ? shellConfig.args : [...shellConfig.args, command], {",
-                alt_olds: &[],
-                new: "            const commandFromStdin = shellConfig.commandTransport === \"stdin\";\n            const __piCleanCmd = typeof command === \"string\" && command.indexOf(\"\\0\") !== -1 ? command.replace(/\\0/g, \"\") : command;\n            let __piSpillFile;\n            let __piExecCmd = __piCleanCmd;\n            if (process.platform === \"win32\" && !commandFromStdin && Buffer.byteLength(__piCleanCmd, \"utf8\") > 20000) {\n                try {\n                    const __dir = __piJoin(__piTmpdir(), \"pi-cmd-spill\");\n                    __piMkdirSync(__dir, { recursive: true });\n                    const __stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;\n                    if (shellName === \"powershell\") {\n                        __piSpillFile = __piJoin(__dir, `pi-cmd-${__stamp}.ps1`);\n                        __piWriteFileSync(__piSpillFile, \"\\uFEFF\" + __piCleanCmd, \"utf8\");\n                        __piExecCmd = `& '${__piSpillFile.replace(/'/g, \"''\")}'`;\n                    } else {\n                        __piSpillFile = __piJoin(__dir, `pi-cmd-${__stamp}.sh`);\n                        __piWriteFileSync(__piSpillFile, __piCleanCmd.replace(/\\r\\n/g, \"\\n\"), \"utf8\");\n                        __piExecCmd = `. \"${__piSpillFile.replace(/\\\\/g, \"/\")}\"`;\n                    }\n                } catch {\n                    __piSpillFile = undefined;\n                    __piExecCmd = __piCleanCmd;\n                }\n            }\n            const child = spawn(shellConfig.shell, commandFromStdin ? shellConfig.args : [...shellConfig.args, __piExecCmd], {",
-                already_present_markers: &["cmd-spill", "pi-cmd-", "Buffer.byteLength("],
+                alt_olds: &[
+                    "            const commandFromStdin = shellConfig.commandTransport === \"stdin\";\n            const __piCleanCmd = typeof command === \"string\" && command.indexOf(\"\\0\") !== -1 ? command.replace(/\\0/g, \"\") : command;\n            let __piSpillFile;\n            let __piExecCmd = __piCleanCmd;\n            if (process.platform === \"win32\" && !commandFromStdin && Buffer.byteLength(__piCleanCmd, \"utf8\") > 20000) {\n                try {\n                    const __dir = __piJoin(__piTmpdir(), \"pi-cmd-spill\");\n                    __piMkdirSync(__dir, { recursive: true });\n                    const __stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;\n                    if (shellName === \"powershell\") {\n                        __piSpillFile = __piJoin(__dir, `pi-cmd-${__stamp}.ps1`);\n                        __piWriteFileSync(__piSpillFile, \"\\uFEFF\" + __piCleanCmd, \"utf8\");\n                        __piExecCmd = `& '${__piSpillFile.replace(/'/g, \"''\")}'`;\n                    } else {\n                        __piSpillFile = __piJoin(__dir, `pi-cmd-${__stamp}.sh`);\n                        __piWriteFileSync(__piSpillFile, __piCleanCmd.replace(/\\r\\n/g, \"\\n\"), \"utf8\");\n                        __piExecCmd = `. \"${__piSpillFile.replace(/\\\\/g, \"/\")}\"`;\n                    }\n                } catch {\n                    __piSpillFile = undefined;\n                    __piExecCmd = __piCleanCmd;\n                }\n            }\n            const child = spawn(shellConfig.shell, commandFromStdin ? shellConfig.args : [...shellConfig.args, __piExecCmd], {",
+                ],
+                new: "            const commandFromStdin = shellConfig.commandTransport === \"stdin\";\n            const __piCleanCmd = typeof command === \"string\" && command.indexOf(\"\\0\") !== -1 ? command.replace(/\\0/g, \"\") : command;\n            let __piSpillDir;\n            let __piSpillFile;\n            let __piExecCmd = __piCleanCmd;\n            if (process.platform === \"win32\" && !commandFromStdin && Buffer.byteLength(__piCleanCmd, \"utf8\") > 20000) {\n                try {\n                    __piSpillDir = __piMkdtempSync(__piJoin(__piTmpdir(), \"pi-cmd-spill-\"));\n                    const __stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;\n                    if (shellName === \"powershell\") {\n                        __piSpillFile = __piJoin(__piSpillDir, `pi-cmd-${__stamp}.ps1`);\n                        __piWriteFileSync(__piSpillFile, \"\\uFEFF\" + __piCleanCmd, { encoding: \"utf8\", flag: \"wx\", mode: 0o600 });\n                        __piExecCmd = `& '${__piSpillFile.replace(/'/g, \"''\")}'`;\n                    } else {\n                        __piSpillFile = __piJoin(__piSpillDir, `pi-cmd-${__stamp}.sh`);\n                        __piWriteFileSync(__piSpillFile, __piCleanCmd.replace(/\\r\\n/g, \"\\n\"), { encoding: \"utf8\", flag: \"wx\", mode: 0o600 });\n                        __piExecCmd = `. \"${__piSpillFile.replace(/\\\\/g, \"/\")}\"`;\n                    }\n                } catch {\n                    if (__piSpillFile) {\n                        try { __piUnlinkSync(__piSpillFile); } catch { }\n                    }\n                    if (__piSpillDir) {\n                        try { __piRmdirSync(__piSpillDir); } catch { }\n                    }\n                    __piSpillDir = undefined;\n                    __piSpillFile = undefined;\n                    __piExecCmd = __piCleanCmd;\n                }\n            }\n            const child = spawn(shellConfig.shell, commandFromStdin ? shellConfig.args : [...shellConfig.args, __piExecCmd], {",
+                already_present_markers: &["pi-cmd-spill-", "\"wx\"", "__piRmdirSync"],
             },
             PatchHunk {
                 id: "core_bash_cmd_spill_cleanup",
                 rel_hint: Some("dist/core/tools/bash.js"),
                 old: "            finally {\n                if (child.pid)\n                    untrackDetachedChildPid(child.pid);",
-                alt_olds: &[],
-                new: "            finally {\n                if (__piSpillFile) {\n                    try { __piUnlinkSync(__piSpillFile); } catch { }\n                }\n                if (child.pid)\n                    untrackDetachedChildPid(child.pid);",
-                already_present_markers: &["SpillFile", "UnlinkSync", "untrackDetachedChildPid(child.pid)"],
+                alt_olds: &[
+                    "            finally {\n                if (__piSpillFile) {\n                    try { __piUnlinkSync(__piSpillFile); } catch { }\n                }\n                if (child.pid)\n                    untrackDetachedChildPid(child.pid);",
+                ],
+                new: "            finally {\n                if (__piSpillFile) {\n                    try { __piUnlinkSync(__piSpillFile); } catch { }\n                }\n                if (__piSpillDir) {\n                    try { __piRmdirSync(__piSpillDir); } catch { }\n                }\n                if (child.pid)\n                    untrackDetachedChildPid(child.pid);",
+                already_present_markers: &["__piSpillDir", "__piRmdirSync", "untrackDetachedChildPid(child.pid)"],
             },
         ],
     },
+];
+
+const CODEMODE_BUILTINS_19_OLD: &str = "\tfor (const [namespace, members] of globalNamespaces) {\n\t\tObject.freeze(members);\n\t\tconst value = guard(members, namespace, Object.keys(members));\n\t\tObject.defineProperty(globalThis, namespace, { value, enumerable: true });\n\t}";
+
+const CODEMODE_BUILTINS_19_NEW: &str = "\tfor (const [namespace, members] of globalNamespaces) {\n\t\tObject.freeze(members);\n\t\tconst value = guard(members, namespace, Object.keys(members));\n\t\tObject.defineProperty(globalThis, namespace, { value, enumerable: true });\n\t}\n\t(function(){\n\t\tconst _t = new Set(); let _id = 1;\n\t\tif (typeof globalThis.sleep === \"function\" && typeof globalThis.setTimeout !== \"function\") {\n\t\t\tconst _sleepHost = globalThis.sleep;\n\t\t\tObject.defineProperty(globalThis, \"setTimeout\", { value: function(fn, ms) { const id = _id++; _t.add(id); const a = Array.prototype.slice.call(arguments, 2); const w = Math.min(30000, Math.max(0, Number(ms) || 0)); promiseThen.call(_sleepHost(w), function() { if (!_t.delete(id) || finished) return; if (typeof fn === \"function\") { try { fn.apply(undefined, a); } catch (err) { done(false, describeError(err)); } } }, function() { _t.delete(id); }); return id; }, enumerable: true });\n\t\t\tObject.defineProperty(globalThis, \"clearTimeout\", { value: function(id) { _t.delete(id); }, enumerable: true });\n\t\t}\n\t\tconst _B = \"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/\";\n\t\tconst _u8e = function(str) { const s = String(str), o = []; for (let i = 0; i < s.length; i++) { let c = s.charCodeAt(i); if (c < 128) o.push(c); else if (c < 2048) o.push(192 | (c >> 6), 128 | (c & 63)); else if ((c & 64512) === 55296 && i + 1 < s.length && (s.charCodeAt(i + 1) & 64512) === 56320) { c = 65536 + ((c & 1023) << 10) + (s.charCodeAt(++i) & 1023); o.push(240 | (c >> 18), 128 | ((c >> 12) & 63), 128 | ((c >> 6) & 63), 128 | (c & 63)); } else o.push(224 | (c >> 12), 128 | ((c >> 6) & 63), 128 | (c & 63)); } return new Uint8Array(o); };\n\t\tconst _u8d = function(b) { const u = b instanceof Uint8Array ? b : new Uint8Array(b); let o = \"\", i = 0; while (i < u.length) { const c = u[i++]; if (c < 128) o += String.fromCharCode(c); else if ((c & 224) === 192) o += String.fromCharCode(((c & 31) << 6) | (u[i++] & 63)); else if ((c & 240) === 224) o += String.fromCharCode(((c & 15) << 12) | ((u[i++] & 63) << 6) | (u[i++] & 63)); else { const cp = (((c & 7) << 18) | ((u[i++] & 63) << 12) | ((u[i++] & 63) << 6) | (u[i++] & 63)) - 65536; o += String.fromCharCode(55296 + (cp >> 10), 56320 + (cp & 1023)); } } return o; };\n\t\tconst _b64e = function(u) { let o = \"\"; for (let i = 0; i < u.length; i += 3) { const a = u[i], b = i + 1 < u.length ? u[i + 1] : 0, c = i + 2 < u.length ? u[i + 2] : 0; o += _B[a >> 2] + _B[((a & 3) << 4) | (b >> 4)] + (i + 1 < u.length ? _B[((b & 15) << 2) | (c >> 6)] : \"=\") + (i + 2 < u.length ? _B[c & 63] : \"=\"); } return o; };\n\t\tconst _b64d = function(s) { let cl = \"\"; const st = String(s); for (let i = 0; i < st.length; i++) { const ch = st[i], cc = st.charCodeAt(i); if (cc <= 32 || ch === \"=\") continue; cl += ch === \"-\" ? \"+\" : ch === \"_\" ? \"/\" : ch; } const o = []; for (let i = 0; i < cl.length; i += 4) { const a = _B.indexOf(cl[i]), b = _B.indexOf(cl[i + 1]), c = i + 2 < cl.length ? _B.indexOf(cl[i + 2]) : -1, d = i + 3 < cl.length ? _B.indexOf(cl[i + 3]) : -1; o.push((a << 2) | (b >> 4)); if (c >= 0) o.push(((b & 15) << 4) | (c >> 2)); if (d >= 0) o.push(((c & 3) << 6) | d); } return new Uint8Array(o); };\n\t\tif (typeof globalThis.btoa !== \"function\") Object.defineProperty(globalThis, \"btoa\", { value: function(s) { const u = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i) & 255; return _b64e(u); }, enumerable: true });\n\t\tif (typeof globalThis.atob !== \"function\") Object.defineProperty(globalThis, \"atob\", { value: function(s) { const u = _b64d(s); let r = \"\"; for (let i = 0; i < u.length; i++) r += String.fromCharCode(u[i]); return r; }, enumerable: true });\n\t\tif (typeof globalThis.TextEncoder !== \"function\") Object.defineProperty(globalThis, \"TextEncoder\", { value: function TextEncoder() { this.encode = _u8e; }, enumerable: true });\n\t\tif (typeof globalThis.TextDecoder !== \"function\") Object.defineProperty(globalThis, \"TextDecoder\", { value: function TextDecoder() { this.decode = _u8d; }, enumerable: true });\n\t\tif (typeof globalThis.Buffer !== \"function\") { const _wb = function(u) { u.toString = function(enc) { const e = String(enc || \"utf8\").toLowerCase(); if (e === \"base64\" || e === \"base64url\") return e === \"base64url\" ? _b64e(u).replace(/[+]/g, \"-\").replace(/[/]/g, \"_\").replace(/[=]+$/g, \"\") : _b64e(u); if (e === \"hex\") { let h = \"\"; for (let i = 0; i < u.length; i++) h += (u[i] < 16 ? \"0\" : \"\") + u[i].toString(16); return h; } if (e === \"latin1\" || e === \"binary\") { let r = \"\"; for (let i = 0; i < u.length; i++) r += String.fromCharCode(u[i]); return r; } return _u8d(u); }; return u; }; Object.defineProperty(globalThis, \"Buffer\", { value: { isBuffer: function(v) { return v instanceof Uint8Array; }, from: function(v, enc) { if (v instanceof Uint8Array || Array.isArray(v)) return _wb(new Uint8Array(v)); const e = String(enc || \"utf8\").toLowerCase(); if (e === \"base64\" || e === \"base64url\") return _wb(_b64d(v)); if (e === \"hex\") { let h = \"\"; const sv = String(v); for (let i = 0; i < sv.length; i++) if (sv.charCodeAt(i) > 32) h += sv[i]; const o = new Uint8Array(Math.floor(h.length / 2)); for (let i = 0; i < o.length; i++) o[i] = parseInt(h.slice(i * 2, i * 2 + 2), 16) || 0; return _wb(o); } return _wb(_u8e(v)); }, concat: function(l) { let t = 0; for (let i = 0; i < l.length; i++) t += l[i].length; const o = new Uint8Array(t); let off = 0; for (let i = 0; i < l.length; i++) { o.set(l[i], off); off += l[i].length; } return _wb(o); } }, enumerable: true }); }\n\t})();";
+
+/// Version-specific `(hunk_id, alt_old, alt_new)` pairs for Pi v1.9+ refactors while preserving
+/// 100% backwards-compatibility with Pi v1.5–v1.6.x.
+const ALT_HUNK_PAIRS: &[(&str, &str, &str)] = &[
+    (
+        "bundle_codemode_worker_builtins",
+        CODEMODE_BUILTINS_19_OLD,
+        CODEMODE_BUILTINS_19_NEW,
+    ),
+    (
+        "prelude_codemode_builtins",
+        CODEMODE_BUILTINS_19_OLD,
+        CODEMODE_BUILTINS_19_NEW,
+    ),
+    (
+        "bundle_codemode_sleep_binding",
+        r#"globals:[...createDiscoveryGlobals(callable,options),"#,
+        r#"globals:[{name:"sleep",spread:!0,execute:([ms],{signal})=>{let c=Math.min(3e4,Math.max(0,Number(ms)||0));return new Promise((res,rej)=>{if(signal?.aborted){rej(new Error("aborted"));return}let onA=()=>{clearTimeout(t);rej(new Error("aborted"))},t=setTimeout(()=>{signal?.removeEventListener("abort",onA);res(c)},c);signal?.addEventListener("abort",onA,{once:!0})})}},...createDiscoveryGlobals(callable,options),"#,
+    ),
+    (
+        "bundle_codemode_prompt_hint",
+        r#"Also: `console.log()`, `image(dataUrlOrImageBlock)`"#,
+        r#"Also: `console.log()`, `await sleep(ms)` (max 30s), `image(dataUrlOrImageBlock)`"#,
+    ),
+    (
+        "bundle_cjk_weighted_token_estimate",
+        r#"function estimateTextAndImageContentChars(content){if(typeof content=="string")return content.length;let chars=0;for(let block of content)block.type==="text"&&block.text?chars+=block.text.length:block.type==="image"&&(chars+=ESTIMATED_IMAGE_CHARS);return chars}function estimateTokens(message){let chars=0;switch(message.role){case"system":{let system=message;if(chars=estimateTextAndImageContentChars(system.content),system.sections)for(let section of Object.values(system.sections))section&&(chars+=section.length);return system.toolsAdded&&(chars+=JSON.stringify(system.toolsAdded).length),Math.ceil(chars/4)}case"user":return chars=estimateTextAndImageContentChars(message.content),Math.ceil(chars/4);case"assistant":{let assistant=message;for(let block of assistant.content)block.type==="text"?chars+=block.text.length:block.type==="thinking"?chars+=block.thinking.length:block.type==="toolCall"&&(chars+=block.name.length+JSON.stringify(block.arguments).length);return Math.ceil(chars/4)}case"custom":case"toolResult":return chars=estimateTextAndImageContentChars(message.content),Math.ceil(chars/4);case"bashExecution":return message.excludeFromContext?0:(chars=message.command.length+message.output.length,Math.ceil(chars/4));case"branchSummary":case"compactionSummary":return chars=message.summary.length,Math.ceil(chars/4)}return 0}"#,
+        r#"function _cjkWeightedChars(s){if(!s)return 0;let n=s.length,w=n;for(let i=0;i<n;i++)s.charCodeAt(i)>=11904&&(w+=3.4);return w}function estimateTextAndImageContentChars(content){if(typeof content=="string")return _cjkWeightedChars(content);let chars=0;for(let block of content)block.type==="text"&&block.text?chars+=_cjkWeightedChars(block.text):block.type==="image"&&(chars+=ESTIMATED_IMAGE_CHARS);return chars}function estimateTokens(message){let chars=0;switch(message.role){case"system":{let system=message;if(chars=estimateTextAndImageContentChars(system.content),system.sections)for(let section of Object.values(system.sections))section&&(chars+=_cjkWeightedChars(section));return system.toolsAdded&&(chars+=_cjkWeightedChars(JSON.stringify(system.toolsAdded))),Math.ceil(chars/4)}case"user":return chars=estimateTextAndImageContentChars(message.content),Math.ceil(chars/4);case"assistant":{let assistant=message;for(let block of assistant.content)block.type==="text"?chars+=_cjkWeightedChars(block.text):block.type==="thinking"?chars+=_cjkWeightedChars(block.thinking):block.type==="toolCall"&&(chars+=block.name.length+_cjkWeightedChars(JSON.stringify(block.arguments)));return Math.ceil(chars/4)}case"custom":case"toolResult":return chars=estimateTextAndImageContentChars(message.content),Math.ceil(chars/4);case"bashExecution":return message.excludeFromContext?0:(chars=_cjkWeightedChars(message.command)+_cjkWeightedChars(message.output),Math.ceil(chars/4));case"branchSummary":case"compactionSummary":return chars=_cjkWeightedChars(message.summary),Math.ceil(chars/4)}return 0}"#,
+    ),
+    (
+        "bundle_execute_describe_tool_mcp_alias",
+        r#"function describeTool(catalog,name){if(typeof name!="string")throw new Error("describeTool() expects a tool name");let tool=catalog.tools.find(candidate=>candidate.name===name||toCodemodeIdentifier(candidate.name)===name);return tool===void 0?void 0:renderToolSample(tool)}"#,
+        r#"function describeTool(catalog,name){if(typeof name!="string")throw new Error("describeTool() expects a tool name");let tool=catalog.tools.find(candidate=>candidate.name===name||toCodemodeIdentifier(candidate.name)===name);if(!tool){let _suf="__"+name,_m=catalog.tools.filter(c=>c.name.endsWith(_suf)||toCodemodeIdentifier(c.name).endsWith(_suf));_m.length===1&&(tool=_m[0])}return tool===void 0?void 0:renderToolSample(tool)}"#,
+    ),
+    (
+        "bundle_windows_bash_cmd_spill",
+        r#"let transport=shellConfig.commandTransport??"argv",commandFromStdin=transport==="stdin",shellEnv=env??getShellEnv(),child={{PI_ID}}(shellConfig.shell,transport==="argv"?[...shellConfig.args,command]:shellConfig.args,{cwd,detached:process.platform!=="win32",env:transport==="env"?{...shellEnv,[SHELL_COMMAND_ENV_VAR]:command}:shellEnv,stdio:[commandFromStdin?"pipe":"ignore","pipe","pipe"],windowsHide:!0});commandFromStdin&&(child.stdin?.on("error",()=>{}),child.stdin?.end(command))"#,
+        r#"let transport=shellConfig.commandTransport??"argv",commandFromStdin=transport==="stdin",shellEnv=env??getShellEnv(),__piCleanCmd=typeof command==="string"&&command.indexOf("\0")!==-1?command.replace(/\0/g,""):command,__piSpillDir,__piSpillFile,__piExecCmd=__piCleanCmd;if(process.platform==="win32"&&transport==="argv"&&Buffer.byteLength(__piCleanCmd,"utf8")>20000){try{let __fs=require("node:fs"),__os=require("node:os"),__pt=require("node:path"),__st=`${Date.now()}-${Math.random().toString(36).slice(2,8)}`;__piSpillDir=__fs.mkdtempSync(__pt.join(__os.tmpdir(),"pi-cmd-spill-"));if(shellName==="powershell"){__piSpillFile=__pt.join(__piSpillDir,`pi-cmd-${__st}.ps1`);__fs.writeFileSync(__piSpillFile,"\uFEFF"+__piCleanCmd,{encoding:"utf8",flag:"wx",mode:384});__piExecCmd=`& '${__piSpillFile.replace(/'/g,"''")}'`;}else{__piSpillFile=__pt.join(__piSpillDir,`pi-cmd-${__st}.sh`);__fs.writeFileSync(__piSpillFile,__piCleanCmd.replace(/\r\n/g,"\n"),{encoding:"utf8",flag:"wx",mode:384});__piExecCmd=`. "${__piSpillFile.replace(/\\/g,"/")}"`;}}catch{let __fs=require("node:fs");if(__piSpillFile){try{__fs.unlinkSync(__piSpillFile)}catch{}}if(__piSpillDir){try{__fs.rmdirSync(__piSpillDir)}catch{}}__piSpillDir=void 0;__piSpillFile=void 0;__piExecCmd=__piCleanCmd}}let child;try{child={{PI_ID}}(shellConfig.shell,transport==="argv"?[...shellConfig.args,__piExecCmd]:shellConfig.args,{cwd,detached:process.platform!=="win32",env:transport==="env"?{...shellEnv,[SHELL_COMMAND_ENV_VAR]:__piCleanCmd}:shellEnv,stdio:[commandFromStdin?"pipe":"ignore","pipe","pipe"],windowsHide:!0});commandFromStdin&&(child.stdin?.on("error",()=>{}),child.stdin?.end(__piCleanCmd))}catch(__piSpawnErr){let __fs=require("node:fs");if(__piSpillFile){try{__fs.unlinkSync(__piSpillFile)}catch{}}if(__piSpillDir){try{__fs.rmdirSync(__piSpillDir)}catch{}}__piSpillDir=void 0;__piSpillFile=void 0;throw __piSpawnErr}"#,
+    ),
+    (
+        "bundle_windows_bash_cmd_spill",
+        r#"let transport=shellConfig.commandTransport??"argv",commandFromStdin=transport==="stdin",shellEnv=env??getShellEnv(),__piCleanCmd=typeof command==="string"&&command.indexOf("\0")!==-1?command.replace(/\0/g,""):command,__piSpillFile,__piExecCmd=__piCleanCmd;if(process.platform==="win32"&&transport==="argv"&&Buffer.byteLength(__piCleanCmd,"utf8")>20000){try{let __fs=require("node:fs"),__os=require("node:os"),__pt=require("node:path"),__dir=__pt.join(__os.tmpdir(),"pi-cmd-spill"),__st=`${Date.now()}-${Math.random().toString(36).slice(2,8)}`;__fs.mkdirSync(__dir,{recursive:!0});if(shellName==="powershell"){__piSpillFile=__pt.join(__dir,`pi-cmd-${__st}.ps1`);__fs.writeFileSync(__piSpillFile,"\uFEFF"+__piCleanCmd,"utf8");__piExecCmd=`& '${__piSpillFile.replace(/'/g,"''")}'`;}else{__piSpillFile=__pt.join(__dir,`pi-cmd-${__st}.sh`);__fs.writeFileSync(__piSpillFile,__piCleanCmd.replace(/\r\n/g,"\n"),"utf8");__piExecCmd=`. "${__piSpillFile.replace(/\\/g,"/")}"`;}}catch{__piSpillFile=void 0;__piExecCmd=__piCleanCmd}}let child={{PI_ID}}(shellConfig.shell,transport==="argv"?[...shellConfig.args,__piExecCmd]:shellConfig.args,{cwd,detached:process.platform!=="win32",env:transport==="env"?{...shellEnv,[SHELL_COMMAND_ENV_VAR]:__piCleanCmd}:shellEnv,stdio:[commandFromStdin?"pipe":"ignore","pipe","pipe"],windowsHide:!0});commandFromStdin&&(child.stdin?.on("error",()=>{}),child.stdin?.end(__piCleanCmd))"#,
+        r#"let transport=shellConfig.commandTransport??"argv",commandFromStdin=transport==="stdin",shellEnv=env??getShellEnv(),__piCleanCmd=typeof command==="string"&&command.indexOf("\0")!==-1?command.replace(/\0/g,""):command,__piSpillDir,__piSpillFile,__piExecCmd=__piCleanCmd;if(process.platform==="win32"&&transport==="argv"&&Buffer.byteLength(__piCleanCmd,"utf8")>20000){try{let __fs=require("node:fs"),__os=require("node:os"),__pt=require("node:path"),__st=`${Date.now()}-${Math.random().toString(36).slice(2,8)}`;__piSpillDir=__fs.mkdtempSync(__pt.join(__os.tmpdir(),"pi-cmd-spill-"));if(shellName==="powershell"){__piSpillFile=__pt.join(__piSpillDir,`pi-cmd-${__st}.ps1`);__fs.writeFileSync(__piSpillFile,"\uFEFF"+__piCleanCmd,{encoding:"utf8",flag:"wx",mode:384});__piExecCmd=`& '${__piSpillFile.replace(/'/g,"''")}'`;}else{__piSpillFile=__pt.join(__piSpillDir,`pi-cmd-${__st}.sh`);__fs.writeFileSync(__piSpillFile,__piCleanCmd.replace(/\r\n/g,"\n"),{encoding:"utf8",flag:"wx",mode:384});__piExecCmd=`. "${__piSpillFile.replace(/\\/g,"/")}"`;}}catch{let __fs=require("node:fs");if(__piSpillFile){try{__fs.unlinkSync(__piSpillFile)}catch{}}if(__piSpillDir){try{__fs.rmdirSync(__piSpillDir)}catch{}}__piSpillDir=void 0;__piSpillFile=void 0;__piExecCmd=__piCleanCmd}}let child;try{child={{PI_ID}}(shellConfig.shell,transport==="argv"?[...shellConfig.args,__piExecCmd]:shellConfig.args,{cwd,detached:process.platform!=="win32",env:transport==="env"?{...shellEnv,[SHELL_COMMAND_ENV_VAR]:__piCleanCmd}:shellEnv,stdio:[commandFromStdin?"pipe":"ignore","pipe","pipe"],windowsHide:!0});commandFromStdin&&(child.stdin?.on("error",()=>{}),child.stdin?.end(__piCleanCmd))}catch(__piSpawnErr){let __fs=require("node:fs");if(__piSpillFile){try{__fs.unlinkSync(__piSpillFile)}catch{}}if(__piSpillDir){try{__fs.rmdirSync(__piSpillDir)}catch{}}__piSpillDir=void 0;__piSpillFile=void 0;throw __piSpawnErr}"#,
+    ),
+    (
+        "core_bash_cmd_spill",
+        "            const transport = shellConfig.commandTransport ?? \"argv\";\n            const commandFromStdin = transport === \"stdin\";\n            const shellEnv = env ?? getShellEnv();\n            const child = spawn(shellConfig.shell, transport === \"argv\" ? [...shellConfig.args, command] : shellConfig.args, {\n                cwd,\n                detached: process.platform !== \"win32\",\n                env: transport === \"env\" ? { ...shellEnv, [SHELL_COMMAND_ENV_VAR]: command } : shellEnv,\n                stdio: [commandFromStdin ? \"pipe\" : \"ignore\", \"pipe\", \"pipe\"],\n                windowsHide: true,\n            });\n            if (commandFromStdin) {\n                child.stdin?.on(\"error\", () => { });\n                child.stdin?.end(command);\n            }",
+        "            const transport = shellConfig.commandTransport ?? \"argv\";\n            const commandFromStdin = transport === \"stdin\";\n            const shellEnv = env ?? getShellEnv();\n            const __piCleanCmd = typeof command === \"string\" && command.indexOf(\"\\0\") !== -1 ? command.replace(/\\0/g, \"\") : command;\n            let __piSpillDir;\n            let __piSpillFile;\n            let __piExecCmd = __piCleanCmd;\n            if (process.platform === \"win32\" && transport === \"argv\" && Buffer.byteLength(__piCleanCmd, \"utf8\") > 20000) {\n                try {\n                    __piSpillDir = __piMkdtempSync(__piJoin(__piTmpdir(), \"pi-cmd-spill-\"));\n                    const __stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;\n                    if (shellName === \"powershell\") {\n                        __piSpillFile = __piJoin(__piSpillDir, `pi-cmd-${__stamp}.ps1`);\n                        __piWriteFileSync(__piSpillFile, \"\\uFEFF\" + __piCleanCmd, { encoding: \"utf8\", flag: \"wx\", mode: 0o600 });\n                        __piExecCmd = `& '${__piSpillFile.replace(/'/g, \"''\")}'`;\n                    } else {\n                        __piSpillFile = __piJoin(__piSpillDir, `pi-cmd-${__stamp}.sh`);\n                        __piWriteFileSync(__piSpillFile, __piCleanCmd.replace(/\\r\\n/g, \"\\n\"), { encoding: \"utf8\", flag: \"wx\", mode: 0o600 });\n                        __piExecCmd = `. \"${__piSpillFile.replace(/\\\\/g, \"/\")}\"`;\n                    }\n                } catch {\n                    if (__piSpillFile) {\n                        try { __piUnlinkSync(__piSpillFile); } catch { }\n                    }\n                    if (__piSpillDir) {\n                        try { __piRmdirSync(__piSpillDir); } catch { }\n                    }\n                    __piSpillDir = undefined;\n                    __piSpillFile = undefined;\n                    __piExecCmd = __piCleanCmd;\n                }\n            }\n            let child;\n            try {\n                child = spawn(shellConfig.shell, transport === \"argv\" ? [...shellConfig.args, __piExecCmd] : shellConfig.args, {\n                    cwd,\n                    detached: process.platform !== \"win32\",\n                    env: transport === \"env\" ? { ...shellEnv, [SHELL_COMMAND_ENV_VAR]: __piCleanCmd } : shellEnv,\n                    stdio: [commandFromStdin ? \"pipe\" : \"ignore\", \"pipe\", \"pipe\"],\n                    windowsHide: true,\n                });\n                if (commandFromStdin) {\n                    child.stdin?.on(\"error\", () => { });\n                    child.stdin?.end(__piCleanCmd);\n                }\n            } catch (__piSpawnErr) {\n                if (__piSpillFile) {\n                    try { __piUnlinkSync(__piSpillFile); } catch { }\n                }\n                if (__piSpillDir) {\n                    try { __piRmdirSync(__piSpillDir); } catch { }\n                }\n                __piSpillDir = undefined;\n                __piSpillFile = undefined;\n                throw __piSpawnErr;\n            }",
+    ),
+    (
+        "core_bash_cmd_spill",
+        "            const transport = shellConfig.commandTransport ?? \"argv\";\n            const commandFromStdin = transport === \"stdin\";\n            const shellEnv = env ?? getShellEnv();\n            const __piCleanCmd = typeof command === \"string\" && command.indexOf(\"\\0\") !== -1 ? command.replace(/\\0/g, \"\") : command;\n            let __piSpillFile;\n            let __piExecCmd = __piCleanCmd;\n            if (process.platform === \"win32\" && transport === \"argv\" && Buffer.byteLength(__piCleanCmd, \"utf8\") > 20000) {\n                try {\n                    const __dir = __piJoin(__piTmpdir(), \"pi-cmd-spill\");\n                    __piMkdirSync(__dir, { recursive: true });\n                    const __stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;\n                    if (shellName === \"powershell\") {\n                        __piSpillFile = __piJoin(__dir, `pi-cmd-${__stamp}.ps1`);\n                        __piWriteFileSync(__piSpillFile, \"\\uFEFF\" + __piCleanCmd, \"utf8\");\n                        __piExecCmd = `& '${__piSpillFile.replace(/'/g, \"''\")}'`;\n                    } else {\n                        __piSpillFile = __piJoin(__dir, `pi-cmd-${__stamp}.sh`);\n                        __piWriteFileSync(__piSpillFile, __piCleanCmd.replace(/\\r\\n/g, \"\\n\"), \"utf8\");\n                        __piExecCmd = `. \"${__piSpillFile.replace(/\\\\/g, \"/\")}\"`;\n                    }\n                } catch {\n                    __piSpillFile = undefined;\n                    __piExecCmd = __piCleanCmd;\n                }\n            }\n            const child = spawn(shellConfig.shell, transport === \"argv\" ? [...shellConfig.args, __piExecCmd] : shellConfig.args, {\n                cwd,\n                detached: process.platform !== \"win32\",\n                env: transport === \"env\" ? { ...shellEnv, [SHELL_COMMAND_ENV_VAR]: __piCleanCmd } : shellEnv,\n                stdio: [commandFromStdin ? \"pipe\" : \"ignore\", \"pipe\", \"pipe\"],\n                windowsHide: true,\n            });\n            if (commandFromStdin) {\n                child.stdin?.on(\"error\", () => { });\n                child.stdin?.end(__piCleanCmd);\n            }",
+        "            const transport = shellConfig.commandTransport ?? \"argv\";\n            const commandFromStdin = transport === \"stdin\";\n            const shellEnv = env ?? getShellEnv();\n            const __piCleanCmd = typeof command === \"string\" && command.indexOf(\"\\0\") !== -1 ? command.replace(/\\0/g, \"\") : command;\n            let __piSpillDir;\n            let __piSpillFile;\n            let __piExecCmd = __piCleanCmd;\n            if (process.platform === \"win32\" && transport === \"argv\" && Buffer.byteLength(__piCleanCmd, \"utf8\") > 20000) {\n                try {\n                    __piSpillDir = __piMkdtempSync(__piJoin(__piTmpdir(), \"pi-cmd-spill-\"));\n                    const __stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;\n                    if (shellName === \"powershell\") {\n                        __piSpillFile = __piJoin(__piSpillDir, `pi-cmd-${__stamp}.ps1`);\n                        __piWriteFileSync(__piSpillFile, \"\\uFEFF\" + __piCleanCmd, { encoding: \"utf8\", flag: \"wx\", mode: 0o600 });\n                        __piExecCmd = `& '${__piSpillFile.replace(/'/g, \"''\")}'`;\n                    } else {\n                        __piSpillFile = __piJoin(__piSpillDir, `pi-cmd-${__stamp}.sh`);\n                        __piWriteFileSync(__piSpillFile, __piCleanCmd.replace(/\\r\\n/g, \"\\n\"), { encoding: \"utf8\", flag: \"wx\", mode: 0o600 });\n                        __piExecCmd = `. \"${__piSpillFile.replace(/\\\\/g, \"/\")}\"`;\n                    }\n                } catch {\n                    if (__piSpillFile) {\n                        try { __piUnlinkSync(__piSpillFile); } catch { }\n                    }\n                    if (__piSpillDir) {\n                        try { __piRmdirSync(__piSpillDir); } catch { }\n                    }\n                    __piSpillDir = undefined;\n                    __piSpillFile = undefined;\n                    __piExecCmd = __piCleanCmd;\n                }\n            }\n            let child;\n            try {\n                child = spawn(shellConfig.shell, transport === \"argv\" ? [...shellConfig.args, __piExecCmd] : shellConfig.args, {\n                    cwd,\n                    detached: process.platform !== \"win32\",\n                    env: transport === \"env\" ? { ...shellEnv, [SHELL_COMMAND_ENV_VAR]: __piCleanCmd } : shellEnv,\n                    stdio: [commandFromStdin ? \"pipe\" : \"ignore\", \"pipe\", \"pipe\"],\n                    windowsHide: true,\n                });\n                if (commandFromStdin) {\n                    child.stdin?.on(\"error\", () => { });\n                    child.stdin?.end(__piCleanCmd);\n                }\n            } catch (__piSpawnErr) {\n                if (__piSpillFile) {\n                    try { __piUnlinkSync(__piSpillFile); } catch { }\n                }\n                if (__piSpillDir) {\n                    try { __piRmdirSync(__piSpillDir); } catch { }\n                }\n                __piSpillDir = undefined;\n                __piSpillFile = undefined;\n                throw __piSpawnErr;\n            }",
+    ),
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -944,12 +1019,11 @@ fn ensure_backup(pi_dir: &Path, pi_version: &str, file_path: &Path) -> Result<()
     Ok(())
 }
 
-fn resolve_hunk_files(
-    pi_dir: &Path,
-    chunks: &[PathBuf],
-    hunk: &PatchHunk,
-) -> Vec<(PathBuf, bool, Option<&'static str>)> {
-    // Returns all matching (file_path, has_new, matched_old_pattern) targets so duplicated bundler chunks are all patched.
+/// `(file_path, has_new, matched_(old, new))` for one resolved hunk target.
+type HunkTarget = (PathBuf, bool, Option<(&'static str, &'static str)>);
+
+fn resolve_hunk_files(pi_dir: &Path, chunks: &[PathBuf], hunk: &PatchHunk) -> Vec<HunkTarget> {
+    // Returns all matching (file_path, has_new, matched_(old, new)) targets so duplicated bundler chunks are all patched.
     let matches_pat = |text: &str, pat: &str| -> bool {
         if pat.contains(IDENT_PLACEHOLDER) {
             !find_ident_template_matches(text, pat).is_empty()
@@ -957,13 +1031,18 @@ fn resolve_hunk_files(
             text.contains(pat)
         }
     };
-    let match_old = |text: &str| -> Option<&'static str> {
+    let match_old = |text: &str| -> Option<(&'static str, &'static str)> {
         if matches_pat(text, hunk.old) {
-            return Some(hunk.old);
+            return Some((hunk.old, hunk.new));
         }
         for alt in hunk.alt_olds {
             if matches_pat(text, alt) {
-                return Some(*alt);
+                return Some((*alt, hunk.new));
+            }
+        }
+        for (hid, alt_old, alt_new) in ALT_HUNK_PAIRS {
+            if *hid == hunk.id && matches_pat(text, alt_old) {
+                return Some((*alt_old, *alt_new));
             }
         }
         None
@@ -971,6 +1050,11 @@ fn resolve_hunk_files(
     let is_applied = |text: &str| -> bool {
         if matches_pat(text, hunk.new) {
             return true;
+        }
+        for (hid, _, alt_new) in ALT_HUNK_PAIRS {
+            if *hid == hunk.id && matches_pat(text, alt_new) {
+                return true;
+            }
         }
         !hunk.already_present_markers.is_empty()
             && hunk
@@ -1149,7 +1233,7 @@ pub fn apply_pi_patches(pi_dir_opt: Option<&str>, dry_run: bool) -> Result<Value
                     already_applied.push(format!("{}:{}", spec.id, h.id));
                     continue;
                 }
-                let Some(old_pat) = matched_old else {
+                let Some((old_pat, new_pat)) = matched_old else {
                     skipped.push(format!("{}:{} (pattern mismatch)", spec.id, h.id));
                     continue;
                 };
@@ -1170,7 +1254,7 @@ pub fn apply_pi_patches(pi_dir_opt: Option<&str>, dry_run: bool) -> Result<Value
                             ));
                         }
                         let (start, end, ref ident) = m_list[0];
-                        let rendered_new = h.new.replace(IDENT_PLACEHOLDER, ident);
+                        let rendered_new = new_pat.replace(IDENT_PLACEHOLDER, ident);
                         format!("{}{}{}", &norm[..start], rendered_new, &norm[end..])
                     } else {
                         let count = norm.matches(old_pat).count();
@@ -1183,7 +1267,7 @@ pub fn apply_pi_patches(pi_dir_opt: Option<&str>, dry_run: bool) -> Result<Value
                                 count
                             ));
                         }
-                        norm.replacen(old_pat, h.new, 1)
+                        norm.replacen(old_pat, new_pat, 1)
                     };
                     let final_txt = if uses_crlf {
                         updated_lf.replace('\n', "\r\n")
@@ -2378,6 +2462,8 @@ console.log("OK_COMPACT_AND_DNS");
         assert!(patched.contains("for(let{ext:ext3,handlers}of"));
         assert!(patched.contains("extensionPath:ext3.path"));
         assert!(patched.contains("let child=spawn3(shellConfig.shell,"));
+        assert!(patched.contains("mkdtempSync"));
+        assert!(patched.contains(r#"flag:"wx""#));
         assert!(!patched.contains(IDENT_PLACEHOLDER));
 
         // 2nd run must be 100% idempotent
@@ -2589,6 +2675,112 @@ assert.strictEqual(bundleEnv().GIT_PAGER, "less");
         assert!(
             out.status.success(),
             "Node verification of upgraded Patch #14 failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn c85_p1_windows_bash_cmd_spill_uses_private_mkdtemp_wx_and_cleans_on_sync_spawn_error() {
+        let base = std::env::temp_dir().join(format!("ap_pi_p22_wx_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let pi_dir = base.join("pi-coding-agent");
+        let chunks = pi_dir.join("dist").join("bundle").join("chunks");
+        let tools_dir = pi_dir.join("dist").join("core").join("tools");
+        fs::create_dir_all(&chunks).unwrap();
+        fs::create_dir_all(&tools_dir).unwrap();
+        fs::write(
+            pi_dir.join("package.json"),
+            r#"{"name":"@earendil-works/pi-coding-agent","version":"1.9.0"}"#,
+        )
+        .unwrap();
+
+        // Seed v2.115.0 spill bundle + core files and ensure ap pi patch upgrades them cleanly
+        let old_bundle = ALT_HUNK_PAIRS
+            .iter()
+            .find(|(id, old, _)| {
+                *id == "bundle_windows_bash_cmd_spill" && old.contains("pi-cmd-spill")
+            })
+            .unwrap()
+            .1
+            .replace("{{PI_ID}}", "spawn2");
+        let old_bundle_cleanup = r#"}finally{if(__piSpillFile){try{require("node:fs").unlinkSync(__piSpillFile)}catch{}}child.pid&&untrackDetachedChildPid(child.pid),timeoutHandle&&clearTimeout(timeoutHandle),signal&&signal.removeEventListener("abort",onAbort)}}"#;
+        fs::write(
+            chunks.join("chunk-bash.js"),
+            format!("{old_bundle},child.pid&&trackDetachedChildPid(child.pid);try{{await waitForChildProcess(child);{old_bundle_cleanup}"),
+        )
+        .unwrap();
+
+        let p22 = PATCH_SPECS
+            .iter()
+            .find(|s| s.id == "windows_bash_cmd_spill")
+            .unwrap();
+        let old_core_imports = p22.hunks[2].alt_olds[0];
+        let old_core_spill = ALT_HUNK_PAIRS
+            .iter()
+            .find(|(id, old, _)| *id == "core_bash_cmd_spill" && old.contains("pi-cmd-spill"))
+            .unwrap()
+            .1;
+        let old_core_cleanup = p22.hunks[4].alt_olds[0];
+        let core_body = format!(
+            "{old_core_imports}\nexport async function runTest(shellConfig, shellName, command, cwd, env, spawn) {{\n  try {{\n    if (false) {{}}\n{old_core_spill}\n    return child;\n  }}\n{old_core_cleanup}\n}}\n"
+        );
+        fs::write(tools_dir.join("bash.js"), core_body).unwrap();
+
+        let _ap_home_guard = crate::stats::ApHomeTestGuard::set(&base.join("ap_home"));
+        let pi_str = pi_dir.to_string_lossy().to_string();
+        let applied = apply_pi_patches(Some(&pi_str), false).unwrap();
+        let newly: Vec<String> = applied["newly_applied"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+        assert!(newly
+            .iter()
+            .any(|s| s.contains("bundle_windows_bash_cmd_spill")));
+        assert!(newly.iter().any(|s| s.contains("core_bash_cmd_spill")));
+
+        let rep = inspect_pi_patches(Some(&pi_str));
+        let p22_rep = rep
+            .patches
+            .iter()
+            .find(|p| p.id == "windows_bash_cmd_spill")
+            .unwrap();
+        assert_eq!(p22_rep.status, "applied", "{p22_rep:?}");
+
+        let verify_js = format!(
+            r#"
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+const beforeDirs = fs.readdirSync(os.tmpdir()).filter(n => n.startsWith("pi-cmd-spill-"));
+const bashSrc = fs.readFileSync({:?}, "utf8");
+assert.ok(bashSrc.includes("mkdtempSync"), "must use mkdtempSync");
+assert.ok(bashSrc.includes('flag: "wx"'), "must use exclusive wx flag");
+assert.ok(bashSrc.includes("catch (__piSpawnErr)"), "must clean up on sync spawn throw");
+const bundleSrc = fs.readFileSync({:?}, "utf8");
+assert.ok(bundleSrc.includes("mkdtempSync"), "bundle must use mkdtempSync");
+assert.ok(bundleSrc.includes('flag:"wx"'), "bundle must use exclusive wx flag");
+assert.ok(bundleSrc.includes("catch(__piSpawnErr)"), "bundle must clean up on sync spawn throw");
+assert.deepStrictEqual(
+  fs.readdirSync(os.tmpdir()).filter(n => n.startsWith("pi-cmd-spill-")).length,
+  beforeDirs.length
+);
+"#,
+            tools_dir.join("bash.js").to_string_lossy(),
+            chunks.join("chunk-bash.js").to_string_lossy(),
+        );
+        let verify_mjs = base.join("verify_p22.mjs");
+        fs::write(&verify_mjs, verify_js).unwrap();
+        let out = std::process::Command::new("node")
+            .arg(&verify_mjs)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "Node check failed:\nstdout={}\nstderr={}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );

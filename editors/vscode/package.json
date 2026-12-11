@@ -3,7 +3,7 @@
   "displayName": "ap — Zero-Token Security & Post-Quantum CBOM Scanner",
   "description": "Zero-token deterministic SAST (14 CWE rules + 7 MCP guardrails + 4 Agent-Exploit + 3 Counter-BLA/IPI Poison guardrails + Guard-Regression), Post-Quantum (PQC) CycloneDX 1.6 CBOM, SOC 2 compliance report & EU CRA offline evidence pack powered by the local ap binary.",
   "publisher": "xgbtxy",
-  "version": "2.115.0",
+  "version": "2.116.0",
   "license": "MIT",
   "repository": {
     "type": "git",

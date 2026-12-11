@@ -1067,6 +1067,13 @@ fn remove_mcp_servers_json(cfg_path: &Path) {
     }
 }
 
+fn active_mcp_tool_count() -> usize {
+    crate::mcp::mcp_tools_schema()
+        .as_array()
+        .map(|a| a.len())
+        .unwrap_or(39)
+}
+
 fn merge_pi_mcp(cfg_path: &Path, ap_bin_posix: &str, mcp_profile: &str) -> String {
     let mut data: Value = match read_json_object_config(cfg_path) {
         Ok(v) => v,
@@ -1080,13 +1087,17 @@ fn merge_pi_mcp(cfg_path: &Path, ap_bin_posix: &str, mcp_profile: &str) -> Strin
     if !servers.is_object() {
         *servers = json!({});
     }
+    let mcp_tool_count = active_mcp_tool_count();
+    let pi_mcp_desc = format!(
+        "Fast Pure-Rust MCP 2025-06-18 ({mcp_tool_count} annotated tools, Resources, Prompts; batch via Promise.allSettled in codemode): AST ap_read (--symbol/--outline/batch), parallel ap_search (-l/-c/-C), ap_edit/ap_rename, ap_orient/ap_surface/ap_impact/ap_changes/ap_locate/ap_trace, ap_query (named records), ap_sieve (compiler/test/diff), ap_baton/ap_frontier/ap_recall & CDP/HTTP/TCP/WS/TLS/Win probes"
+    );
     servers.as_object_mut().unwrap().insert(
         "agent-primitives".to_string(),
         json!({
             "command": ap_bin_posix,
             "args": mcp_args_for_profile(mcp_profile),
             "exposure": "codemode",
-            "description": "Fast Pure-Rust MCP 2025-06-18 (37 annotated tools, Resources, Prompts; batch via Promise.allSettled in codemode): AST ap_read (--symbol/--outline/batch), parallel ap_search (-l/-c/-C), ap_edit/ap_rename, ap_orient/ap_surface/ap_impact/ap_changes/ap_locate/ap_trace, ap_query (named records), ap_sieve (compiler/test/diff), ap_baton/ap_frontier/ap_recall & CDP/HTTP/TCP/WS/TLS/Win probes"
+            "description": pi_mcp_desc
         }),
     );
     if let Some(p) = cfg_path.parent() {
@@ -2724,7 +2735,261 @@ pub fn inspect_wired_harness_profiles(home: &Path) -> Value {
     Value::Array(rows)
 }
 
+struct DoctorBenchTempDir {
+    path: PathBuf,
+    created_by_us: bool,
+}
+
+impl DoctorBenchTempDir {
+    fn new() -> std::io::Result<Self> {
+        static BENCH_DIR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let base = std::env::temp_dir();
+        if let Ok(md) = fs::symlink_metadata(&base) {
+            if md.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing symlinked temp root for doctor benchmark",
+                ));
+            }
+        }
+        let pid = std::process::id();
+        for _ in 0..32 {
+            let seq = BENCH_DIR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let stack_nonce = (&seq as *const u64) as usize;
+            let token = blake3::hash(format!("{pid}:{seq}:{nanos}:{stack_nonce}").as_bytes())
+                .to_hex()
+                .to_string();
+            let dir = base.join(format!("ap_doctor_bench_{}", &token[..24]));
+            let mut db = fs::DirBuilder::new();
+            db.recursive(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                db.mode(0o700);
+            }
+            match db.create(&dir) {
+                Ok(()) => {
+                    return Ok(Self {
+                        path: dir,
+                        created_by_us: true,
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed creating unique doctor benchmark directory after retries",
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for DoctorBenchTempDir {
+    fn drop(&mut self) {
+        if !self.created_by_us {
+            return;
+        }
+        if let Ok(md) = fs::symlink_metadata(&self.path) {
+            let is_reparse = {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    (md.file_attributes() & 0x0400) != 0
+                }
+                #[cfg(not(windows))]
+                {
+                    false
+                }
+            };
+            if !md.file_type().is_symlink() && !is_reparse && md.is_dir() {
+                let _ = fs::remove_dir_all(&self.path);
+            }
+        }
+    }
+}
+
+/// Deterministic `<1s` self-benchmark in a fresh temporary workspace measuring:
+/// (a) native shell spawn baseline vs in-process built-in `ls` + `read`,
+/// (b) Tree-sitter AST `ap-atlas` & `ap-splice` throughput (ms & symbols/sec),
+/// (c) `ap-sieve` compression ratio & latency on representative multi-line log output.
+pub fn run_doctor_self_bench() -> Value {
+    let t_total = std::time::Instant::now();
+    let Ok(tmp) = DoctorBenchTempDir::new() else {
+        return json!({
+            "ok": false,
+            "error": "failed to create temporary benchmark directory"
+        });
+    };
+
+    let corpus_dir = tmp.path().join("corpus");
+    let src_dir = corpus_dir.join("src");
+    if let Err(e) = fs::create_dir_all(&src_dir) {
+        return json!({
+            "ok": false,
+            "error": format!("failed to create benchmark corpus directory: {e}")
+        });
+    }
+    for idx in 0..12usize {
+        let code = format!(
+            "pub struct Worker{idx:02} {{ pub budget_ms: u64 }}\n\
+             impl Worker{idx:02} {{\n\
+             \x20   pub fn new(budget_ms: u64) -> Self {{ Self {{ budget_ms }} }}\n\
+             \x20   pub fn execute(&self, input: usize) -> usize {{ input + {idx} }}\n\
+             \x20   pub fn verify(&self) -> bool {{ self.budget_ms > 0 }}\n\
+             }}\n\
+             pub fn build_worker_{idx:02}() -> Worker{idx:02} {{ Worker{idx:02}::new(150) }}\n"
+        );
+        if let Err(e) = fs::write(src_dir.join(format!("mod_{idx:02}.rs")), code) {
+            return json!({
+                "ok": false,
+                "error": format!("failed to write benchmark corpus file: {e}")
+            });
+        }
+    }
+    let sample_file = src_dir.join("mod_00.rs");
+
+    // (a) Native shell spawn baseline vs in-process built-in `ls` + `read`
+    let shell_iters = 2usize;
+    let t_shell = std::time::Instant::now();
+    let mut shell_ok = true;
+    for _ in 0..shell_iters {
+        #[cfg(windows)]
+        let out = std::process::Command::new("cmd")
+            .args(["/C", "echo", "ok"])
+            .output();
+        #[cfg(not(windows))]
+        let out = std::process::Command::new("sh")
+            .args(["-c", "echo ok"])
+            .output();
+        if !out.map(|o| o.status.success()).unwrap_or(false) {
+            shell_ok = false;
+        }
+    }
+    let shell_avg_ms = (t_shell.elapsed().as_secs_f64() * 1000.0) / (shell_iters as f64);
+
+    let builtin_iters = 5usize;
+    let t_builtin = std::time::Instant::now();
+    let mut ls_files_seen = 0usize;
+    let mut read_lines_seen = 0usize;
+    for _ in 0..builtin_iters {
+        ls_files_seen = ignore::WalkBuilder::new(&corpus_dir)
+            .max_depth(Some(3))
+            .build()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().map(|ft| ft.is_file()).unwrap_or(false))
+            .count();
+        if let Ok(content) = fs::read_to_string(&sample_file) {
+            read_lines_seen = content.lines().take(20).count();
+        }
+    }
+    let builtin_avg_ms = (t_builtin.elapsed().as_secs_f64() * 1000.0) / (builtin_iters as f64);
+    let speedup_x = ((shell_avg_ms / builtin_avg_ms.max(0.001)) * 10.0).round() / 10.0;
+
+    // (b) Tree-sitter AST `ap-atlas` / `ap-splice` throughput
+    let t_ast = std::time::Instant::now();
+    let atlas_data = ap_atlas::scan_workspace(&corpus_dir, "", 24, 60);
+    let ast_elapsed_s = t_ast.elapsed().as_secs_f64();
+    let ast_scan_ms = (ast_elapsed_s * 1000.0 * 100.0).round() / 100.0;
+    let symbols_indexed: usize = atlas_data.top_code.iter().map(|c| c.symbols.len()).sum();
+    let symbols_per_sec = if ast_elapsed_s > 0.0 {
+        (symbols_indexed as f64 / ast_elapsed_s).round() as u64
+    } else {
+        symbols_indexed as u64
+    };
+    let t_splice = std::time::Instant::now();
+    let splice_view_ok =
+        ap_splice::view_single_file(&sample_file, &["Worker00.execute".to_string()], "", "")
+            .map(|v| !v.blocks.is_empty())
+            .unwrap_or(false);
+    let splice_view_ms = (t_splice.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+
+    // (c) `ap-sieve` compression ratio & latency on representative multi-line log output
+    let mut log_lines = Vec::with_capacity(610);
+    for i in 0..600usize {
+        if i == 210 {
+            log_lines.extend([
+                "FAIL tests/api/test_gateway.py::test_timeout_retry".to_string(),
+                "Traceback (most recent call last):".to_string(),
+                "  File \"tests/api/test_gateway.py\", line 88, in test_timeout_retry".to_string(),
+                "AssertionError: expected status 200, got 504".to_string(),
+            ]);
+        } else if i == 475 {
+            log_lines.extend([
+                "ERROR worker::pool flush_batch failed".to_string(),
+                "RuntimeError: deadline exceeded after 150ms".to_string(),
+            ]);
+        } else {
+            log_lines.push(format!(
+                "2026-12-09T10:{:02}:{:02}Z INFO  ci.runner test_unit_{:03} PASSED [0.01s]",
+                (i / 60) % 60,
+                i % 60,
+                i % 40
+            ));
+        }
+    }
+    let raw_log = format!("{}\n", log_lines.join("\n"));
+    let sieve_dir = tmp.path().join("sieve_bench");
+    if let Err(e) = fs::create_dir_all(&sieve_dir) {
+        return json!({
+            "ok": false,
+            "error": format!("failed to create benchmark sieve directory: {e}")
+        });
+    }
+    let t_sieve = std::time::Instant::now();
+    let sv = ap_sieve::compress_stream_in(&sieve_dir, &raw_log, "doctor-bench-ci", 1, 0.0);
+    let sieve_ms = (t_sieve.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+    let signal_preserved = sv.rendered.contains("AssertionError: expected status 200")
+        && sv.rendered.contains("deadline exceeded");
+    let corpus_ok = ls_files_seen == 12
+        && read_lines_seen > 0
+        && atlas_data.scanned_files == 12
+        && symbols_indexed >= 24;
+
+    let total_ms = (t_total.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+    json!({
+        "ok": shell_ok && corpus_ok && splice_view_ok && signal_preserved,
+        "total_ms": total_ms,
+        "under_1s": total_ms < 1000.0,
+        "shell_vs_builtin": {
+            "shell_cmd": if cfg!(windows) { "cmd /C echo ok" } else { "sh -c 'echo ok'" },
+            "shell_spawn_ms": (shell_avg_ms * 100.0).round() / 100.0,
+            "builtin_ls_read_ms": (builtin_avg_ms * 100.0).round() / 100.0,
+            "speedup_x": speedup_x,
+            "files_listed": ls_files_seen,
+            "lines_read": read_lines_seen,
+        },
+        "ast": {
+            "files_scanned": atlas_data.scanned_files,
+            "symbols_indexed": symbols_indexed,
+            "atlas_scan_ms": ast_scan_ms,
+            "symbols_per_sec": symbols_per_sec,
+            "splice_view_ms": splice_view_ms,
+            "splice_view_ok": splice_view_ok,
+        },
+        "sieve": {
+            "raw_bytes": sv.raw_bytes,
+            "digest_bytes": sv.digest_bytes,
+            "compression_pct": sv.saved_pct,
+            "latency_ms": sieve_ms,
+            "signal_preserved": signal_preserved,
+        }
+    })
+}
+
 pub fn cmd_doctor(as_json: bool) -> i32 {
+    cmd_doctor_ex(as_json, false)
+}
+
+pub fn cmd_doctor_ex(as_json: bool, bench: bool) -> i32 {
     let mut ok = true;
     let fts5_ok = Connection::open_in_memory()
         .and_then(|c| {
@@ -2842,37 +3107,42 @@ pub fn cmd_doctor(as_json: bool) -> i32 {
         .map(|c| c.model_profile.as_str())
         .unwrap_or("auto");
     let wired_harnesses = inspect_wired_harness_profiles(&home);
+    let mcp_tool_count = active_mcp_tool_count();
     let adapter_layers = json!({
         "core_version": env!("CARGO_PKG_VERSION"),
-        "mcp_tools": 37,
+        "mcp_tools": mcp_tool_count,
         "idle_skill_tokens": 390,
         "model_profile": active_model_profile,
         "profile_file_present": stored_profile.is_some(),
         "wired_harnesses": wired_harnesses,
     });
+    let bench_report = bench.then(run_doctor_self_bench);
 
     if as_json {
+        let mut payload = json!({
+            "ok": ok,
+            "version": env!("CARGO_PKG_VERSION"),
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "fts5_ok": fts5_ok,
+            "ast_ok": ast_ok,
+            "browser_cdp": browser_found,
+            "detected_agents": detected,
+            "global_bin_version": global_bin_version,
+            "global_bin_up_to_date": global_bin_up_to_date,
+            "wired_mcp_count": wired_mcp_count,
+            "wired_hooks_count": wired_hooks_count,
+            "sieve_archives": sieve_archives,
+            "sieve_kb": ((sieve_bytes as f64 / 1024.0) * 10.0).round() / 10.0,
+            "adapter_layers": adapter_layers,
+            "pi_runtime": pi_runtime,
+        });
+        if let Some(ref b) = bench_report {
+            payload["bench"] = b.clone();
+        }
         println!(
             "{}",
-            serde_json::to_string_pretty(&json!({
-                "ok": ok,
-                "version": env!("CARGO_PKG_VERSION"),
-                "os": std::env::consts::OS,
-                "arch": std::env::consts::ARCH,
-                "fts5_ok": fts5_ok,
-                "ast_ok": ast_ok,
-                "browser_cdp": browser_found,
-                "detected_agents": detected,
-                "global_bin_version": global_bin_version,
-                "global_bin_up_to_date": global_bin_up_to_date,
-                "wired_mcp_count": wired_mcp_count,
-                "wired_hooks_count": wired_hooks_count,
-                "sieve_archives": sieve_archives,
-                "sieve_kb": ((sieve_bytes as f64 / 1024.0) * 10.0).round() / 10.0,
-                "adapter_layers": adapter_layers,
-                "pi_runtime": pi_runtime,
-            }))
-            .unwrap_or_default()
+            serde_json::to_string_pretty(&payload).unwrap_or_default()
         );
         return if ok { 0 } else { 1 };
     }
@@ -2931,7 +3201,7 @@ pub fn cmd_doctor(as_json: bool) -> i32 {
     );
     let wired_n = wired_harnesses.as_array().map(|a| a.len()).unwrap_or(0);
     println!(
-        "  [OK] Adapter Layers    : Core v{} (38 MCP tools, 390 idle tok) | model_profile={active_model_profile} (custom={}) | wired_adapters={wired_n}",
+        "  [OK] Adapter Layers    : Core v{} ({mcp_tool_count} MCP tools, 390 idle tok) | model_profile={active_model_profile} (custom={}) | wired_adapters={wired_n}",
         env!("CARGO_PKG_VERSION"),
         stored_profile.is_some()
     );
@@ -2981,8 +3251,36 @@ pub fn cmd_doctor(as_json: bool) -> i32 {
             }
         }
     }
+    if let Some(ref b) = bench_report {
+        let total_ms = b["total_ms"].as_f64().unwrap_or(0.0);
+        let sh_ms = b["shell_vs_builtin"]["shell_spawn_ms"]
+            .as_f64()
+            .unwrap_or(0.0);
+        let bi_ms = b["shell_vs_builtin"]["builtin_ls_read_ms"]
+            .as_f64()
+            .unwrap_or(0.0);
+        let sp_x = b["shell_vs_builtin"]["speedup_x"].as_f64().unwrap_or(0.0);
+        let ast_ms = b["ast"]["atlas_scan_ms"].as_f64().unwrap_or(0.0);
+        let sym_n = b["ast"]["symbols_indexed"].as_u64().unwrap_or(0);
+        let sym_s = b["ast"]["symbols_per_sec"].as_u64().unwrap_or(0);
+        let sp_ms = b["ast"]["splice_view_ms"].as_f64().unwrap_or(0.0);
+        let sv_pct = b["sieve"]["compression_pct"].as_f64().unwrap_or(0.0);
+        let sv_ms = b["sieve"]["latency_ms"].as_f64().unwrap_or(0.0);
+        let sv_raw = b["sieve"]["raw_bytes"].as_u64().unwrap_or(0);
+        let sv_dig = b["sieve"]["digest_bytes"].as_u64().unwrap_or(0);
+        println!("  [OK] Self-Bench ({total_ms:.1} ms total):");
+        println!(
+            "         Shell vs Built-in : {sh_ms:.2} ms shell spawn vs {bi_ms:.2} ms in-process ls+read ({sp_x:.1}x faster)"
+        );
+        println!(
+            "         Tree-sitter AST   : {sym_n} symbols in {ast_ms:.2} ms ({sym_s} sym/s) | ap-splice view: {sp_ms:.2} ms"
+        );
+        println!(
+            "         ap-sieve Log Diet : {sv_raw} B -> {sv_dig} B (-{sv_pct:.1}%) in {sv_ms:.2} ms"
+        );
+    }
     println!(
-        "  Tip: Run `ap stats` (or `ap stats --since-hours 24`) anytime to view saved tokens & prevented crashes."
+        "  Tip: Run `ap stats` (or `ap ui`) anytime to view saved tokens, ROI & prevented crashes."
     );
     if ok {
         0
@@ -4287,5 +4585,82 @@ console.log(JSON.stringify(emittedApInvocations));
         let v: Value = serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
         assert!(v["mcpServers"]["other"].is_object());
         assert!(v["mcpServers"]["agent-primitives"].is_object());
+    }
+
+    #[test]
+    fn doctor_self_bench_runs_under_1s_and_reports_dynamic_mcp_tool_count() {
+        let b = run_doctor_self_bench();
+        assert_eq!(b["ok"], true, "self-bench failed: {b}");
+        let total_ms = b["total_ms"].as_f64().unwrap();
+        let budget_ms = if cfg!(debug_assertions) {
+            25000.0
+        } else {
+            1000.0
+        };
+        assert!(
+            total_ms < budget_ms,
+            "doctor --bench exceeded {budget_ms}ms budget: {total_ms}ms ({b})"
+        );
+        if !cfg!(debug_assertions) {
+            assert_eq!(b["under_1s"], true);
+        }
+        assert!(
+            b["shell_vs_builtin"]["speedup_x"].as_f64().unwrap() > 1.0,
+            "expected built-in ls+read speedup > 1x: {b}"
+        );
+        assert!(
+            b["ast"]["symbols_indexed"].as_u64().unwrap() >= 24,
+            "expected >=24 AST symbols indexed: {b}"
+        );
+        assert!(
+            b["ast"]["symbols_per_sec"].as_u64().unwrap() > 0,
+            "expected >0 symbols/sec: {b}"
+        );
+        assert_eq!(b["ast"]["splice_view_ok"], true);
+        assert!(
+            b["sieve"]["compression_pct"].as_f64().unwrap() >= 75.0,
+            "expected >=75% sieve compression: {b}"
+        );
+        assert_eq!(b["sieve"]["signal_preserved"], true);
+
+        let rc = cmd_doctor_ex(true, true);
+        assert_eq!(rc, 0);
+
+        // Dynamic MCP tool count reflected in Pi MCP config description (never stale 37)
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("mcp.json");
+        merge_pi_mcp(&cfg, "/usr/local/bin/ap", "full");
+        let v: Value = serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
+        let desc = v["mcpServers"]["agent-primitives"]["description"]
+            .as_str()
+            .unwrap();
+        let expected_tag = format!("({} annotated tools", active_mcp_tool_count());
+        assert!(
+            desc.contains(&expected_tag),
+            "expected dynamic tool count `{expected_tag}` in: {desc}"
+        );
+    }
+
+    #[test]
+    fn c85_p1_doctor_bench_temp_dir_uses_atomic_unique_creation_and_safe_drop() {
+        let d1 = DoctorBenchTempDir::new().unwrap();
+        let d2 = DoctorBenchTempDir::new().unwrap();
+        assert_ne!(d1.path(), d2.path());
+        assert!(d1.created_by_us);
+        assert!(d1.path().is_dir());
+        let p1 = d1.path().to_path_buf();
+        drop(d1);
+        assert!(!p1.exists(), "DoctorBenchTempDir must clean up its own dir");
+
+        // Pre-existing directory must NOT be deleted when `created_by_us == false`
+        let outsider = tempfile::tempdir().unwrap();
+        let sentinel = outsider.path().join("keep.txt");
+        fs::write(&sentinel, "keep").unwrap();
+        let borrowed = DoctorBenchTempDir {
+            path: outsider.path().to_path_buf(),
+            created_by_us: false,
+        };
+        drop(borrowed);
+        assert!(sentinel.is_file(), "borrowed dir must never be removed");
     }
 }

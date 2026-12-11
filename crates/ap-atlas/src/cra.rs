@@ -13,7 +13,9 @@
 //!    notification template with severity assessment, preliminary impact analysis, interim
 //!    mitigations, patch-plan placeholders, and SOC 2 / EU CRA / CNSA 2.0 / MCP / Agent-Exploit
 //!    compliance cross-mapping.
-//! 4. `MANIFEST.sha256`: Deterministic SHA-256 verification manifest covering every generated file.
+//! 4. `audit.chain.jsonl`: Pure-Rust BLAKE3 hash-chained tamper-evident audit log chaining every
+//!    generated CRA evidence artifact and the compliance summary attestation digest.
+//! 5. `MANIFEST.sha256`: Deterministic SHA-256 verification manifest covering every generated file.
 
 use crate::cbom::{self, CbomSummary, CBOM_SCHEMA_URI, CBOM_SPEC_VERSION};
 use crate::compliance::{
@@ -27,7 +29,8 @@ use crate::security_rules::{RuleMetadata, SeverityLevel};
 use crate::surface::SurfaceMap;
 use crate::SKIP_DIRS;
 use ignore::WalkBuilder;
-use serde::Serialize;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -36,17 +39,21 @@ use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 pub const CRA_PACK_SCHEMA_VERSION: u32 = 1;
 pub const CRA_REGULATION_LABEL: &str = "EU Cyber Resilience Act — Regulation (EU) 2024/2847";
 pub const BSI_TR_03183_2_PROFILE: &str = "BSI TR-03183-2 v2.0.0";
 
+pub const FILE_AUDIT_CHAIN_JSONL: &str = "audit.chain.jsonl";
 pub const FILE_BOM_CYCLONEDX: &str = "bom-cyclonedx-1.6.json";
 pub const FILE_ENISA_24H_JSON: &str = "enisa-article14-24h-early-warning.json";
 pub const FILE_ENISA_24H_MD: &str = "enisa-article14-24h-early-warning.md";
 pub const FILE_ENISA_72H_JSON: &str = "enisa-article14-72h-notification.json";
 pub const FILE_ENISA_72H_MD: &str = "enisa-article14-72h-notification.md";
 pub const FILE_MANIFEST_SHA256: &str = "MANIFEST.sha256";
+pub const AUDIT_CHAIN_GENESIS_HASH: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
 
 const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_MANIFEST_FILES: usize = 256;
@@ -2516,6 +2523,258 @@ fn render_enisa_72h_md(
 }
 
 // ---------------------------------------------------------------------------
+// Pure-Rust BLAKE3 hash-chained tamper-evident audit log (`audit.chain.jsonl`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CraAuditChainEntry {
+    pub seq: u64,
+    pub ts_utc: String,
+    pub event: String,
+    pub target: String,
+    pub grade: String,
+    pub digest_sha256: String,
+    pub prev_hash: String,
+    pub entry_hash: String,
+}
+
+#[derive(Serialize)]
+struct CanonicalCraAuditPayload<'a> {
+    seq: u64,
+    ts_utc: &'a str,
+    event: &'a str,
+    target: &'a str,
+    grade: &'a str,
+    digest_sha256: &'a str,
+    prev_hash: &'a str,
+}
+
+fn compute_cra_audit_entry_hash(
+    seq: u64,
+    ts_utc: &str,
+    event: &str,
+    target: &str,
+    grade: &str,
+    digest_sha256: &str,
+    prev_hash: &str,
+) -> String {
+    let payload = serde_json::to_vec(&CanonicalCraAuditPayload {
+        seq,
+        ts_utc,
+        event,
+        target,
+        grade,
+        digest_sha256,
+        prev_hash,
+    })
+    .expect("canonical CRA audit payload serializes");
+    blake3::hash(&payload).to_hex().to_string()
+}
+
+fn cra_audit_grade(risk: &CraRiskSummary, cbom_summary: &CbomSummary) -> &'static str {
+    let pqc_rank = match cbom_summary
+        .readiness_grade
+        .trim()
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "F" => 4,
+        "D" | "D+" | "D-" => 3,
+        "C" | "C+" | "C-" => 2,
+        "B" | "B+" | "B-" => 1,
+        _ => 0,
+    };
+    let sast_rank =
+        if risk.critical_count > 0 || risk.high_count > 0 || cbom_summary.broken_crypto > 0 {
+            3
+        } else if !risk.all_findings.is_empty() {
+            1
+        } else {
+            0
+        };
+    match pqc_rank.max(sast_rank) {
+        4 => "F",
+        3 => "D",
+        2 => "C",
+        1 => "B",
+        _ => "A",
+    }
+}
+
+fn is_cra_bidi_or_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{FEFF}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
+fn sanitize_cra_audit_target(raw: &str) -> String {
+    static EMAIL_RE: OnceLock<Regex> = OnceLock::new();
+    static SECRET_RE: OnceLock<Regex> = OnceLock::new();
+    let email_re = EMAIL_RE.get_or_init(|| {
+        Regex::new(r"(?i)\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,24}\b").unwrap()
+    });
+    let secret_re = SECRET_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}|[a-z][a-z0-9+.-]{1,15}://[^\s:/@]+:[^\s/@]+@|\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{12,}|ya29\.[A-Za-z0-9._-]{16,}|rt_[A-Za-z0-9._-]{16,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{16,})|-----BEGIN[^-]{0,40}PRIVATE KEY-----|\b(?:id_token|refresh_token|access_token|client_secret|api_key|secret_key|private_key|password|passwd|token|secret)\s*[:=]\s*[^\s,;]+)",
+        )
+        .unwrap()
+    });
+    let stripped: String = strip_controls(raw)
+        .chars()
+        .filter(|c| !is_cra_bidi_or_invisible(*c))
+        .collect();
+    let no_secret = secret_re.replace_all(&stripped, "[REDACTED_SECRET]");
+    let no_email = if no_secret.starts_with("pkg:") {
+        no_secret.into_owned()
+    } else {
+        email_re
+            .replace_all(&no_secret, "[REDACTED_EMAIL]")
+            .trim()
+            .to_string()
+    };
+    let b = no_email.as_bytes();
+    let has_win_drive = b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b.len() == 2 || matches!(b[2], b'/' | b'\\'));
+    let needs_basename = has_win_drive
+        || no_email.starts_with('/')
+        || no_email.starts_with('\\')
+        || no_email.starts_with("~/")
+        || no_email.starts_with("~\\")
+        || no_email.contains('\\')
+        || no_email.split('/').any(|seg| seg == "..");
+    if needs_basename {
+        no_email
+            .trim_start_matches("\\\\?\\")
+            .trim_start_matches("//?/")
+            .split(['/', '\\'])
+            .rev()
+            .find(|seg| {
+                let s = seg.trim();
+                !s.is_empty()
+                    && s != "."
+                    && s != ".."
+                    && !(s.len() == 2
+                        && s.as_bytes()[0].is_ascii_alphabetic()
+                        && s.as_bytes()[1] == b':')
+            })
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "workspace".to_string())
+    } else if no_email.is_empty() {
+        "workspace".to_string()
+    } else {
+        no_email
+    }
+}
+
+fn build_cra_audit_chain_bytes(
+    artifact_files: &[CraPackFile],
+    ts_utc: &str,
+    repo_label: &str,
+    grade: &str,
+    attestation_sha256: &str,
+) -> Result<Vec<u8>, String> {
+    build_cra_audit_chain_bytes_from_seq(
+        artifact_files,
+        ts_utc,
+        repo_label,
+        grade,
+        attestation_sha256,
+        0,
+    )
+}
+
+fn build_cra_audit_chain_bytes_from_seq(
+    artifact_files: &[CraPackFile],
+    ts_utc: &str,
+    repo_label: &str,
+    grade: &str,
+    attestation_sha256: &str,
+    initial_seq: u64,
+) -> Result<Vec<u8>, String> {
+    let clean_ts = strip_controls(ts_utc);
+    let ts_str = if clean_ts.is_empty() {
+        "1970-01-01T00:00:00Z"
+    } else {
+        clean_ts.as_str()
+    };
+    let safe_repo_target = sanitize_cra_audit_target(repo_label);
+    let mut prev_hash = AUDIT_CHAIN_GENESIS_HASH.to_string();
+    let mut seq = initial_seq;
+    let mut out = String::with_capacity((artifact_files.len() + 1) * 256);
+
+    for art in artifact_files {
+        seq = seq
+            .checked_add(1)
+            .ok_or_else(|| "EU CRA audit chain sequence overflow".to_string())?;
+        let target = sanitize_cra_audit_target(art.filename);
+        let digest = art.sha256.to_ascii_lowercase();
+        let entry_hash = compute_cra_audit_entry_hash(
+            seq,
+            ts_str,
+            "cra_pack_artifact",
+            &target,
+            grade,
+            &digest,
+            &prev_hash,
+        );
+        let entry = CraAuditChainEntry {
+            seq,
+            ts_utc: ts_str.to_string(),
+            event: "cra_pack_artifact".to_string(),
+            target,
+            grade: grade.to_string(),
+            digest_sha256: digest,
+            prev_hash,
+            entry_hash: entry_hash.clone(),
+        };
+        let line = serde_json::to_string(&entry)
+            .map_err(|e| format!("EU CRA audit chain encode error: {e}"))?;
+        out.push_str(&line);
+        out.push('\n');
+        prev_hash = entry_hash;
+    }
+
+    seq = seq
+        .checked_add(1)
+        .ok_or_else(|| "EU CRA audit chain sequence overflow".to_string())?;
+    let summary_digest = attestation_sha256.to_ascii_lowercase();
+    let summary_hash = compute_cra_audit_entry_hash(
+        seq,
+        ts_str,
+        "cra_compliance_summary",
+        &safe_repo_target,
+        grade,
+        &summary_digest,
+        &prev_hash,
+    );
+    let summary_entry = CraAuditChainEntry {
+        seq,
+        ts_utc: ts_str.to_string(),
+        event: "cra_compliance_summary".to_string(),
+        target: safe_repo_target,
+        grade: grade.to_string(),
+        digest_sha256: summary_digest,
+        prev_hash,
+        entry_hash: summary_hash,
+    };
+    let summary_line = serde_json::to_string(&summary_entry)
+        .map_err(|e| format!("EU CRA audit chain summary encode error: {e}"))?;
+    out.push_str(&summary_line);
+    out.push('\n');
+
+    Ok(out.into_bytes())
+}
+
+// ---------------------------------------------------------------------------
 // Bundle assembly & hardened deterministic disk writer
 // ---------------------------------------------------------------------------
 
@@ -2652,6 +2911,22 @@ pub fn build_cra_pack(
     })
     .collect();
 
+    files.sort_by_key(|f| f.filename);
+
+    let audit_grade = cra_audit_grade(&risk, &comp.cbom_summary);
+    let audit_chain_bytes = build_cra_audit_chain_bytes(
+        &files,
+        &generated_at_utc,
+        &repo_label,
+        audit_grade,
+        &comp.attestation_sha256,
+    )?;
+    let audit_chain_sha256 = sha256_hex(&audit_chain_bytes);
+    files.push(CraPackFile {
+        filename: FILE_AUDIT_CHAIN_JSONL,
+        bytes: audit_chain_bytes,
+        sha256: audit_chain_sha256,
+    });
     files.sort_by_key(|f| f.filename);
 
     let mut manifest_lines = Vec::with_capacity(files.len());
@@ -2870,7 +3145,7 @@ fn write_cra_file_atomic(
     Ok(())
 }
 
-/// Write all 6 deterministic EU CRA pack artifacts into `target_dir` (auto-creating the
+/// Write all 7 deterministic EU CRA pack artifacts into `target_dir` (auto-creating the
 /// directory, refusing `..` traversal, symlinks, and non-directory collisions, and writing
 /// every file via atomic temp+rename with `MANIFEST.sha256` committed last).
 pub fn write_cra_pack(target_dir: &str, bundle: &CraPackBundle) -> Result<(), String> {
@@ -3116,10 +3391,14 @@ checksum = "5b0276cf7f2c73365f7157c8123c21cd9a50fbbd844757af28ca1f5925fc2a00"
         let out_dir = tmp.path().join("cra-evidence-out");
         write_cra_pack(&out_dir.to_string_lossy(), &bundle).unwrap();
 
-        // Verify all 6 deterministic files exist & MANIFEST.sha256 matches every single byte
+        // Verify all 7 deterministic files exist & MANIFEST.sha256 matches every single byte
         let manifest_text = fs::read_to_string(out_dir.join(FILE_MANIFEST_SHA256)).unwrap();
         let manifest_lines: Vec<&str> = manifest_text.lines().collect();
-        assert_eq!(manifest_lines.len(), 5, "{manifest_text}");
+        assert_eq!(manifest_lines.len(), 6, "{manifest_text}");
+        assert!(
+            manifest_text.contains(FILE_AUDIT_CHAIN_JSONL),
+            "MANIFEST.sha256 must cover audit.chain.jsonl: {manifest_text}"
+        );
         for line in manifest_lines {
             let (expected_hex, fname) = line.split_once("  ").unwrap();
             let raw = fs::read(out_dir.join(fname)).unwrap();
@@ -3229,7 +3508,11 @@ checksum = "5b0276cf7f2c73365f7157c8123c21cd9a50fbbd844757af28ca1f5925fc2a00"
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
             .collect();
-        assert_eq!(entries.len(), 6, "unexpected files: {entries:?}");
+        assert_eq!(entries.len(), 7, "unexpected files: {entries:?}");
+        assert!(
+            entries.contains(&FILE_AUDIT_CHAIN_JSONL.to_string()),
+            "missing audit.chain.jsonl in {entries:?}"
+        );
         assert!(
             entries.iter().all(|n| !n.starts_with(".ap-cra-tmp-")),
             "leftover temp file in {entries:?}"
@@ -3332,5 +3615,164 @@ checksum = "5b0276cf7f2c73365f7157c8123c21cd9a50fbbd844757af28ca1f5925fc2a00"
             .unwrap();
         let w72: Value = serde_json::from_slice(&w72_file.bytes).unwrap();
         assert_eq!(w72["statutory_deadline_72h_utc"], "2027-01-03T23:59:59Z");
+    }
+
+    #[test]
+    fn cra_pack_audit_chain_blake3_schema_zero_pii_and_tamper_sensitivity() {
+        // 1. Verify cross-crate canonical BLAKE3 vector parity with `ap-guard::audit_chain`
+        let sample_sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let vec_hash = compute_cra_audit_entry_hash(
+            1,
+            "2026-12-08T10:00:00Z",
+            "cra_pack_artifact",
+            "bom-cyclonedx-1.6.json",
+            "A",
+            sample_sha,
+            AUDIT_CHAIN_GENESIS_HASH,
+        );
+        let canonical_json = format!(
+            r#"{{"seq":1,"ts_utc":"2026-12-08T10:00:00Z","event":"cra_pack_artifact","target":"bom-cyclonedx-1.6.json","grade":"A","digest_sha256":"{sample_sha}","prev_hash":"{AUDIT_CHAIN_GENESIS_HASH}"}}"#
+        );
+        assert_eq!(
+            vec_hash,
+            blake3::hash(canonical_json.as_bytes()).to_hex().to_string()
+        );
+
+        // 2. Build full CRA pack with adversarial PII in repo_label & verify 7 files + chain integrity
+        let tmp = TempDirGuard::new("cra_blake3_chain");
+        fs::write(
+            tmp.path().join("Cargo.toml"),
+            "[package]\nname = \"chain-svc\"\nversion = \"1.0.0\"\nlicense = \"MIT\"\n",
+        )
+        .unwrap();
+
+        let map_clean = sample_surface_map(&tmp.path().to_string_lossy());
+        let pii_repo_label = ["C:", "Users", "alice_demo", "secret_client", "chain-svc"].join("\\");
+        let opts = CraPackOptions {
+            org: Some("Demo GmbH".to_string()),
+            repo_label: Some(pii_repo_label),
+            timestamp_override: Some("2026-12-08T10:00:00Z".to_string()),
+        };
+
+        let bundle_clean = build_cra_pack(&map_clean, &[], tmp.path(), &opts).unwrap();
+        let out_dir = tmp.path().join("pack-7");
+        write_cra_pack(&out_dir.to_string_lossy(), &bundle_clean).unwrap();
+
+        let disk_files: Vec<String> = fs::read_dir(&out_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(disk_files.len(), 7, "{disk_files:?}");
+
+        let chain_raw = fs::read_to_string(out_dir.join(FILE_AUDIT_CHAIN_JSONL)).unwrap();
+        assert!(!chain_raw.contains("alice_demo"), "{chain_raw}");
+        assert!(!chain_raw.contains("secret_client"), "{chain_raw}");
+
+        let chain_entries: Vec<CraAuditChainEntry> = chain_raw
+            .lines()
+            .map(|ln| serde_json::from_str::<CraAuditChainEntry>(ln).unwrap())
+            .collect();
+        assert_eq!(chain_entries.len(), 6);
+
+        let mut expected_prev = AUDIT_CHAIN_GENESIS_HASH.to_string();
+        for (idx, entry) in chain_entries.iter().enumerate() {
+            assert_eq!(entry.seq, (idx as u64) + 1);
+            assert_eq!(entry.ts_utc, "2026-12-08T10:00:00Z");
+            assert_eq!(entry.grade, "A");
+            assert_eq!(entry.prev_hash, expected_prev);
+            let recomputed = compute_cra_audit_entry_hash(
+                entry.seq,
+                &entry.ts_utc,
+                &entry.event,
+                &entry.target,
+                &entry.grade,
+                &entry.digest_sha256,
+                &entry.prev_hash,
+            );
+            assert_eq!(entry.entry_hash, recomputed);
+            if idx < 5 {
+                assert_eq!(entry.event, "cra_pack_artifact");
+                let art_bytes = fs::read(out_dir.join(&entry.target)).unwrap();
+                assert_eq!(entry.digest_sha256, sha256_hex(&art_bytes));
+            } else {
+                assert_eq!(entry.event, "cra_compliance_summary");
+                assert_eq!(entry.target, "chain-svc");
+            }
+            expected_prev = entry.entry_hash.clone();
+        }
+
+        // 3. Tamper sensitivity: adding a critical finding changes grade, artifact hashes, chain head, and MANIFEST.sha256
+        let mut map_dirty = map_clean.clone();
+        map_dirty.security_findings.push(SecurityFinding {
+            rule_id: "AP-AGENT-EXPLOIT-001".to_string(),
+            language: "sh".to_string(),
+            severity: "critical".to_string(),
+            cwe: "CWE-693".to_string(),
+            title: "Sandbox bypass".to_string(),
+            file: "run.sh".to_string(),
+            line: 2,
+            snippet: "RAW_SECRET_SNIPPET_NEVER_STORED".to_string(),
+            message: "Bypass flag".to_string(),
+            remediation: "Remove bypass".to_string(),
+            pack: None,
+        });
+        let bundle_dirty = build_cra_pack(&map_dirty, &[], tmp.path(), &opts).unwrap();
+        let dirty_chain_file = bundle_dirty
+            .files
+            .iter()
+            .find(|f| f.filename == FILE_AUDIT_CHAIN_JSONL)
+            .unwrap();
+        let dirty_entries: Vec<CraAuditChainEntry> = std::str::from_utf8(&dirty_chain_file.bytes)
+            .unwrap()
+            .lines()
+            .map(|ln| serde_json::from_str::<CraAuditChainEntry>(ln).unwrap())
+            .collect();
+        assert_eq!(dirty_entries.last().unwrap().grade, "D");
+        assert_ne!(
+            dirty_entries.last().unwrap().entry_hash,
+            chain_entries.last().unwrap().entry_hash,
+            "head BLAKE3 hash must change when findings or artifacts change"
+        );
+        assert_ne!(
+            bundle_dirty.manifest_sha256_text,
+            bundle_clean.manifest_sha256_text
+        );
+    }
+
+    #[test]
+    fn c85_p1_cra_audit_chain_checked_add_prevents_seq_overflow_and_strips_creds() {
+        let one_art = [CraPackFile {
+            filename: "bom-cyclonedx-1.6.json",
+            bytes: b"{}".to_vec(),
+            sha256: "11".repeat(32),
+        }];
+        let err_art = build_cra_audit_chain_bytes_from_seq(
+            &one_art,
+            "2026-12-10T00:00:00Z",
+            "repo",
+            "A",
+            &"22".repeat(32),
+            u64::MAX,
+        )
+        .unwrap_err();
+        assert!(err_art.contains("overflow"), "{err_art}");
+
+        let err_sum = build_cra_audit_chain_bytes_from_seq(
+            &one_art,
+            "2026-12-10T00:00:00Z",
+            "repo",
+            "A",
+            &"22".repeat(32),
+            u64::MAX - 1,
+        )
+        .unwrap_err();
+        assert!(err_sum.contains("overflow"), "{err_sum}");
+
+        let dirty_label =
+            "https://user:SuperSecretPass99@git.corp.invalid/repo?token=secret999\u{202E}";
+        let clean = sanitize_cra_audit_target(dirty_label);
+        assert!(!clean.contains("SuperSecretPass99"), "{clean}");
+        assert!(!clean.contains("secret999"), "{clean}");
+        assert!(!clean.contains('\u{202E}'), "{clean}");
     }
 }
