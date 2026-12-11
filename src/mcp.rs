@@ -78,38 +78,40 @@ pub(crate) fn mcp_tools_schema() -> Value {
         },
         {
             "name": "ap_search",
-            "description": "Fast .gitignore-aware regex & Tree-sitter AST search (`ast`: `kind:call`, `fetch($URL, $$$)`) across code, minified bundles, SourceMaps, .asar/.zip, docs & binary strings.",
+            "description": "Fast .gitignore-aware regex & Tree-sitter AST search (`ast`) across code, bundles, SourceMaps, .asar/.zip, docs & binary strings; `mode:'related'` = imports/importers/tests/co-change.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "pattern": { "type": "string", "description": "Regex or literal pattern" },
-                    "ast": { "type": "string", "description": "AST query (`kind:call` or metavars like `fetch($URL, $$$)`)" },
-                    "patterns": { "type": "array", "description": "Extra regex patterns in same walk", "items": { "type": "string" } },
+                    "ast": { "type": "string", "description": "AST query (`kind:call`, `fetch($URL, $$$)`)" },
+                    "mode": { "type": "string", "description": "'search' (default) or 'related'" },
+                    "queries": { "type": "array", "description": "Batch <=8: mode=search|regex|glob|fuzzy|ast|related", "items": { "type": "object", "properties": { "mode": { "type": "string" }, "pattern": { "type": "string" }, "glob": { "type": "string" }, "path": { "type": "string" }, "ext": { "type": "string" }, "ast": { "type": "string" }, "max_hits": { "type": "integer" } } } },
+                    "patterns": { "type": "array", "description": "Extra patterns, same walk", "items": { "type": "string" } },
                     "path": { "type": "string", "description": "Target path (default: '.')" },
-                    "paths": { "type": "array", "description": "Additional paths in same walk", "items": { "type": "string" } },
+                    "paths": { "type": "array", "description": "Extra paths", "items": { "type": "string" } },
                     "ext": { "type": "string", "description": "Comma-separated extensions" },
-                    "pretty": { "type": "boolean", "description": "Format minified bundle hits" },
+                    "pretty": { "type": "boolean", "description": "Format minified hits" },
                     "multiline": { "type": "boolean", "description": "Cross-line regex" },
-                    "block": { "type": "boolean", "description": "Return enclosing AST fn/class block" },
+                    "block": { "type": "boolean", "description": "Enclosing AST block" },
                     "context": { "type": "integer", "description": "Lines before & after hit (-C)" },
                     "before_context": { "type": "integer", "description": "Lines before hit (-B)" },
                     "after_context": { "type": "integer", "description": "Lines after hit (-A)" },
                     "invert_match": { "type": "boolean", "description": "Non-matching lines (-v)" },
-                    "files_only": { "type": "boolean", "description": "Unique file paths only (-l)" },
+                    "files_only": { "type": "boolean", "description": "File paths only (-l)" },
                     "count": { "type": "boolean", "description": "Per-file hit counts (-c)" },
-                    "only_matching": { "type": "boolean", "description": "Matched substrings only (-o)" },
-                    "unique": { "type": "boolean", "description": "Deduplicate & frequency-rank hits" },
+                    "only_matching": { "type": "boolean", "description": "Matched text only (-o)" },
+                    "unique": { "type": "boolean", "description": "Dedupe + rank hits" },
                     "fixed_strings": { "type": "boolean", "description": "Literal string mode (-F)" },
                     "ignore_case": { "type": "boolean", "description": "Case-insensitive (-i)" },
                     "include": { "type": "array", "description": "Include globs", "items": { "type": "string" } },
-                    "code_only": { "type": "boolean", "description": "Code files only, skip comments/strings" },
-                    "no_tests": { "type": "boolean", "description": "Skip test paths & test blocks" },
+                    "code_only": { "type": "boolean", "description": "Code only (skip comments/strings)" },
+                    "no_tests": { "type": "boolean", "description": "Skip tests" },
                     "exclude": { "type": "array", "description": "Exclude path filters", "items": { "type": "string" } },
-                    "around": { "type": "integer", "description": "Minified slice context chars (default: 160)" },
+                    "around": { "type": "integer", "description": "Minified slice chars" },
                     "max_hits": { "type": "integer", "description": "Max total hits (default: 50)" },
-                    "per_pattern": { "type": "integer", "description": "Max hits per pattern (0=auto)" },
+                    "per_pattern": { "type": "integer", "description": "Hits/pattern (0=auto)" },
                     "width": { "type": "integer", "description": "Max snippet chars (UTF-8 safe)" },
-                    "json": { "type": "boolean", "description": "Emit structured JSON in structuredContent" }
+                    "json": { "type": "boolean", "description": "Structured JSON output" }
                 }
             }
         },
@@ -1074,17 +1076,7 @@ fn mcp_tools_for_profile(profile: McpProfile) -> Value {
             Value::Array(picked)
         }
         McpProfile::Core => {
-            const CORE_NAMES: &[&str] = &[
-                "ap_orient",
-                "ap_read",
-                "ap_search",
-                "ap_edit",
-                "ap_verify",
-                "ap_smoke",
-                "ap_exec",
-                "ap_sieve",
-                "ap_run_batch",
-            ];
+            const CORE_NAMES: &[&str] = CORE_PROFILE_NAMES;
             let mut picked: Vec<Value> = all
                 .as_array()
                 .map(|arr| {
@@ -1466,6 +1458,22 @@ fn compact_input_schema_props(val: &mut Value) {
     }
 }
 
+const CORE_PROFILE_NAMES: &[&str] = &[
+    "ap_orient",
+    "ap_read",
+    "ap_search",
+    "ap_edit",
+    "ap_verify",
+    "ap_smoke",
+    "ap_exec",
+    "ap_sieve",
+    "ap_run_batch",
+];
+
+fn is_core_profile_tool(name: &str) -> bool {
+    CORE_PROFILE_NAMES.contains(&name)
+}
+
 fn annotate_mcp_tools(mut tools: Value) -> Value {
     if let Value::Array(ref mut arr) = tools {
         for item in arr.iter_mut() {
@@ -1492,6 +1500,9 @@ fn annotate_mcp_tools(mut tools: Value) -> Value {
                     compact_input_schema_props(input_schema);
                 }
                 obj.insert("outputSchema".to_string(), tool_output_schema_for(&name));
+                if is_core_profile_tool(&name) {
+                    obj.insert("_meta".to_string(), json!({ "anthropic/alwaysLoad": true }));
+                }
             }
         }
     }
@@ -1559,6 +1570,16 @@ fn run_self_captured_in(
 }
 
 fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
+    let res = dispatch_tool_call_inner(name, args);
+    if matches!(name, "ap_rename" | "ap_rewrite") {
+        // Rename/rewrite touch an unknown file set: purge the whole root synchronously.
+        let root = args.get("path").and_then(Value::as_str).unwrap_or(".");
+        crate::workspace_cache::invalidate_root(std::path::Path::new(root));
+    }
+    res
+}
+
+fn dispatch_tool_call_inner(name: &str, args: &Value) -> (bool, String) {
     let tool_t0 = std::time::Instant::now();
     let record_sub = |kind: &str, raw: u64, out: u64, wh: u32, g: u32, note: &str| {
         crate::stats::record_event_ex(
@@ -1575,6 +1596,9 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
     };
     match name {
         "ap_read" => {
+            if let Some(fast) = crate::read::try_fast_read_mcp(args) {
+                return fast;
+            }
             let mut all_targets: Vec<String> = Vec::new();
             if let Some(t) = args
                 .get("target")
@@ -1894,6 +1918,19 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
             run_self_captured(&cli, None)
         }
         "ap_search" => {
+            if crate::search::mcp_in_process_eligible(args) {
+                let (ok, mut out) = crate::search::run_search_mcp_in_process(args);
+                let budget = mcp_inline_budget();
+                if out.len() > budget {
+                    let mut k = budget;
+                    while k > 0 && !out.is_char_boundary(k) {
+                        k -= 1;
+                    }
+                    out.truncate(k);
+                }
+                record_sub("search", 0, out.len() as u64, 0, 1, "mcp-search-inproc");
+                return (ok, out);
+            }
             let ast_expr = args
                 .get("ast")
                 .and_then(Value::as_str)
@@ -2321,6 +2358,7 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
                 cli.push("--test".to_string());
             }
             let (ok, mut out) = run_self_captured(&cli, Some(&spec));
+            crate::workspace_cache::invalidate_paths(std::path::Path::new(cwd), &touched_for_undo);
             if ok {
                 record_sub("edit", 0, 0, 0, n_ops, "mcp-edit");
                 if let Some(ref snap) = undo_snap {
