@@ -5,9 +5,7 @@ use clap::Parser;
 use regex::Regex;
 use serde_json::json;
 use std::fs::{self, File};
-#[cfg(windows)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
