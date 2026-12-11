@@ -1,6 +1,6 @@
 ---
 name: guard
-description: Run 1-call fused 6-gate deep verification (`verify --deep`: OWASP `sec`, contracts, anti-slop, non-vacuous tests, API fuzz, UI & AST mutation), `rule`, `stop-gate`, and `shield`.
+description: "Run 1-call fused 6-gate deep verification (`verify --deep`: OWASP `sec`, contracts, anti-slop, non-vacuous tests, API fuzz, UI & AST mutation), `rule`, `stop-gate`, and `shield`."
 ---
 
 # Guard — 6-in-1 Deep Verification Gate, OWASP Scanner & Anti-Slop Shield

@@ -377,9 +377,10 @@ fn test_guard_shield_loop_breaker_and_dual_hooks() {
     let agy_blk = run_ap(
         tmp.path(),
         &["guard", "shield"],
-        Some(
-            r#"{"hookEventName":"PreToolUse","toolCall":{"command":"echo sk-proj-1234567890abcdefghijklmnop"}}"#,
-        ),
+        Some(concat!(
+            r#"{"hookEventName":"PreToolUse","toolCall":{"command":"echo sk-"#,
+            r#"proj-1234567890abcdefghijklmnop"}}"#,
+        )),
         &[("GUARD_HOME", &guard_home)],
     );
     assert_eq!(agy_blk.status.code(), Some(0));
@@ -1632,7 +1633,10 @@ fn test_sql_query_engine_ast_office_search_and_spa_render() {
     fs::create_dir_all(root.join("src")).unwrap();
     fs::write(
         root.join("src/billing.ts"),
-        "export class BillingEngine {\n  settleAccount(code: string): boolean {\n    const token = 'VIP_OMEGA_99';\n    return code === token;\n  }\n}\n",
+        concat!(
+            "export class BillingEngine {\n  settleAccount(code: string): boolean {\n    const token",
+            " = 'VIP_OMEGA_99';\n    return code === token;\n  }\n}\n",
+        ),
     )
     .unwrap();
     let docx_p = root.join("spec.docx");
@@ -3345,7 +3349,7 @@ fn test_multi_agent_claims_dedup_pack_ws_and_pi_codemode_wiring() {
     fs::write(pack_dir.join("evidence/run.log"), b"tampered!\n").unwrap();
     fs::write(
         pack_dir.join("leak.txt"),
-        "token=ghp_1234567890abcdef1234567890abcdef1234\n",
+        concat!("token=ghp_", "1234567890abcdef1234567890abcdef1234\n"),
     )
     .unwrap();
     let pk_bad = run_ap(
