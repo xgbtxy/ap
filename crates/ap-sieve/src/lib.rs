@@ -1687,6 +1687,47 @@ fn try_summarize_diff(clean: &str) -> Option<String> {
     Some(out.join("\n"))
 }
 
+// Only inspect the first source span. Numbered rows contain user source code,
+// while the unnumbered caret row carries the compiler's type comparison.
+fn rust_type_comparison(context: &[&str]) -> Option<String> {
+    if !context.first()?.trim_start().starts_with("--> ") {
+        return None;
+    }
+    for raw in context.iter().skip(1).take(8) {
+        let (gutter, body) = raw.split_once('|')?;
+        if !gutter.trim().is_empty() {
+            if gutter.trim().bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            return None;
+        }
+        let label = body.trim_start_matches([' ', '\t', '-', '^']);
+        if !body[..body.len() - label.len()].contains('^') {
+            continue;
+        }
+        if let Some((expected, found)) = label
+            .trim_end()
+            .strip_prefix("expected ")
+            .and_then(|types| types.split_once(", found "))
+        {
+            // A long generic type on one side should not hide the other.
+            let short = |ty: &str| {
+                let mut text = trunc_chars(ty, 50);
+                if text.len() < ty.len() {
+                    text.push('…');
+                }
+                text
+            };
+            return Some(format!(
+                "expected {}, found {}",
+                short(expected),
+                short(found)
+            ));
+        }
+    }
+    None
+}
+
 fn try_summarize_compiler(clean: &str) -> Option<String> {
     static COMP_RES: OnceLock<(Regex, Regex, Regex, Regex, Regex, Regex)> = OnceLock::new();
     let (rust_diag, rust_loc, tsc_diag, generic_diag, go_diag, go_msg_kw) =
@@ -1749,11 +1790,17 @@ fn try_summarize_compiler(clean: &str) -> Option<String> {
             } else {
                 format!("{sev}[{code}]")
             };
-            let entry = if loc.is_empty() {
+            let mut entry = if loc.is_empty() {
                 format!("{tag}: {}", trunc_chars(msg, 120))
             } else {
                 format!("{loc} | {tag}: {}", trunc_chars(msg, 110))
             };
+            if code == "E0308" && !loc.is_empty() {
+                if let Some(types) = rust_type_comparison(&lines[i + 1..]) {
+                    entry.push_str(" | ");
+                    entry.push_str(&types);
+                }
+            }
             let dedup_key = format!("{tag}::{}::{}", loc, trunc_chars(msg, 60));
             if sev == "error" {
                 err_count += 1;
@@ -4836,6 +4883,29 @@ mod tests {
             try_summarize_test_output(unrelated).is_none(),
             "ordinary prose must not be classified as .NET test output"
         );
+    }
+
+    #[test]
+    fn rust_mismatch_details_stop_at_diagnostic_boundaries() {
+        let log = concat!(
+            "error[E0308]: mismatched types\n --> src/a.rs:1:2\n",
+            "  |\n1 |     call(value);\n  |     ---- ^^^^^ expected `bool`, found `u32`\n",
+            "note: defined here\n  |     ^^^ expected other, found stray\n",
+            "error[E0308]: mismatched types\n --> src/b.rs:2:3\n",
+            "2 |     // expected source, found comment\n",
+            "error[E0001]: unrelated\n --> src/c.rs:4:5\n",
+            "  |     ^^^ expected wrong, found diagnostic\n",
+        );
+        let digest = try_summarize_compiler(log).unwrap();
+        assert!(digest.contains("errors=3,"));
+        assert_eq!(digest.matches("expected `bool`, found `u32`").count(), 1);
+        assert_eq!(digest.matches("expected ").count(), 1);
+        assert!(!digest.contains("call(value)"));
+
+        let long = format!("  | ^^^ expected {}, found `bool`", "界".repeat(150));
+        let comparison = rust_type_comparison(&[" --> src/a.rs:3:1", &long]).unwrap();
+        assert!(comparison.ends_with("…, found `bool`"));
+        assert!(comparison.chars().count() <= 120);
     }
 
     #[test]
