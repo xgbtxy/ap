@@ -8682,13 +8682,16 @@ export function poll() {
         ));
     }
     noisy_cargo.push_str(
-        "error[E0308]: mismatched types\n --> src/lib.rs:19:5\n  |\n19|     return \"bad\";\n",
+        "error[E0308]: mismatched types\n --> src/lib.rs:19:5\n  |\n19|     return \"bad\";\n  |            ^^^^^ expected `u32`, found `&str`\n",
     );
     assert!(noisy_cargo.len() > 1400);
     let sieve_out = run_ap(root, &["sieve", "pipe", "--json"], Some(&noisy_cargo), &[]);
     assert!(sieve_out.status.success());
     let sieve_v: Value = serde_json::from_slice(&sieve_out.stdout).unwrap();
     assert_eq!(sieve_v["mode"], "compiler", "{sieve_v}");
+    let digest = sieve_v["rendered"].as_str().unwrap();
+    assert_eq!(digest.matches("expected `u32`, found `&str`").count(), 1);
+    assert!(!digest.contains("return \"bad\""));
     assert!(
         sieve_v["rendered"]
             .as_str()
