@@ -1,0 +1,32 @@
+name: Windows feedback / Windows 使用反馈
+description: Suggest an improvement or share a small reproduction. 提方向或给一个小例子。
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This is public. Use invented examples only. Leave out chat logs, real paths, client files, accounts and secrets.
+        这里的内容公开可见。请用虚构示例，别贴真实对话、路径、客户文件、账号或密钥。
+  - type: textarea
+    id: task
+    attributes:
+      label: What got in your way? / 哪一步最耽误事？
+      description: A suggestion is enough. An example helps us test a fix. 有想法就能提，附个小例子更方便复现。
+      placeholder: Two tests failed. The summary only showed the first. / 两个测试失败了，摘要里只能看到第一个。
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Tools and versions / 工具和版本
+      placeholder: Windows 11, PowerShell 7, Codex, ap 3.0.0-rc.1
+  - type: textarea
+    id: example
+    attributes:
+      label: Minimal example / 最小复现
+      description: A command and a few lines of synthetic input. 一条命令和几行虚构输入即可。
+      render: text
+  - type: textarea
+    id: expected
+    attributes:
+      label: How would you check the fix? / 怎样算解决了？
+      placeholder: Both failed test names should be visible. / 能同时看到两个失败用例名。

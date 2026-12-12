@@ -4,35 +4,41 @@
 
 [English](README.md) · **简体中文** · [版本下载](https://github.com/xgbtxy/ap/releases) · [参与共建](CONTRIBUTING.zh-CN.md)
 
-你让 Agent 跑了一组测试。它看到了 Rust 的报错，却漏掉同一份日志里的 Python 失败。下一轮它修完 Rust 又跑了一遍，才发现还有问题。
+在 Windows 上用 Codex、Pi 或 Antigravity 写代码，遇到过中文输出报错、测试日志太长，Agent 漏看一条失败又跑一遍吗？ap 是个本地命令行工具，帮你处理编码问题，把失败用例和出错位置从长日志里挑出来。
 
-我们在自己的测试样本里就遇到了这件事。所以 `ap` 的第一项体验是让你亲自检查一份摘要。
+我们就漏过一条。Rust 和 Python 各有一个测试失败，摘要里却只看得到 Rust。现在你可以用同一份样本检查两条报错还在不在。
 
 ## 先跑一次，无需配置 Agent
 
+[下载 Windows x64 便携预览版 3.0.0-rc.1](https://github.com/xgbtxy/ap/releases/download/windows-preview-3.0.0-rc.1/ap-x86_64-pc-windows-msvc.zip) · [校验和与源码](https://github.com/xgbtxy/ap/releases/tag/windows-preview-3.0.0-rc.1)
+
+解压到空目录，在该目录打开 PowerShell，执行下面这行。无需安装 Rust、配置 PATH 或运行 `ap init`。
+
 ```powershell
-ap demo --zh
+.\ap.exe demo --zh
 ```
 
-此页对应 **v3 开发预览**。如果 `ap --help` 里没有 `demo`，请在本分支源码根目录执行 `cargo run --locked --bin ap -- demo --zh`。稳定安装包和开发分支可能不同。下文的 `ap` 均指这个预览版。
+稳定版安装器仍可能装到没有 `demo` 的版本。下文的 `ap` 在解压目录里请写成 `.\ap.exe`。从源码体验可在仓库根目录执行 `cargo run --locked --bin ap -- demo --zh`。
 
 从同一份 [67 行合成日志](mods/tools/cargo-pytest-sieve/fixtures/before.txt) 出发，程序在本地生成两份结果。一次 Windows 实测如下。
 
 | 结果 | 输出字节 | 失败用例名 | 源码位置和断言 | 归档原文 |
 |---|---:|---:|---|---|
 | 原始日志 | 2,641 | 2 | 齐全 | 输入 |
-| 默认摘要 | 716 | 2 | 齐全 | 逐字节一致 |
+| 默认摘要 | 762 | 2 | 齐全 | 逐字节一致 |
 | 指定工具 Mod | 655 | 2 | 齐全 | 逐字节一致 |
 
 字节数包括归档提示。回放要求两处失败、源码位置和断言都能找回，还会校验默认摘要的失败计数。任何一项不符合预期，命令退出码为 1。演示结束后清理临时目录，不安装 Hook，不读取聊天记录，不调用模型。没有测量真实模型重试次数或账单。
 
 ```powershell
-ap demo --zh --html | Set-Content -Encoding utf8 report.html
-ap demo --python --zh
-ap demo --json
+cmd.exe /d /c ".\ap.exe demo --zh --html > local-report.html"
+.\ap.exe demo --python --zh
+.\ap.exe demo --json
 ```
 
 第二条额外调用 PATH 上的 Python，给子进程设置 cp1252，比较直接运行与经 `ap exec` 运行同一个中文输出脚本。系统编码保持不变。
+
+只想看看效果？直接打开压缩包里的 `report.zh-CN.html`。它记录了构建时的回放结果，在你机器上运行的结果请看 `local-report.html`。
 
 ## 用在自己的任务里
 
@@ -43,7 +49,7 @@ ap gain --observed --since-hours 24
 ```
 
 - `run` 只执行一次目标命令，并保留退出码。摘要末尾给出原文 ID，执行 `ap sieve peek ID --lines 40:70` 查看指定行。把 ID 换成实际值。
-- 已有日志可用 `Get-Content -Raw build.log | ap sieve pipe`。输入为 UTF-8 文本。管道只能看到传入的内容，无法得知上游测试退出码。
+- 已有 UTF-8 日志可用 `cmd.exe /d /c "ap sieve pipe < build.log"`，避免 Windows PowerShell 5.1 在管道中把中文转换成问号。管道只能看到传入的内容，无法得知上游测试退出码。
 - 原文会保存在本地归档中。处理私有项目时设置独立的 `SIEVE_HOME`，避免把日志放入版本控制。请勿把敏感日志用于公开复现。
 
 ## 接入你使用的 Agent
@@ -59,6 +65,14 @@ ap gain --observed --since-hours 24
 配置存在、调用发生、任务完成是三个不同的状态。要按来源统计，请由启动器给 ap 子进程设置 `AP_HARNESS` 和 `AP_MODEL_FAMILY`。没有标签的历史记录归入 `unattributed`。详情见[使用和回滚说明](docs/REPLAY.zh-CN.md)。
 
 ## 把你的失败样本变成可复用的改进
+
+你最想让 ap 先解决哪个问题？欢迎[说说你卡住的那一步](https://github.com/xgbtxy/ap/issues/new?template=windows-feedback.yml)，也欢迎直接提 PR。一个能复现问题的小测试就很有用。
+
+- **pytest 相邻报错**。[复现一行断言被打印两次](docs/REPLAY.zh-CN.md#pytest)。欢迎先提一个回归测试，再一起改摘要。
+- **中文管道**。用中文测试名给 Windows PowerShell 5.1 和 PowerShell 7 加回放测试，检查传入的原文和归档是否逐字节一致。
+- **Pester 5**。给[工具 Mod](mods/tools/) 加一组虚构的测试输出，试着滤掉重复的成功行，保留失败名称、期望值、实际值和行号。
+
+社区友链 · [LINUX DO](https://linux.do/)
 
 在仓库根目录运行以下命令。安装只会校验和复制文件。通过 `--mod` 指定后，这一次调用才会使用该过滤器。下次省略参数就恢复默认行为。
 
@@ -99,4 +113,4 @@ Get-Content -Raw mods/tools/cargo-pytest-sieve/fixtures/before.txt | ap sieve pi
 ## 隐私边界与开源协议
 
 - **100% 本地离线、零云端上传**：`ap gain`、`ap mine`、`ap scan` 与 `ap mod verify` 全程在本机离线运行，绝不上传提示词、源码、本机路径或密钥。
-- **开源协议**：[MIT](./LICENSE)
+- **开源协议**：[MIT](./LICENSE)。上面的回放和命令行工具可从本仓库构建。文档中另列的商业 Pro Rulepack 是外部可选数据包，未随预览版分发，运行演示无需购买。

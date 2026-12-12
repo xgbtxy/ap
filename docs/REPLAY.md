@@ -14,6 +14,37 @@ Preview builds can share a version number. If demo is missing, run `cargo build 
 
 To compare the preview with the copy installed by `ap init`, run `cargo run --locked --bin ap -- doctor --json` from the preview checkout. The check targets `~/.local/bin/ap` (`ap.exe` on Windows). Your shell may resolve another copy. `global_bin_demo_help_ok` reports whether `demo --help` exited successfully, or `null` if the check was unavailable. `global_bin_up_to_date` requires both a matching version and a successful help check. Look at `global_bin_hint` for recovery steps. The check never runs the replay or changes the installation. A missing or stale copy leaves the core health result unchanged.
 
+## pytest
+
+**A first PR can start with a test.** In the Windows x64 3.0.0-rc.1 preview, the second of two adjacent pytest failures can appear once as context for the first and again as its own line.
+
+Put the preview `ap.exe` in an empty folder and save the code below as `test_sums.py`. We used pytest 9.2.0 with automatic third-party plugin loading disabled. In a fresh PowerShell window, first run `$env:PYTEST_DISABLE_PLUGIN_AUTOLOAD = "1"`.
+
+```python
+import pytest
+
+@pytest.mark.parametrize("i", range(100))
+def test_count(i):
+    assert i >= 0
+
+def test_first():
+    assert 1 == 2
+
+def test_second():
+    assert 3 == 4
+```
+
+```powershell
+python -m pytest -v --color=no -p no:cacheprovider test_sums.py
+$LASTEXITCODE
+.\ap.exe sieve run -- python -m pytest -v --color=no -p no:cacheprovider test_sums.py
+$LASTEXITCODE
+```
+
+Both commands should return 1 and report 100 passes and 2 failures. In the digest's `Failure Details` section, look for the source line containing `assert 3 == 4`. We saw the same line number twice. The number varies with the environment.
+
+Start a regression test in [ap-sieve](../crates/ap-sieve/src/lib.rs). Each source line number should appear only once in the details, with both failed names and assertions preserved. Identical text on two distinct source lines should stay visible twice. Keep local logs out of the PR.
+
 ## Two local experiments
 
 - `ap demo` reads a compiled-in synthetic log and exercises the standard digest and built-in Cargo/pytest filter in separate temporary archives. It checks both failure names, source line, assertion, byte-for-byte archive contents, shorter output, two failures in the standard summary and actual selection of the filter. Choose either `--json` for structured results or `--html` for a script-free HTML page with no external resources. A simulated failing suite still produces a successful demo when all checks pass.
