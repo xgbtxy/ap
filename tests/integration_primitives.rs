@@ -569,6 +569,44 @@ fn test_probe_rust_differential_oracle() {
 }
 
 #[test]
+fn antigravity_setup_does_not_register_gemini_cli_on_auto_init() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let gemini = home.join(".gemini");
+    let settings = gemini.join("settings.json");
+    let env = [("HOME", home), ("USERPROFILE", home), ("PATH", home)];
+    let init = |agent| {
+        let out = run_ap(home, &["init", "--agent", agent], None, &env);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let detected = || {
+        let out = run_ap(home, &["doctor", "--json"], None, &env);
+        assert!(out.status.success());
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        report["detected_agents"].clone()
+    };
+
+    init("antigravity");
+    assert!(gemini.join("config/mcp_config.json").is_file());
+    assert_eq!(detected(), serde_json::json!(["antigravity"]));
+    init("auto");
+    assert!(!settings.exists());
+    assert!(!gemini.join("GEMINI.md").exists());
+    assert!(!gemini.join("skills").exists());
+
+    fs::write(&settings, r#"{"theme":"existing"}"#).unwrap();
+    assert_eq!(detected(), serde_json::json!(["antigravity", "gemini-cli"]));
+    init("auto");
+    let updated: Value = serde_json::from_slice(&fs::read(settings).unwrap()).unwrap();
+    assert_eq!(updated["theme"], "existing");
+    assert!(updated["mcpServers"]["agent-primitives"].is_object());
+}
+
+#[test]
 fn test_ap_init_here_global_hooks_uninstall_doctor_and_audit() {
     let tmp = TempDir::new().unwrap();
     let fake_home = tmp.path().join("home");

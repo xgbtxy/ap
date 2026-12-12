@@ -33,6 +33,9 @@ ap uninstall          # or: ap uninstall --here
 ```
 
 ### Supported Agents Out-of-the-Box (`$0` Free & Commercial)
+
+For the current user's global setup, `ap init --agent auto` and `ap doctor` recognize Gemini CLI by `gemini` on PATH or an existing `~/.gemini/settings.json`. Antigravity also creates `~/.gemini`, so that directory alone no longer selects Gemini CLI. For a fresh Gemini CLI setup without either signal, use `ap init --agent gemini-cli`.
+
 - **OpenCode (`opencode`)**: Auto-wires `"agent-primitives"` MCP into `~/.config/opencode/opencode.json` (or repo `opencode.json`). Free models (`opencode/big-pickle`, `glm-5.3-flash-free`, `deepseek-flash`) call native MCP tools with zero shell quoting.
 - **Qwen Code (`qwen`) & Google Gemini CLI (`gemini`)**: Auto-wires `"trust": true` MCP config into `~/.qwen/settings.json` & `~/.gemini/settings.json`.
 - **Pi (`pi` / `pi-coding-agent`) & Goose (`goose`)**: Syncs `~/.pi/agent/skills/`, `"exposure": "codemode"` in `mcp.json`, zero-prompt-bloat `zz-ap-accelerator.ts`, plus **22 idempotent runtime patches** via `ap pi status|patch|restore`.

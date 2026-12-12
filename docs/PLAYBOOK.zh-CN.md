@@ -33,6 +33,9 @@ ap uninstall          # 或卸载当前项目：ap uninstall --here
 ```
 
 ### 原生支持的免费开源与商业智能体矩阵（$0 零 Key 即可提效）
+
+使用当前用户的默认主目录时，`ap init --agent auto` 和 `ap doctor` 通过 PATH 中的 `gemini` 或已有的 `~/.gemini/settings.json` 识别 Gemini CLI。Antigravity 也会创建 `~/.gemini`，因此仅有这个目录时不会再选中 Gemini CLI。首次接入且两项条件都不满足时，可显式运行 `ap init --agent gemini-cli`。
+
 - **OpenCode（`opencode`）**：自动写入 `opencode.json` 启用 `ap mcp`。哪怕使用 `$0` 免费模型（`opencode/big-pickle`、`glm-5.3-flash-free`、`deepseek-flash`），也能直接调用结构化工具，彻底告别 Windows 引号报错。
 - **Qwen Code（`qwen`）与 Google Gemini CLI（`gemini`）**：自动向 `~/.qwen/settings.json` 与 `~/.gemini/settings.json` 注入 `"trust": true` 的 `ap mcp` 配置，免去每次弹窗确认。
 - **Pi（`pi`）与 Goose（`goose`）**：自动同步 `~/.pi/agent/skills/`、`"exposure": "codemode"` 的 `mcp.json`、零前导词膨胀的 `zz-ap-accelerator.ts`，以及 **`ap pi status|patch|restore` 22 项运行时补丁**。
