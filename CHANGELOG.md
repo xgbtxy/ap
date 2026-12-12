@@ -1,5 +1,18 @@
 # Changelog
 
+## v3.0.0-rc.1
+- feat(v3,process-rsi): introduce the 3-layer Open Process-RSI Kernel (`ap init`, `ap relay`, `ap gain`, `ap atlas`, `ap undo`, `ap exec`, `ap mine`, `ap mod`) while preserving all specialist and compatibility commands.
+- feat(relay): add `ap relay pack|show|resume` emitting deterministic `<=1,500`-char `.ap/RELAY.md` + `.ap/relay.json` handoff capsules and harness-native boot snippets across `antigravity`, `codex`, `pi`, `claude`, `opencode`, and `clipboard`, with strict `--dir` relative subpath & symlink-traversal validation (`--dir` safe on macOS `/var -> /private/var` tempdirs).
+- feat(gain,mine): add `ap gain` unified cross-agent ROI scorecard (with `64 KiB/event` context-equiv byte cap and `32 MiB` tail-seek reader) and `ap mine` local zero-telemetry friction miner (`16 MiB` tail-seek, healthy primitive call filtering, Top-N Mod briefs).
+- feat(mod,ci): add `ap mod list|verify|init|install|check` declarative Mod engine with strict `ap-mod.toml` schema checks, zero-leak privacy scan, deterministic fixture & negative-control retention gates (`>=60%` reduction, `<5.0ms` 40-iteration p95), 13 official showcase Mods (5 harnesses, 5 cross-category tools, 3 model packs), and `.github/workflows/verify-mod-pr.yml` automated PR Judge.
+- docs(v3): separate human-first `README{,.zh-CN}.md` (`130` lines) from deep technical specifications (`AGENTS.md`, `docs/PROCESS_RSI_SPEC{,.zh-CN}.md`, `docs/ARCHITECTURE{,.zh-CN}.md`, `docs/BENCHMARKS.md`).
+- fix(deps): update `ignore` to `0.4.35` (`globset 0.4.22`).
+
+## v2.117.0
+- feat(sieve,exec,batch,cache): ship clean-room error-hydrate, 3-zone Head-Tail spill, Win32 OEM/CJK child decode, zero-shell `ap_run_batch` pipelines, `64 MB` 16-shard `workspace_cache` with watcher & write-through invalidation, `ap search --related` 4-in-1 & batch queries, `_meta.alwaysLoad` on 9 core MCP tools, and `ap-hook` TOCTOU/OAuth/swarm hardening.
+- feat(install,codex-plugin): add `ap install --target antigravity-sdk` `CompactionConfig` / `BudgetConfig` / `@hooks.on_compaction` scaffold and `.codex-plugin/plugin.json` `interface` metadata (`composerIcon`).
+- fix(action,ci): shorten Marketplace action description (`116` chars), align `cargo fmt` + cross-OS clippy (`is_link_like`), and sync Homebrew, Scoop & plugin manifests.
+
 ## v2.116.0
 - feat(rfc-v155,mcp,ui,bench): ship 4 RFC-v155 speed/token primitives: `--pipe-grace-ms` (`150ms` orphan-pipe drain in `ap-winjob`), 0-`anyOf` `ap_run_batch` DAG MCP tool (expanding the typed MCP catalog to **39** tools), `<8.8KB` `ap digest` with 1h memoized cache, and `127.0.0.1` local `ap ui` dashboard + `<1s` `ap doctor --bench`.
 - feat(guard,cra,security,acp): add pure-Rust BLAKE3 tamper-evident hash-chained `audit.chain.jsonl` across `ap guard chain-verify`, `ap guard pack`, `ap scan --cra-pack` (7 deterministic files), and `ap ui`; add OAuth/`id_token` bypass guardrails, per-client MCP callback audit, and `agy acp --stdio` Antigravity ACP readiness.
