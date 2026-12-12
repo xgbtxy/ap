@@ -2333,6 +2333,25 @@ fn build_augmented_path() -> (std::ffi::OsString, bool) {
     (joined, changed)
 }
 
+/// Windows direct execution infers .exe, but npm-style shims need an explicit .cmd.
+/// Only suggest a matching file. Never switch interpreters or run a second command.
+#[cfg(windows)]
+fn suggest_cmd_shim(message: String, program: &str, path: &std::ffi::OsStr) -> String {
+    if program.is_empty()
+        || !program
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return message;
+    }
+    let shim = format!("{program}.cmd");
+    if std::env::split_paths(path).any(|dir| dir.is_absolute() && dir.join(&shim).is_file()) {
+        format!("{message}. Found `{shim}` on PATH. Use the explicit `.cmd` extension for direct execution.")
+    } else {
+        message
+    }
+}
+
 fn kill_tree(child: &mut std::process::Child) {
     let pid = child.id();
     #[cfg(windows)]
@@ -2789,7 +2808,7 @@ pub fn run_cli(args: &[String]) -> i32 {
 
     child_cmd
         .current_dir(&cli.cwd)
-        .env("PATH", aug_path)
+        .env("PATH", aug_path.as_os_str())
         .env("PYTHONUTF8", "1")
         .env("PYTHONIOENCODING", "utf-8")
         .env("LC_ALL", "C.UTF-8")
@@ -2844,6 +2863,15 @@ pub fn run_cli(args: &[String]) -> i32 {
             let _ = fs::remove_file(&out_file_p);
             let _ = fs::remove_file(&err_file_p);
             let msg = format!("[ap exec] failed to spawn `{label}`: {e}");
+            #[cfg(windows)]
+            let msg = if shell_str.is_none()
+                && e.kind() == std::io::ErrorKind::NotFound
+                && cli.cwd.is_dir()
+            {
+                suggest_cmd_shim(msg, &clean_argv[0], &aug_path)
+            } else {
+                msg
+            };
             record_event_ex(
                 "exec",
                 0,

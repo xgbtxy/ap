@@ -1152,6 +1152,41 @@ fn test_aider_indentation_patch_fallback_and_rtk_pretooluse_rewrite() {
 
 #[cfg(windows)]
 #[test]
+fn direct_exec_explains_a_missing_cmd_extension_without_running_the_shim() {
+    let tmp = TempDir::new().unwrap();
+    let bin = tmp.path().join("sample tools");
+    fs::create_dir(&bin).unwrap();
+    fs::write(
+        bin.join("ap-test-tool.cmd"),
+        b"@echo off\r\necho ran>invoked.txt\r\necho sample-version\r\n",
+    )
+    .unwrap();
+    let env = [("PATH", bin.as_path())];
+    let run = |args: &[&str]| run_ap(tmp.path(), args, None, &env);
+    let bare = run(&["exec", "--json", "--", "ap-test-tool", "--version"]);
+    assert_eq!(bare.status.code(), Some(127));
+    let json: Value = serde_json::from_slice(&bare.stdout).unwrap();
+    assert_eq!(json["ok"], false);
+    let error = json["error"].as_str().unwrap();
+    assert!(error.contains("ap-test-tool.cmd"), "{error}");
+    assert!(!error.contains("sample tools"));
+
+    let plain = run(&["exec", "--", "ap-test-tool"]);
+    assert_eq!(plain.status.code(), Some(127));
+    assert!(String::from_utf8_lossy(&plain.stderr).contains("ap-test-tool.cmd"));
+    let missing = run(&["exec", "--", "ap-test-absent"]);
+    assert_eq!(missing.status.code(), Some(127));
+    assert!(!String::from_utf8_lossy(&missing.stderr).contains(".cmd"));
+    assert!(!tmp.path().join("invoked.txt").exists());
+
+    let explicit = run(&["exec", "--", "ap-test-tool.cmd", "--version"]);
+    assert!(explicit.status.success());
+    assert!(String::from_utf8_lossy(&explicit.stdout).contains("sample-version"));
+    assert!(tmp.path().join("invoked.txt").is_file());
+}
+
+#[cfg(windows)]
+#[test]
 fn powershell_native_pipe_receives_utf8_without_a_bom() {
     use base64::Engine;
 
