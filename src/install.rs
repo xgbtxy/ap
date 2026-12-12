@@ -25,7 +25,7 @@ const EMBEDDED_SKILLS: [(&str, &str); 7] = [
 struct HarnessSpec {
     id: &'static str,
     cli_bin: &'static str,
-    probe_dirs: &'static [&'static str],
+    probe_paths: &'static [&'static str],
     skill_dirs: &'static [&'static str],
     rule_file: &'static str,
 }
@@ -34,21 +34,21 @@ const HARNESS_SPECS: &[HarnessSpec] = &[
     HarnessSpec {
         id: "codex",
         cli_bin: "codex",
-        probe_dirs: &[".codex"],
+        probe_paths: &[".codex"],
         skill_dirs: &[".codex/skills", ".agents/skills"],
         rule_file: ".codex/AGENTS.md",
     },
     HarnessSpec {
         id: "pi",
         cli_bin: "pi",
-        probe_dirs: &[".pi"],
+        probe_paths: &[".pi"],
         skill_dirs: &[".pi/agent/skills", ".agents/skills"],
         rule_file: ".pi/agent/AGENTS.md",
     },
     HarnessSpec {
         id: "antigravity",
         cli_bin: "agy",
-        probe_dirs: &[
+        probe_paths: &[
             ".gemini/antigravity-cli",
             ".gemini/antigravity",
             ".gemini/config",
@@ -59,70 +59,71 @@ const HARNESS_SPECS: &[HarnessSpec] = &[
     HarnessSpec {
         id: "claude",
         cli_bin: "claude",
-        probe_dirs: &[".claude"],
+        probe_paths: &[".claude"],
         skill_dirs: &[".claude/skills"],
         rule_file: ".claude/CLAUDE.md",
     },
     HarnessSpec {
         id: "grok",
         cli_bin: "grok",
-        probe_dirs: &[".grok"],
+        probe_paths: &[".grok"],
         skill_dirs: &[".grok/skills"],
         rule_file: ".grok/AGENTS.md",
     },
     HarnessSpec {
         id: "opencode",
         cli_bin: "opencode",
-        probe_dirs: &[".config/opencode", ".local/share/opencode"],
+        probe_paths: &[".config/opencode", ".local/share/opencode"],
         skill_dirs: &[".config/opencode/skills", ".agents/skills"],
         rule_file: ".config/opencode/AGENTS.md",
     },
     HarnessSpec {
         id: "qwen",
         cli_bin: "qwen",
-        probe_dirs: &[".qwen"],
+        probe_paths: &[".qwen"],
         skill_dirs: &[".qwen/skills", ".agents/skills"],
         rule_file: ".qwen/QWEN.md",
     },
     HarnessSpec {
         id: "gemini-cli",
         cli_bin: "gemini",
-        probe_dirs: &[".gemini"],
+        // Antigravity also creates the parent directory during setup.
+        probe_paths: &[".gemini/settings.json"],
         skill_dirs: &[".gemini/skills", ".agents/skills"],
         rule_file: ".gemini/GEMINI.md",
     },
     HarnessSpec {
         id: "goose",
         cli_bin: "goose",
-        probe_dirs: &[".config/goose"],
+        probe_paths: &[".config/goose"],
         skill_dirs: &[".agents/skills"],
         rule_file: ".config/goose/AGENTS.md",
     },
     HarnessSpec {
         id: "cursor",
         cli_bin: "cursor",
-        probe_dirs: &[".cursor"],
+        probe_paths: &[".cursor"],
         skill_dirs: &[".agents/skills"],
         rule_file: ".cursor/AGENTS.md",
     },
     HarnessSpec {
         id: "windsurf",
         cli_bin: "windsurf",
-        probe_dirs: &[".codeium/windsurf"],
+        probe_paths: &[".codeium/windsurf"],
         skill_dirs: &[".agents/skills"],
         rule_file: ".codeium/windsurf/AGENTS.md",
     },
     HarnessSpec {
         id: "vscode",
         cli_bin: "code",
-        probe_dirs: &[".vscode"],
+        probe_paths: &[".vscode"],
         skill_dirs: &[".agents/skills"],
         rule_file: ".agents/AGENTS.md",
     },
     HarnessSpec {
         id: "claude-desktop",
         cli_bin: "claude-desktop-nonexistent-cli",
-        probe_dirs: &[
+        probe_paths: &[
             "AppData/Roaming/Claude",
             "Library/Application Support/Claude",
             ".config/Claude",
@@ -133,14 +134,14 @@ const HARNESS_SPECS: &[HarnessSpec] = &[
     HarnessSpec {
         id: "openclaw",
         cli_bin: "openclaw",
-        probe_dirs: &[".openclaw"],
+        probe_paths: &[".openclaw"],
         skill_dirs: &[".openclaw/skills"],
         rule_file: ".openclaw/AGENTS.md",
     },
     HarnessSpec {
         id: "hermes",
         cli_bin: "hermes",
-        probe_dirs: &[".hermes"],
+        probe_paths: &[".hermes"],
         skill_dirs: &[".hermes/skills"],
         rule_file: ".hermes/AGENTS.md",
     },
@@ -217,9 +218,9 @@ fn resolve_requested_harnesses(
     if items.is_empty() || items == ["auto"] {
         let mut found = Vec::new();
         for sp in HARNESS_SPECS {
-            let has_dir = sp.probe_dirs.iter().any(|d| home.join(d).exists());
+            let has_path = sp.probe_paths.iter().any(|p| home.join(p).exists());
             let has_bin = check_path_bins && which_exists(sp.cli_bin);
-            if has_dir || has_bin {
+            if has_path || has_bin {
                 found.push(sp.id);
             }
         }
