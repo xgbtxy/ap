@@ -1152,6 +1152,31 @@ fn test_aider_indentation_patch_fallback_and_rtk_pretooluse_rewrite() {
 
 #[cfg(windows)]
 #[test]
+fn windows_stdin_keeps_long_powershell_blocks_off_the_command_line() {
+    let tmp = TempDir::new().unwrap();
+    let script = format!(
+        "if ($true) {{\n$v = '{}'\nWrite-Output $v.Length\n}}\n",
+        "漢".repeat(40_000)
+    );
+    for args in [
+        vec!["exec", "--run-stdin", "--json"],
+        vec!["exec", "--run-stdin", "--lang", "pwsh", "--json"],
+    ] {
+        let out = run_ap(tmp.path(), &args, Some(&script), &[]);
+        assert!(out.status.success(), "{args:?} returned {}", out.status);
+        let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["output"].as_str().unwrap().trim(), "40000", "{args:?}");
+
+        let bad = run_ap(tmp.path(), &args, Some("if ($true) {\n'partial'\n"), &[]);
+        assert!(
+            !bad.status.success(),
+            "{args:?} accepted an incomplete block"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
 fn direct_exec_explains_a_missing_cmd_extension_without_running_the_shim() {
     let tmp = TempDir::new().unwrap();
     let bin = tmp.path().join("sample tools");

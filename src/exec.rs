@@ -2434,7 +2434,46 @@ pub fn free_local_port(port: u16) -> Vec<u32> {
     pids
 }
 
-fn build_shell_command(raw_cmd: &str) -> (Command, Vec<&'static str>) {
+#[cfg(windows)]
+const POWERSHELL_UTF8: &str = "[Console]::InputEncoding = [Console]::OutputEncoding = \
+    $OutputEncoding = [System.Text.UTF8Encoding]::new($false); ";
+#[cfg(windows)]
+const POWERSHELL_FILE_DEFAULTS: &str = "$PSDefaultParameterValues['*:Encoding'] = 'utf8'; ";
+
+#[cfg(windows)]
+fn powershell_stdin(program: &str, file_defaults: bool) -> Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let defaults = if file_defaults {
+        POWERSHELL_FILE_DEFAULTS
+    } else {
+        ""
+    };
+    // Read the entire script as UTF-8. The interactive "-Command -" parser can
+    // drop a final multiline block, and putting the script on argv hits the
+    // Windows command-line limit. Keep the caller's console encoding intact.
+    // Check $? inside the block since successful invocation can hide a failed
+    // final native command. Explicit exit codes still leave the process directly.
+    let bootstrap = format!(
+        "{POWERSHELL_UTF8}{defaults}. ([scriptblock]::Create(\
+         [IO.StreamReader]::new([Console]::OpenStandardInput(), $OutputEncoding).ReadToEnd() \
+         + [char]10 + 'if (!$?) {{ exit 1 }}'))"
+    );
+    let mut cmd = Command::new(program);
+    cmd.creation_flags(CREATE_NO_WINDOW).args([
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        &bootstrap,
+    ]);
+    cmd
+}
+
+fn build_shell_command(
+    raw_cmd: &str,
+    _use_stdin: bool,
+) -> (Command, Vec<&'static str>, Option<Vec<u8>>) {
     #[cfg(windows)]
     {
         let git_bash = probe_git_bash();
@@ -2446,31 +2485,30 @@ fn build_shell_command(raw_cmd: &str) -> (Command, Vec<&'static str>) {
             ShellKind::GitBash => {
                 let mut c = Command::new(git_bash.unwrap());
                 c.args(["--noprofile", "--norc", "-c", &healed]);
-                (c, heals)
+                (c, heals, None)
             }
-            ShellKind::Pwsh7 => {
-                let prologue = "[Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false); $PSDefaultParameterValues['*:Encoding'] = 'utf8'; ";
-                let mut c = Command::new("pwsh.exe");
+            ShellKind::Pwsh7 | ShellKind::PowerShell5 => {
+                let exe = if kind == ShellKind::Pwsh7 {
+                    "pwsh.exe"
+                } else {
+                    "powershell.exe"
+                };
+                if _use_stdin {
+                    return (
+                        powershell_stdin(exe, true),
+                        heals,
+                        Some(healed.into_bytes()),
+                    );
+                }
+                let mut c = Command::new(exe);
                 c.args([
                     "-NoLogo",
                     "-NoProfile",
                     "-NonInteractive",
                     "-Command",
-                    &format!("{prologue}{healed}"),
+                    &format!("{POWERSHELL_UTF8}{POWERSHELL_FILE_DEFAULTS}{healed}"),
                 ]);
-                (c, heals)
-            }
-            ShellKind::PowerShell5 => {
-                let prologue = "[Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false); $PSDefaultParameterValues['*:Encoding'] = 'utf8'; ";
-                let mut c = Command::new("powershell.exe");
-                c.args([
-                    "-NoLogo",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    &format!("{prologue}{healed}"),
-                ]);
-                (c, heals)
+                (c, heals, None)
             }
         }
     }
@@ -2479,21 +2517,21 @@ fn build_shell_command(raw_cmd: &str) -> (Command, Vec<&'static str>) {
         if let Some(fast_du) = try_accelerate_du_summary(raw_cmd) {
             let mut c = Command::new("sh");
             c.args(["-c", &fast_du]);
-            return (c, vec!["du-summary->ap-ls"]);
+            return (c, vec!["du-summary->ap-ls"], None);
         }
         if let Some(fast_grep_pipe) = try_accelerate_grep_pipeline(raw_cmd) {
             let mut c = Command::new("sh");
             c.args(["-c", &fast_grep_pipe]);
-            return (c, vec!["grep-pipe->ap-search"]);
+            return (c, vec!["grep-pipe->ap-search"], None);
         }
         if let Some(fast_search) = try_accelerate_slow_grep(raw_cmd) {
             let mut c = Command::new("sh");
             c.args(["-c", &fast_search]);
-            return (c, vec!["slow-grep->ap-search"]);
+            return (c, vec!["slow-grep->ap-search"], None);
         }
         let mut c = Command::new("sh");
         c.args(["-c", raw_cmd]);
-        (c, Vec::new())
+        (c, Vec::new(), None)
     }
 }
 
@@ -2710,8 +2748,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         return 2;
     }
 
-    let mut stdin_bytes: Option<Vec<u8>> = None;
-    let (mut child_cmd, heals) = if let Some(ref lang_raw) = cli.lang {
+    let (mut child_cmd, heals, mut stdin_bytes) = if let Some(ref lang_raw) = cli.lang {
         let Some(ref code) = shell_str else {
             emit_exec_err(
                 cli.json,
@@ -2723,7 +2760,6 @@ pub fn run_cli(args: &[String]) -> i32 {
             return 2;
         };
         let lang_low = lang_raw.trim().to_ascii_lowercase();
-        let mut input = Vec::new();
         let c = match lang_low.as_str() {
             "py" | "python" | "python3" => {
                 let mut cmd = Command::new(if cfg!(windows) { "python" } else { "python3" });
@@ -2741,22 +2777,7 @@ pub fn run_cli(args: &[String]) -> i32 {
             "pwsh" | "ps1" | "powershell" => {
                 #[cfg(windows)]
                 {
-                    use std::os::windows::process::CommandExt;
-                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                    // Windows PowerShell selects its stdin decoder before the first line.
-                    // Set the code page in a private console. Only this fixed command goes
-                    // through cmd.exe. The script stays on stdin, including for --base64.
-                    let mut cmd = Command::new("cmd.exe");
-                    cmd.creation_flags(CREATE_NO_WINDOW).raw_arg(concat!(
-                        r#"/d /s /c ""%SystemRoot%\System32\chcp.com" 65001 >nul && "#,
-                        r#""%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command -""#
-                    ));
-                    // Native pipelines otherwise use ASCII and can emit a UTF-8 preamble.
-                    input.extend_from_slice(
-                        b"[Console]::InputEncoding = [Console]::OutputEncoding = \
-                          $OutputEncoding = [Text.UTF8Encoding]::new($false);\n",
-                    );
-                    cmd
+                    powershell_stdin("powershell.exe", false)
                 }
                 #[cfg(not(windows))]
                 {
@@ -2783,11 +2804,13 @@ pub fn run_cli(args: &[String]) -> i32 {
                 return 2;
             }
         };
-        input.extend_from_slice(code.as_bytes());
-        stdin_bytes = Some(input);
-        (c, vec!["lang-stdin-transport"])
+        (
+            c,
+            vec!["lang-stdin-transport"],
+            Some(code.as_bytes().to_vec()),
+        )
     } else if let Some(ref s) = shell_str {
-        build_shell_command(s)
+        build_shell_command(s, cli.run_stdin)
     } else {
         let mut c = Command::new(&clean_argv[0]);
         if clean_argv.len() > 1 {
@@ -2797,7 +2820,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         let hv = vec!["utf8-env"];
         #[cfg(not(windows))]
         let hv: Vec<&'static str> = Vec::new();
-        (c, hv)
+        (c, hv, None)
     };
     win_heals += heals.iter().filter(|&&h| h != "utf8-env").count() as u32;
 
@@ -2970,7 +2993,7 @@ pub fn run_cli(args: &[String]) -> i32 {
     if exit_code == 2 && !timed_out && shell_str.is_some() && combined.contains("regex parse error")
     {
         if let Some(retry_raw) = try_build_rg_fixed_retry(&label) {
-            let (mut rcmd, _) = build_shell_command(&retry_raw);
+            let (mut rcmd, _, _) = build_shell_command(&retry_raw, false);
             let (aug2, _) = build_augmented_path();
             rcmd.current_dir(&cli.cwd)
                 .env("PATH", aug2)
