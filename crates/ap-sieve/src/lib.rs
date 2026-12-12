@@ -2157,8 +2157,14 @@ fn try_summarize_test_output(clean: &str) -> Option<String> {
     Some(out.join("\n"))
 }
 
+// Windows PowerShell writes a BOM with -Encoding UTF8. Ignore one signature
+// for parsing only, without changing archive bytes or JSONL line numbers.
+fn strip_utf8_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
 fn strip_wrapper_prefix_for_json(clean: &str) -> &str {
-    let mut s = clean.trim_start();
+    let mut s = strip_utf8_bom(clean).trim_start();
     loop {
         if let Some(rest) = s.strip_prefix("<console_output>") {
             s = rest.trim_start();
@@ -4376,7 +4382,7 @@ pub fn run_cli_with(
                 {
                     Some(v)
                 } else {
-                    let raw_lines: Vec<&str> = raw_body.lines().collect();
+                    let raw_lines: Vec<&str> = strip_utf8_bom(&raw_body).lines().collect();
                     if let Some(ls) = &line_spec {
                         let (start, _) = match parse_line_range(ls) {
                             Ok(r) => r,

@@ -131,6 +131,45 @@ fn test_crate_physical_isolation_and_frontmatter_budget() {
 }
 
 #[test]
+fn sieve_json_bom_preserves_first_record_and_raw_archive() {
+    let tmp = TempDir::new().unwrap();
+    let store = tmp.path().join("archive");
+    let env = [("SIEVE_HOME", store.as_path())];
+    let rows: Vec<_> = (0..70)
+        .map(|seq| format!("{{\"seq\":{seq},\"label\":\"a\u{feff}b\"}}"))
+        .collect();
+    for (mode, input) in [
+        ("jsonl", format!("\u{feff}{}\r\n", rows.join("\r\n"))),
+        ("json", format!("\u{feff}[\r\n{}\r\n]", rows.join(",\r\n"))),
+    ] {
+        let output = run_ap(tmp.path(), &["sieve", "pipe", "--json"], Some(&input), &env);
+        assert!(output.status.success());
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["mode"], mode);
+        assert_eq!(result["raw_bytes"], input.len());
+        let id = result["id"].as_str().unwrap();
+        assert_eq!(
+            fs::read(store.join(format!("{id}.raw"))).unwrap(),
+            input.as_bytes()
+        );
+        let peek = |path: &str, line: bool| {
+            let mut args = vec!["sieve", "peek", id, "--json-path", path];
+            if line {
+                args.extend(["--lines", "1:1"]);
+            }
+            let output = run_ap(tmp.path(), &args, None, &env);
+            assert!(output.status.success());
+            serde_json::from_slice::<Value>(&output.stdout).unwrap()
+        };
+        assert_eq!(peek("0.seq", false), 0);
+        assert_eq!(peek("69.seq", false), 69);
+        if mode == "jsonl" {
+            assert_eq!(peek("label", true), "a\u{feff}b");
+        }
+    }
+}
+
+#[test]
 fn test_sieve_log_json_jsonl_html_csv_fts5_and_negative_control() {
     let tmp = TempDir::new().unwrap();
     let sieve_home = tmp.path().join("sieve_home");
