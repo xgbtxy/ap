@@ -460,6 +460,15 @@ impl Drop for StateFileLockGuard {
 
 /// Acquires an exclusive sidecar `.lock` file around read-modify-write state transitions.
 pub fn acquire_state_lock(state_path: &Path) -> Result<StateFileLockGuard, String> {
+    acquire_state_lock_with(state_path, |path| {
+        OpenOptions::new().write(true).create_new(true).open(path)
+    })
+}
+
+fn acquire_state_lock_with(
+    state_path: &Path,
+    mut create: impl FnMut(&Path) -> std::io::Result<fs::File>,
+) -> Result<StateFileLockGuard, String> {
     if let Some(parent) = state_path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
@@ -472,13 +481,18 @@ pub fn acquire_state_lock(state_path: &Path) -> Result<StateFileLockGuard, Strin
         .unwrap_or("state.json");
     let lock_path = state_path.with_file_name(format!(".{base_name}.lock"));
 
+    #[cfg(windows)]
+    let mut access_retries = 2;
     for attempt in 0..200 {
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-        {
+        match create(&lock_path) {
             Ok(_) => return Ok(StateFileLockGuard { path: lock_path }),
+            // Windows can briefly return ERROR_ACCESS_DENIED as another writer
+            // removes the lock. Only a successful exclusive create grants the lock.
+            #[cfg(windows)]
+            Err(e) if e.raw_os_error() == Some(5) && access_retries > 0 && attempt < 199 => {
+                access_retries -= 1;
+                thread::sleep(Duration::from_millis(2));
+            }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                 let stale = fs::metadata(&lock_path)
                     .ok()
@@ -593,6 +607,38 @@ pub fn inspect_toctou_binding_strict(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_lock_retries_transient_create_errors_but_reports_persistent_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("counter");
+        let lock = dir.path().join(".counter.lock");
+        let mut calls = 0;
+        let owner = acquire_state_lock_with(&state, |path| {
+            calls += 1;
+            if calls == 1 {
+                return Err(std::io::Error::from_raw_os_error(5));
+            }
+            OpenOptions::new().write(true).create_new(true).open(path)
+        })
+        .expect("a later exclusive create succeeded");
+        assert_eq!(calls, 2);
+        assert!(lock.is_file());
+
+        for (code, expected_calls) in [(5, 3), (3, 1)] {
+            let mut calls = 0;
+            let result = acquire_state_lock_with(&state, |_| {
+                calls += 1;
+                Err(std::io::Error::from_raw_os_error(code))
+            });
+            assert_eq!(calls, expected_calls);
+            assert!(result.err().unwrap().contains(&format!("os error {code}")));
+            assert!(lock.is_file());
+        }
+        drop(owner);
+        assert!(!lock.exists());
+    }
 
     #[test]
     fn decide_execute_inspect_binding_and_fifo_eviction() {
