@@ -2278,14 +2278,21 @@ pub fn probe_git_bash() -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-pub fn probe_pwsh7() -> bool {
-    let path_var = std::env::var_os("PATH").unwrap_or_default();
-    for dir in std::env::split_paths(&path_var) {
-        if dir.join("pwsh.exe").is_file() {
-            return true;
-        }
-    }
-    Path::new(r"C:\Program Files\PowerShell\7\pwsh.exe").is_file()
+pub fn probe_pwsh7() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    resolve_pwsh7(&path, std::env::var_os("ProgramFiles").map(PathBuf::from))
+}
+
+#[cfg(windows)]
+fn resolve_pwsh7(path: &std::ffi::OsStr, program_files: Option<PathBuf>) -> Option<PathBuf> {
+    // Keep the discovered executable. The standard install can be missing
+    // from a desktop application's inherited PATH even when doctor sees it.
+    let standard = program_files.map(|dir| dir.join("PowerShell").join("7"));
+    std::env::split_paths(path)
+        .chain(standard)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("pwsh.exe"))
+        .find(|exe| exe.is_file())
 }
 
 fn build_augmented_path() -> (std::ffi::OsString, bool) {
@@ -2441,7 +2448,7 @@ const POWERSHELL_UTF8: &str = "[Console]::InputEncoding = [Console]::OutputEncod
 const POWERSHELL_FILE_DEFAULTS: &str = "$PSDefaultParameterValues['*:Encoding'] = 'utf8'; ";
 
 #[cfg(windows)]
-fn powershell_stdin(program: &str, file_defaults: bool) -> Command {
+fn powershell_stdin(program: &Path, file_defaults: bool) -> Command {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let defaults = if file_defaults {
@@ -2477,9 +2484,9 @@ fn build_shell_command(
     #[cfg(windows)]
     {
         let git_bash = probe_git_bash();
-        let has_pwsh7 = probe_pwsh7();
+        let pwsh7 = probe_pwsh7();
         let (kind, healed, mut heals) =
-            heal_windows_command(raw_cmd, has_pwsh7, git_bash.is_some());
+            heal_windows_command(raw_cmd, pwsh7.is_some(), git_bash.is_some());
         heals.push("utf8-env");
         match kind {
             ShellKind::GitBash => {
@@ -2488,10 +2495,9 @@ fn build_shell_command(
                 (c, heals, None)
             }
             ShellKind::Pwsh7 | ShellKind::PowerShell5 => {
-                let exe = if kind == ShellKind::Pwsh7 {
-                    "pwsh.exe"
-                } else {
-                    "powershell.exe"
+                let exe = match (kind, pwsh7.as_deref()) {
+                    (ShellKind::Pwsh7, Some(exe)) => exe,
+                    _ => Path::new("powershell.exe"),
                 };
                 if _use_stdin {
                     return (
@@ -2777,7 +2783,7 @@ pub fn run_cli(args: &[String]) -> i32 {
             "pwsh" | "ps1" | "powershell" => {
                 #[cfg(windows)]
                 {
-                    powershell_stdin("powershell.exe", false)
+                    powershell_stdin(Path::new("powershell.exe"), false)
                 }
                 #[cfg(not(windows))]
                 {
@@ -3281,6 +3287,27 @@ pub(crate) fn decode_child_output(raw: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_pwsh_resolution_prefers_path_then_standard_install() {
+        let tmp = tempfile::tempdir().unwrap();
+        let programs = tmp.path().join("example programs");
+        let installed = programs.join("PowerShell").join("7");
+        let preferred = tmp.path().join("path tools");
+        fs::create_dir_all(&installed).unwrap();
+        fs::create_dir_all(&preferred).unwrap();
+        let standard_exe = installed.join("pwsh.exe");
+        let path_exe = preferred.join("pwsh.exe");
+        let path = std::env::join_paths([&preferred]).unwrap();
+        let resolve = || resolve_pwsh7(&path, Some(programs.clone()));
+
+        assert!(resolve().is_none());
+        fs::write(&standard_exe, b"fixture").unwrap();
+        assert_eq!(resolve().as_deref(), Some(standard_exe.as_path()));
+        fs::write(&path_exe, b"fixture").unwrap();
+        assert_eq!(resolve().as_deref(), Some(path_exe.as_path()));
+    }
 
     #[test]
     fn v2117_decode_child_output_handles_bom_utf16_and_legacy_cjk() {
