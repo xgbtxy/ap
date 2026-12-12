@@ -3295,7 +3295,8 @@ pub fn cmd_doctor_ex(as_json: bool, bench: bool) -> i32 {
         home.join(".local")
             .join("bin")
             .join(if cfg!(windows) { "ap.exe" } else { "ap" });
-    let global_bin_version = if global_bin.is_file() {
+    let installed = global_bin.is_file();
+    let global_bin_version = if installed {
         std::process::Command::new(&global_bin)
             .arg("--version")
             .output()
@@ -3305,11 +3306,34 @@ pub fn cmd_doctor_ex(as_json: bool, bench: bool) -> i32 {
     } else {
         None
     };
-    let expected_ver = format!("ap {}", env!("CARGO_PKG_VERSION"));
-    let global_bin_up_to_date = global_bin_version
-        .as_deref()
-        .map(|v| v == expected_ver)
-        .unwrap_or(false);
+    // Preview builds can share a version. Probe the same installed copy, never a PATH lookup.
+    let global_bin_demo_help_ok = global_bin_version.as_ref().and_then(|_| {
+        use std::process::{Command, Stdio};
+        Command::new(&global_bin)
+            .args(["demo", "--help"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .ok()
+            .map(|status| status.success())
+    });
+    let version_matches =
+        global_bin_version.as_deref() == Some(concat!("ap ", env!("CARGO_PKG_VERSION")));
+    let global_bin_up_to_date = version_matches && global_bin_demo_help_ok == Some(true);
+    let global_bin_hint = match global_bin_demo_help_ok {
+        Some(false) => Some(
+            "The installed copy failed `demo --help`. From the preview source root, run \
+             `cargo run --locked --bin ap -- demo`.",
+        ),
+        Some(true) if !version_matches => {
+            Some("The installed version differs from this build. Check which copy your shell runs.")
+        }
+        None if installed => Some(
+            "Could not verify the installed copy. Check `--version` and `demo --help` directly.",
+        ),
+        _ => None,
+    };
 
     let mcp_candidates = [
         home.join(".pi").join("agent").join("mcp.json"),
@@ -3389,6 +3413,8 @@ pub fn cmd_doctor_ex(as_json: bool, bench: bool) -> i32 {
             "browser_cdp": browser_found,
             "detected_agents": detected,
             "global_bin_version": global_bin_version,
+            "global_bin_demo_help_ok": global_bin_demo_help_ok,
+            "global_bin_hint": global_bin_hint,
             "global_bin_up_to_date": global_bin_up_to_date,
             "wired_mcp_count": wired_mcp_count,
             "wired_hooks_count": wired_hooks_count,
@@ -3454,11 +3480,19 @@ pub fn cmd_doctor_ex(as_json: bool, bench: bool) -> i32 {
     if !detected.is_empty() {
         println!("  [OK] Detected Agents   : {}", detected.join(", "));
     }
+    let wiring_badge = if global_bin_hint.is_some() {
+        "[WARN]"
+    } else {
+        "[OK]"
+    };
     println!(
-        "  [OK] Agent Wiring      : {wired_mcp_count} MCP config(s), {wired_hooks_count} hook/extension(s), global bin={} | ~/.ap/sieve: {sieve_archives} archive(s) ({:.1} KB)",
-        global_bin_version.as_deref().unwrap_or("not installed"),
+        "  {wiring_badge} Agent Wiring      : {wired_mcp_count} MCP config(s), {wired_hooks_count} hook/extension(s), global bin={} | ~/.ap/sieve: {sieve_archives} archive(s) ({:.1} KB)",
+        global_bin_version.as_deref().unwrap_or(if installed { "unverified" } else { "not installed" }),
         sieve_bytes as f64 / 1024.0
     );
+    if let Some(hint) = global_bin_hint {
+        println!("         -> {hint}");
+    }
     let wired_n = wired_harnesses.as_array().map(|a| a.len()).unwrap_or(0);
     println!(
         "  [OK] Adapter Layers    : Core v{} ({mcp_tool_count} MCP tools, 390 idle tok) | model_profile={active_model_profile} (custom={}) | wired_adapters={wired_n}",

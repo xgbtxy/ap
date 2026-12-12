@@ -58,6 +58,79 @@ fn demo_replays_both_paths_and_leaves_no_project_or_usage_files() {
 }
 
 #[test]
+fn doctor_distinguishes_a_missing_install_from_a_replay_capable_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let doctor = || {
+        json(
+            command(d)
+                .env("HOME", d)
+                .env("USERPROFILE", d)
+                .args(["doctor", "--json"])
+                .output()
+                .unwrap(),
+        )
+    };
+    let missing = doctor();
+    assert_eq!(missing["ok"], true);
+    assert_eq!(missing["global_bin_up_to_date"], false);
+    assert_eq!(missing.get("global_bin_demo_help_ok"), Some(&Value::Null));
+
+    let bin = d.join(".local/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let exe = bin.join(format!("ap{}", std::env::consts::EXE_SUFFIX));
+    let src = env!("CARGO_BIN_EXE_ap");
+    if std::fs::hard_link(src, &exe).is_err() {
+        std::fs::copy(src, &exe).unwrap();
+    }
+    let installed = doctor();
+    assert_eq!(installed["global_bin_demo_help_ok"], true);
+    assert_eq!(installed["global_bin_up_to_date"], true);
+    assert!(installed["global_bin_hint"].is_null());
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_warns_when_a_same_version_install_rejects_demo_help() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let bin = d.join(".local/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let exe = bin.join("ap");
+    std::fs::write(
+        &exe,
+        concat!(
+            "#!/bin/sh\n",
+            "if [ \"$1\" = --version ]; then echo 'ap ",
+            env!("CARGO_PKG_VERSION"),
+            "'; exit 0; fi\n",
+            "echo 'unknown command' >&2\nexit 2\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let report = json(
+        command(d)
+            .env("HOME", d)
+            .args(["doctor", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(report["ok"], true);
+    assert_eq!(
+        report["global_bin_version"],
+        format!("ap {}", report["version"].as_str().unwrap())
+    );
+    assert_eq!(report["global_bin_demo_help_ok"], false);
+    assert_eq!(report["global_bin_up_to_date"], false);
+    assert!(report["global_bin_hint"]
+        .as_str()
+        .unwrap()
+        .contains("cargo run --locked --bin ap -- demo"));
+}
+
+#[test]
 fn installed_filter_is_explicit_and_keeps_the_original_and_observed_counts() {
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path();

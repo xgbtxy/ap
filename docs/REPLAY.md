@@ -12,6 +12,8 @@ ap demo --help
 
 Preview builds can share a version number. If demo is missing, run `cargo build --locked --release --bin ap` from this branch, then `.\target\release\ap.exe demo`. With CARGO_TARGET_DIR set, use the release binary there instead. You can keep your global installation.
 
+To compare the preview with the copy installed by `ap init`, run `cargo run --locked --bin ap -- doctor --json` from the preview checkout. The check targets `~/.local/bin/ap` (`ap.exe` on Windows). Your shell may resolve another copy. `global_bin_demo_help_ok` reports whether `demo --help` exited successfully, or `null` if the check was unavailable. `global_bin_up_to_date` requires both a matching version and a successful help check. Look at `global_bin_hint` for recovery steps. The check never runs the replay or changes the installation. A missing or stale copy leaves the core health result unchanged.
+
 ## Two local experiments
 
 - `ap demo` reads a compiled-in synthetic log and exercises the standard digest and built-in Cargo/pytest filter in separate temporary archives. It checks both failure names, source line, assertion, byte-for-byte archive contents, shorter output, two failures in the standard summary and actual selection of the filter. Choose either `--json` for structured results or `--html` for a script-free HTML page with no external resources. A simulated failing suite still produces a successful demo when all checks pass.

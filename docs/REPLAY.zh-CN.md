@@ -12,6 +12,8 @@ ap demo --help
 
 开发预览与其他构建可能共用版本号。若找不到 demo，在本分支根目录用 `cargo build --locked --release --bin ap` 构建，再直接运行 `.\target\release\ap.exe demo --zh`。如果设置了 CARGO_TARGET_DIR，请使用该目录中的 release 二进制。无需替换全局安装。
 
+要对照预览版和 `ap init` 安装的副本，在预览版源码根目录运行 `cargo run --locked --bin ap -- doctor --json`。检查对象是 `~/.local/bin/ap`（Windows 下为 `ap.exe`），终端可能会选中其他副本。`global_bin_demo_help_ok` 表示 `demo --help` 是否正常退出，无法检查时为 `null`。`global_bin_up_to_date` 只有在版本号一致且帮助命令成功时才为真。可按 `global_bin_hint` 的提示处理。检查不会运行回放或更改安装。副本缺失或过旧不影响核心健康检查结果。
+
 ## 两个能重放的例子
 
 - `ap demo --zh` 从二进制内置的合成日志读取样本，分别调用标准摘要和内置的 Cargo/pytest 过滤器。两者使用不同的临时归档目录。测试检查两个失败名称、源码行、断言、归档逐字节相等、摘要比输入短、默认识别两个失败以及过滤器真正被选用。用 `--json` 生成结构化结果，或用 `--html` 输出无脚本、无远程资源的 HTML。两个参数互斥。子进程模拟失败状态不会影响成功通过的演示退出码。
