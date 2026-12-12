@@ -157,13 +157,20 @@ fn installed_filter_is_explicit_and_keeps_the_original_and_observed_counts() {
         LOG
     );
     for sample in [&live, &baseline] {
+        let rendered = sample["rendered"].as_str().unwrap();
+        assert_eq!(
+            rendered
+                .matches("backoff 8200ms exceeded cap 5000ms")
+                .count(),
+            1
+        );
         for marker in [
             "backoff_caps_at_deadline",
             "test_upstream_retry",
             "503 == 200",
             "src/retry.rs:64:9",
         ] {
-            assert!(sample["rendered"].as_str().unwrap().contains(marker));
+            assert!(rendered.contains(marker));
         }
     }
     let peek = command(d)
