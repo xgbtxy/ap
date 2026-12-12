@@ -1715,6 +1715,9 @@ fn try_summarize_compiler(clean: &str) -> Option<String> {
     let mut warnings: Vec<String> = Vec::new();
     let mut seen_err: HashSet<String> = HashSet::new();
     let mut seen_warn: HashSet<String> = HashSet::new();
+    // Cargo reports a failed test as an "error:" after the runner summary.
+    // Keep the panic digest ahead of build warnings, but preserve real compiler errors.
+    let failed_test = clean.contains("test result: FAILED.") && clean.contains(" panicked at ");
 
     let mut i = 0usize;
     while i < lines.len() {
@@ -1727,6 +1730,9 @@ fn try_summarize_compiler(clean: &str) -> Option<String> {
             if msg.starts_with("aborting due to")
                 || msg.starts_with("could not compile")
                 || msg.contains("warnings emitted")
+                || (failed_test
+                    && code.is_empty()
+                    && msg.starts_with("test failed, to rerun pass "))
             {
                 i += 1;
                 continue;
@@ -1820,7 +1826,7 @@ fn try_summarize_compiler(clean: &str) -> Option<String> {
     }
 
     let total_diags = err_count + warn_count;
-    if err_count == 0 && total_diags < 2 {
+    if err_count == 0 && (total_diags < 2 || failed_test) {
         return None;
     }
     let mut out = vec![format!(
@@ -1838,6 +1844,28 @@ fn try_summarize_compiler(clean: &str) -> Option<String> {
     Some(out.join("\n"))
 }
 
+fn rust_panic_reason<'a>(header: &str, next: &'a str) -> Option<&'a str> {
+    static PANIC: OnceLock<Regex> = OnceLock::new();
+    if !header.starts_with("thread '") || next.is_empty() {
+        return None;
+    }
+    let location = PANIC.get_or_init(|| {
+        Regex::new(r"^thread '.*'(?: \([0-9]+\))? panicked at .+:[0-9]+:[0-9]+:$").unwrap()
+    });
+    let boundaries = [
+        "note:",
+        "stack backtrace:",
+        "failures:",
+        "---- ",
+        "thread '",
+        "INFO ",
+        "DEBUG ",
+        "TRACE ",
+    ];
+    (location.is_match(header) && !boundaries.iter().any(|prefix| next.starts_with(prefix)))
+        .then_some(next)
+}
+
 fn try_summarize_test_output(clean: &str) -> Option<String> {
     static TEST_RES: OnceLock<(Regex, Regex, Regex, Regex, Regex, Regex)> = OnceLock::new();
     let (pass_re, fail_re, skip_re, summary_re, assert_re, dotnet_summary_re) =
@@ -1848,7 +1876,7 @@ fn try_summarize_test_output(clean: &str) -> Option<String> {
             )
             .unwrap(),
             Regex::new(
-                r"(?:^test\s+(\S+)\s+\.\.\.\s+FAILED\b|^---\s+FAIL:\s+(\S+)|^(?:FAIL|FAILED|ERROR)\s+(\S+)|^✖\s+(.+)|^not ok\s+\d+\s+-\s+(.+)|(?i:^Failed\s+(.+?)\s+\[[^\]]+\]$)|^(\S+\.py::.+?)\s+(?:FAILED|ERROR)(?:\s+\[\s*\d+%\])?$)",
+                r"(?:^test\s+(\S+)\s+\.\.\.\s+FAILED\b|^---\s+FAIL:\s+(\S+)|^(?:FAIL|FAILED|ERROR)\s+(\S+)|^✖\s+(.+)|^not ok\s+\d+\s+-\s+(.+)|(?i:^Failed\s+(.+?)\s+\[[^\]]+\]$)|^(\S+\.py::.+?)\s+(?:FAILED|ERROR)(?:\s+\[\s*\d+%\])?$|^(?P<terse>\S+) --- FAILED$)",
             )
             .unwrap(),
             Regex::new(r"(?:^test\s+\S+\s+\.\.\.\s+ignored\b|\bSKIPPED\b|^---\s+SKIP:)").unwrap(),
@@ -1871,11 +1899,36 @@ fn try_summarize_test_output(clean: &str) -> Option<String> {
     let mut skipped = 0usize;
     let mut summary_lines: Vec<String> = Vec::new();
     let mut failure_snippets: Vec<String> = Vec::new();
+    // The short failure window and Cargo's later failures section can overlap.
+    // Count a panic location and its message as one snippet, keeping both line numbers.
+    let mut shown = HashSet::new();
+    let mut detail = |idx: usize| {
+        if !shown.insert(idx) {
+            return None;
+        }
+        let line = lines[idx].trim();
+        let mut text = format!("L{}: {}", idx + 1, trunc_chars(line, 150));
+        let next = lines.get(idx + 1).map_or("", |s| s.trim());
+        if let Some(reason) = rust_panic_reason(line, next) {
+            let runner_line = [pass_re, fail_re, skip_re, summary_re, dotnet_summary_re]
+                .iter()
+                .any(|re| re.is_match(reason));
+            if !runner_line && shown.insert(idx + 1) {
+                text.push_str(&format!(
+                    "\n      L{}: {}",
+                    idx + 2,
+                    trunc_chars(reason, 150)
+                ));
+            }
+        }
+        Some(text)
+    };
     // Each complete VSTest summary represents one run, including retries.
     // Detailed lines can be missing or repeated, so never add them to these totals.
     let mut dotnet_counts = None;
     let mut other_failures = HashSet::new();
     let mut pytest_seen = false;
+    let mut terse_failure = false;
 
     for (idx, &ln) in lines.iter().enumerate() {
         let tr = ln.trim();
@@ -1883,6 +1936,7 @@ fn try_summarize_test_output(clean: &str) -> Option<String> {
             continue;
         }
         if let Some(cap) = fail_re.captures(tr) {
+            terse_failure |= cap.name("terse").is_some();
             let name = cap
                 .iter()
                 .skip(1)
@@ -1923,7 +1977,9 @@ fn try_summarize_test_output(clean: &str) -> Option<String> {
                         || nxt.starts_with("Traceback")
                         || nxt.starts_with("at ")
                     {
-                        block.push(format!("L{}: {}", k + 1, trunc_chars(nxt, 150)));
+                        if let Some(text) = detail(k) {
+                            block.push(text);
+                        }
                     }
                 }
                 failure_snippets.push(format!("  - {}", block.join("\n      ")));
@@ -1932,6 +1988,20 @@ fn try_summarize_test_output(clean: &str) -> Option<String> {
             passed += 1;
         } else if skip_re.is_match(tr) {
             skipped += 1;
+        }
+        // Quiet libtest prints dots and "i" for passes and skips.
+        // Read those two counts from this run's footer, keeping named failures above.
+        if terse_failure && tr.starts_with("test result:") {
+            terse_failure = false;
+            static COUNTS: OnceLock<Regex> = OnceLock::new();
+            let counts = COUNTS.get_or_init(|| {
+                Regex::new(r"^test result: FAILED\. (\d+) passed; \d+ failed; (\d+) ignored;")
+                    .unwrap()
+            });
+            if let Some(cap) = counts.captures(tr) {
+                passed = passed.checked_add(cap[1].parse().ok()?)?;
+                skipped = skipped.checked_add(cap[2].parse().ok()?)?;
+            }
         }
         if let Some(cap) = dotnet_summary_re.captures(tr) {
             let parse = |i: usize| cap[i].parse::<usize>().ok();
@@ -1961,9 +2031,11 @@ fn try_summarize_test_output(clean: &str) -> Option<String> {
                 continue;
             }
             if in_failures_detail && assert_re.is_match(tr) {
-                let snip = format!("  - L{}: {}", idx + 1, trunc_chars(tr, 150));
-                if !failure_snippets.iter().any(|s| s.contains(tr)) {
-                    failure_snippets.push(snip);
+                if failure_snippets.iter().any(|s| s.contains(tr)) {
+                    continue;
+                }
+                if let Some(text) = detail(idx) {
+                    failure_snippets.push(format!("  - {text}"));
                     if failure_snippets.len() >= 8 {
                         break;
                     }
@@ -4556,6 +4628,100 @@ pub fn run_cli_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quiet_cargo_failures_keep_their_names_and_panic_reasons() {
+        let run = concat!(
+            "running 4 tests\n.i 2/4\n",
+            "retry::limit --- FAILED\n.\n",
+            "failures:\n\nthread 'retry::limit' (31) panicked at src/lib.rs:4:5:\n",
+            "limit exceeded\n",
+            "test result: FAILED. 2 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out\n",
+        );
+        let digest = try_summarize_test_output(run).unwrap();
+        assert!(digest.contains("passed=2, failed=1, skipped=1"), "{digest}");
+        assert!(digest.contains("Failed Tests (1): retry::limit"));
+        assert_eq!(digest.matches("limit exceeded").count(), 1);
+        assert!(try_summarize_test_output("build --- FAILED\n").is_none());
+    }
+
+    #[test]
+    fn cargo_rerun_hint_does_not_hide_rust_panic_details() {
+        let run = concat!(
+            "warning: unused import\nwarning: unused variable\n",
+            "test limit ... FAILED\n\nfailures:\n\n",
+            "thread 'limit' (23) panicked at src/lib.rs:4:5:\n",
+            "limit exceeded\n",
+            "test result: FAILED. 0 passed; 1 failed\n",
+            "error: test failed, to rerun pass `--lib`\n",
+        );
+        assert!(try_summarize_compiler(run).is_none());
+        let digest = try_summarize_test_output(run).unwrap();
+        assert_eq!(digest.matches("limit exceeded").count(), 1);
+        assert!(digest.contains("to rerun pass"));
+
+        let mixed = format!("{run}error[E0308]: mismatched types\n --> src/lib.rs:7:3\n");
+        let compiler = try_summarize_compiler(&mixed).unwrap();
+        assert!(compiler.contains("error[E0308]") && compiler.contains("errors=1,"));
+    }
+
+    #[test]
+    fn rust_panic_reason_stays_with_the_location_once() {
+        let input = concat!(
+            "test quota ... FAILED\n",
+            "failures:\n",
+            "thread 'quota' (17) panicked at src/lib.rs:8:5:\n",
+            "配额 417 超过上限 300\n",
+            "unrelated output\n",
+            "thread 'compare' panicked at src/lib.rs:12:9:\n",
+            "assertion `left == right` failed\n",
+            "  left: 3\n",
+            " right: 5\n",
+            "test result: FAILED. 0 passed; 2 failed\n",
+        );
+        let digest = try_summarize_test_output(input).unwrap();
+        for marker in [
+            "src/lib.rs:8:5:\n      L4: 配额 417 超过上限 300",
+            "L7: assertion `left == right` failed",
+            "left: 3",
+            "right: 5",
+        ] {
+            assert_eq!(digest.matches(marker).count(), 1, "{digest}");
+        }
+        assert!(!digest.contains("unrelated output"));
+    }
+
+    #[test]
+    fn rust_panic_context_is_bounded_and_stops_at_runner_boundaries() {
+        let header = "thread 'quota' panicked at src/lib.rs:8:5:";
+        let summarize = |text: &str| {
+            let log = format!(
+                "test quota ... FAILED\n\nfailures:\n\n{text}\ntest result: FAILED. 1 failed\n"
+            );
+            try_summarize_test_output(&log).unwrap()
+        };
+        let digest = summarize(&format!(
+            "{header}\n{}end-marker\nnext line",
+            "界".repeat(200)
+        ));
+        assert_eq!(digest.matches('界').count(), 150);
+        assert!(!digest.contains("end-marker") && !digest.contains("next line"));
+        for boundary in [
+            "",
+            "note: run with RUST_BACKTRACE=1",
+            "stack backtrace:",
+            "---- next stdout ----",
+            "failures:",
+            "test other ... ok",
+            "INFO processing unrelated work",
+        ] {
+            let digest = summarize(&format!("{header}\n{boundary}\nother output"));
+            assert!(!digest.contains("other output"), "{digest}");
+            assert!(!digest.contains(&format!("L6: {boundary}")), "{digest}");
+        }
+        let digest = summarize("thread 'quota' panicked at src/lib.rs:8:5: inline\nunrelated");
+        assert!(!digest.contains("unrelated"));
+    }
 
     #[test]
     fn summarizes_dotnet_test_counts_names_and_failure_details() {
