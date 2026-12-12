@@ -2704,7 +2704,8 @@ pub fn run_cli(args: &[String]) -> i32 {
             return 2;
         };
         let lang_low = lang_raw.trim().to_ascii_lowercase();
-        let mut c = match lang_low.as_str() {
+        let mut input = Vec::new();
+        let c = match lang_low.as_str() {
             "py" | "python" | "python3" => {
                 let mut cmd = Command::new(if cfg!(windows) { "python" } else { "python3" });
                 cmd.args(["-u", "-"]);
@@ -2719,13 +2720,31 @@ pub fn run_cli(args: &[String]) -> i32 {
                 cmd
             }
             "pwsh" | "ps1" | "powershell" => {
-                let mut cmd = Command::new(if cfg!(windows) {
-                    "powershell.exe"
-                } else {
-                    "pwsh"
-                });
-                cmd.args(["-NoProfile", "-Command", "-"]);
-                cmd
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    // Windows PowerShell selects its stdin decoder before the first line.
+                    // Set the code page in a private console. Only this fixed command goes
+                    // through cmd.exe. The script stays on stdin, including for --base64.
+                    let mut cmd = Command::new("cmd.exe");
+                    cmd.creation_flags(CREATE_NO_WINDOW).raw_arg(concat!(
+                        r#"/d /s /c ""%SystemRoot%\System32\chcp.com" 65001 >nul && "#,
+                        r#""%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command -""#
+                    ));
+                    // Native pipelines otherwise use ASCII and can emit a UTF-8 preamble.
+                    input.extend_from_slice(
+                        b"[Console]::InputEncoding = [Console]::OutputEncoding = \
+                          $OutputEncoding = [Text.UTF8Encoding]::new($false);\n",
+                    );
+                    cmd
+                }
+                #[cfg(not(windows))]
+                {
+                    let mut cmd = Command::new("pwsh");
+                    cmd.args(["-NoProfile", "-Command", "-"]);
+                    cmd
+                }
             }
             "bash" | "sh" => {
                 let mut cmd = Command::new("bash");
@@ -2745,8 +2764,8 @@ pub fn run_cli(args: &[String]) -> i32 {
                 return 2;
             }
         };
-        let _ = &mut c;
-        stdin_bytes = Some(code.as_bytes().to_vec());
+        input.extend_from_slice(code.as_bytes());
+        stdin_bytes = Some(input);
         (c, vec!["lang-stdin-transport"])
     } else if let Some(ref s) = shell_str {
         build_shell_command(s)

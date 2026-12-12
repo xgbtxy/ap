@@ -1150,6 +1150,42 @@ fn test_aider_indentation_patch_fallback_and_rtk_pretooluse_rewrite() {
     assert!(rewritten.contains("sieve run -- cargo test --workspace"));
 }
 
+#[cfg(windows)]
+#[test]
+fn powershell_native_pipe_receives_utf8_without_a_bom() {
+    use base64::Engine;
+
+    let tmp = TempDir::new().unwrap();
+    // Exercise both script decoding and the bytes received by a native command.
+    let script = r#"'café中文' | powershell.exe -NoProfile -NonInteractive -Command '$m = New-Object IO.MemoryStream; [Console]::OpenStandardInput().CopyTo($m); [BitConverter]::ToString($m.ToArray())'
+"#;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(script);
+    for (args, stdin) in [
+        (
+            vec!["exec", "--lang", "pwsh", "--run-stdin", "--json"],
+            Some(script),
+        ),
+        (
+            vec!["exec", "--lang", "ps1", "--base64", &encoded, "--json"],
+            None,
+        ),
+    ] {
+        let out = run_ap(tmp.path(), &args, stdin, &[]);
+        let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(out.status.success(), "{json}");
+        assert_eq!(
+            json["output"].as_str().unwrap().trim(),
+            "63-61-66-C3-A9-E4-B8-AD-E6-96-87-0D-0A",
+            "{args:?}"
+        );
+    }
+    let args = ["exec", "--lang", "powershell", "--run-stdin", "--json"];
+    for (script, code) in [("exit 7\n", 7), ("cmd.exe /d /c exit 4\n", 1)] {
+        let out = run_ap(tmp.path(), &args, Some(script), &[]);
+        assert_eq!(out.status.code(), Some(code), "{script}");
+    }
+}
+
 #[test]
 fn test_windows_exec_shield_bom_utf16_splice_and_stats_ledger() {
     let tmp = TempDir::new().unwrap();
