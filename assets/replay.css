@@ -1,0 +1,21 @@
+* { box-sizing: border-box }
+body { margin: 0; background: #f5f5ed; color: #172c28; font: 16px/1.5 system-ui, "Microsoft YaHei", sans-serif }
+main { max-width: 1140px; margin: auto; padding: 0 4vw 30px }
+header { display: flex; align-items: center; justify-content: space-between; padding: 16px 0; border-bottom: 1px solid #c3ccc4 }
+strong { font: bold 34px Consolas, monospace; letter-spacing: -3px }
+header b { font-size: 13px; border: 1px solid; padding: 3px 12px; border-radius: 20px }
+span, .pass { color: #006b4c }
+.fail { color: #a43d0d }
+h1 { font-size: clamp(28px, 4vw, 46px); line-height: 1.16; letter-spacing: -.035em; margin: 36px 0 12px }
+h2 { font: 600 32px/1.2 Consolas, monospace; margin: 10px 0 }
+section { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; margin: 24px 0 }
+article { background: #fff; padding: 20px; border-radius: 12px; box-shadow: 0 2px 5px #0f2e2110; display: flex; flex-direction: column }
+.track { height: 7px; background: #dfe8e1; border-radius: 3px; overflow: hidden }
+.track div { height: 100%; background: #0a845e }
+small, code { font: 600 13px Consolas, monospace; color: #14684d; overflow-wrap: anywhere }
+pre { background: #152a26; color: #ddf9e7; border-radius: 7px; padding: 15px; margin-bottom: 0; font: 13px/1.6 Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; flex: 1 }
+aside { padding: 14px; background: #def1e5; border-left: 4px solid #14684d; font-weight: 600 }
+footer { margin-top: 15px; font-size: 14px; color: #50645a }
+@media(max-width: 740px) { section { grid-template-columns: minmax(0, 1fr) } header small { font-size: 11px } }
+mark { background: #375e50; color: #c2ffab; border-radius: 2px }
+em { font: 600 17px Consolas, monospace; color: #00684c }

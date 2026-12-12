@@ -1,0 +1,60 @@
+# ap 回放与实测
+
+[English](REPLAY.md) · [简体中文](REPLAY.zh-CN.md) · [返回首页](../README.zh-CN.md)
+
+## 先确认正在运行哪个版本
+
+```powershell
+Get-Command ap
+ap --version
+ap demo --help
+```
+
+开发预览与其他构建可能共用版本号。若找不到 demo，在本分支根目录用 `cargo build --locked --release --bin ap` 构建，再直接运行 `.\target\release\ap.exe demo --zh`。如果设置了 CARGO_TARGET_DIR，请使用该目录中的 release 二进制。无需替换全局安装。
+
+## 两个能重放的例子
+
+- `ap demo --zh` 从二进制内置的合成日志读取样本，分别调用标准摘要和内置的 Cargo/pytest 过滤器。两者使用不同的临时归档目录。测试检查两个失败名称、源码行、断言、归档逐字节相等、摘要比输入短、默认识别两个失败以及过滤器真正被选用。用 `--json` 生成结构化结果，或用 `--html` 输出无脚本、无远程资源的 HTML。两个参数互斥。子进程模拟失败状态不会影响成功通过的演示退出码。
+- `ap demo --zh --python` 额外从 PATH 调用 Python，Windows 使用 python，其他系统使用 python3。演示让相同的固定脚本输出中文，子进程的默认环境强制为 cp1252。直接运行应出现 UnicodeEncodeError，经 ap exec 运行应得到原文并正常退出。该实验刻意构造旧编码条件，不能用来估计错误发生率。
+
+演示不更新个人统计，也不配置任何宿主。真正的命令会写入本地统计与归档。命令自身仍拥有原有的写文件、访问网络等副作用，请只运行你原本就要执行的命令。
+
+## 让工具规则真正参与执行
+
+```powershell
+ap sieve run --mod builtin:cargo-pytest-sieve -- cargo test
+ap mod install mods/tools/cargo-pytest-sieve
+ap sieve run --mod cargo-pytest-sieve -- cargo test
+```
+
+第一、三条为二选一，分别使用内置版本与当前目录中安装的版本。安装不自动开启规则。第二条需要源码目录。自定义目标目录不会自动加入查找范围。运行时只在当前目录的 `.ap/mods/tools/名称/ap-mod.toml` 查找用户显式指定的工具，支持 filter 和 sieve。不会执行清单里的 entrypoint，不会更改全局配置。此项仅适用于主程序的 `ap sieve run` 与 `ap sieve pipe`，不自动接管 `ap exec`、MCP、独立 sieve 程序或宿主。
+
+| 结果 | 含义 |
+|---|---|
+| `mode=mod:…` | 使用过滤后的正文，原文单独归档。 |
+| `fallback=unchanged` | 变换没有改变有效内容。 |
+| `fallback=budget` | 包含归档提示后，结果超过预算或输入大小。 |
+| `fallback=rejected` 或 `diagnostic` | 空结果、丢失清单声明的信号或丢失常见失败标记行，改用普通摘要。 |
+| `mode=unarchived` | 无法写入原文。只返回预算允许的内容，没有可用的回读 ID。 |
+
+回退提示位于摘要页脚。极小预算可以截断页脚。保护标记是启发式规则，无法涵盖所有测试框架、语言或自定义日志。原文保真范围是接收的 UTF-8 文本，命令的标准输出与错误输出按捕获顺序分块合并。普通用户输入可能被截断或含隐私，回读前检查目录和内容，不把日志带入提交。
+
+## 核对真实使用
+
+`ap gain --observed --since-hours 24 --json` 仅读取本地统计尾部，最多 32 MiB、250,000 条事件，按记录时间筛选。不给历史会话补标签，不把字节换算成收入或重试次数。保留旧的 `ap gain` 估算报表，两种口径分别查看。
+
+| 变量 | 可用的显式标签 |
+|---|---|
+| AP_HARNESS | codex、pi、antigravity、claude-code、opencode、terminal |
+| AP_MODEL_FAMILY | gpt、gemini、claude、deepseek、local |
+
+请在对应启动器的子进程中设置。未知或缺省值归入 unattributed。标签由调用方提供，不证明宿主已接入，更不证明某个模型表现更好。记录只覆盖实际写入统计的 exec 和 sieve 事件。旧的零字节 sieve 占位记录不纳入。nonzero 表示被记录为不成功的调用，可包含真实测试失败。mod_applied 只统计明确输出了变换结果的调用。输出字节记录正文及其归档提示，不含 JSON 封装。回滚时去掉 --mod 和标签即可，已有安装在未指定时不会启用。
+
+## 给维护者的复验路径
+
+```sh
+cargo test --test agent_replay
+cargo test --bin ap pi_accelerator_adversarial_metamorphic_and_live_ap_cli_suite
+```
+
+第二项需要 Node.js，可用带连字符的临时目录验证 Pi 的 cat、head、tail、sed 路径改写。运行已有的 Pi 扩展不会自动换用新模板。

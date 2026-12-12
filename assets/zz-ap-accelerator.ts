@@ -5102,7 +5102,7 @@ function accelerateSingleBashSegment(seg: string, toolName: string): string | un
 		const hasUnsafeOutsideQuotes = (s: string) => /[|;&><{}`]|\$\(/.test(s.replace(/'[^']*'|"[^"]*"/g, ""));
 		if (!hasUnsafeOutsideQuotes(sliceCore)) {
 			const sedM = sliceCore.match(
-				/^sed\s+-n\s+(?:'([^']+)'|"([^"]+)"|([^\s'"|;&]+))\s+(?:'([^']+)'|"([^"]+)"|([^\s'"|;&-]+))\s*$/,
+				/^sed\s+-n\s+(?:'([^']+)'|"([^"]+)"|([^\s'"|;&]+))\s+(?:'([^']+)'|"([^"]+)"|((?!-)[^\s'"|;&]+))\s*$/,
 			);
 			const sedRanges = sedM ? parseSedLineRanges(sedM[1] || sedM[2] || sedM[3] || "") : undefined;
 			if (sedM && sedRanges) {
@@ -5113,7 +5113,7 @@ function accelerateSingleBashSegment(seg: string, toolName: string): string | un
 			}
 			if (!/[|;&><{}`]|\$\(/.test(sliceCore)) {
 				const headM = sliceCore.match(
-					/^head\s+(?:(-c)\s*(\d+)|-n\s*(\d+)|-(\d+))\s+(?:'([^']+)'|"([^"]+)"|([^\s'"|;&>-]+))\s*$/,
+					/^head\s+(?:(-c)\s*(\d+)|-n\s*(\d+)|-(\d+))\s+(?:'([^']+)'|"([^"]+)"|((?!-)[^\s'"|;&>]+))\s*$/,
 				);
 				if (headM) {
 					const isBytes = Boolean(headM[1]);
@@ -5125,7 +5125,7 @@ function accelerateSingleBashSegment(seg: string, toolName: string): string | un
 							: `${cdLeadPfx}"${AP_BIN}" read "${f.replace(/"/g, '\\"')}" --lines 1-${n}${sliceWidthFlag}`;
 					}
 				}
-				const tailM = sliceCore.match(/^tail\s+(?:-n\s*(\d+)|-(\d+))\s+(?:'([^']+)'|"([^"]+)"|([^\s'"|;&-]+))\s*$/);
+				const tailM = sliceCore.match(/^tail\s+(?:-n\s*(\d+)|-(\d+))\s+(?:'([^']+)'|"([^"]+)"|((?!-)[^\s'"|;&]+))\s*$/);
 				if (tailM) {
 					const n = Number(tailM[1] || tailM[2]);
 					const f = tailM[3] || tailM[4] || tailM[5] || "";
@@ -5174,7 +5174,7 @@ function accelerateSingleBashSegment(seg: string, toolName: string): string | un
 		if (catStages && catStages.length >= 2) {
 			const catLhs = stripErr(catStages[0]);
 			const catM = !/[|;&><{}`]|\$\(/.test(catLhs)
-				? catLhs.match(/^cat\s+(?:'([^']+)'|"([^"]+)"|([^\s'"|;&-]+))$/)
+				? catLhs.match(/^cat\s+(?:'([^']+)'|"([^"]+)"|((?!-)[^\s'"|;&]+))$/)
 				: null;
 			const f = catM ? catM[1] || catM[2] || catM[3] || "" : "";
 			if (qPathOk(f)) {

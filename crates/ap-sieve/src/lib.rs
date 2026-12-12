@@ -107,6 +107,9 @@ struct Cli {
 enum SubCmd {
     /// Run a command and compress its output losslessly
     Run {
+        /// Apply a named local tool filter (ap only). Omit to use the standard digest.
+        #[arg(long = "mod", value_name = "NAME")]
+        tool_mod: Option<String>,
         #[arg(long)]
         json: bool,
         /// Maximum inline digest byte budget (UTF-8 safe, default: 8800 bytes / <8.8 KB)
@@ -117,6 +120,9 @@ enum SubCmd {
     },
     /// Read stdin and compress losslessly
     Pipe {
+        /// Apply a named local tool filter (ap only). Omit to use the standard digest.
+        #[arg(long = "mod", value_name = "NAME", conflicts_with_all = ["lines", "section", "query"])]
+        tool_mod: Option<String>,
         #[arg(long, default_value = "stdin")]
         label: String,
         /// Maximum inline digest byte budget (UTF-8 safe, default: 8800 bytes / <8.8 KB)
@@ -831,13 +837,14 @@ fn archive_stream(
     label: &str,
     exit_code: i32,
     elapsed_ms: f64,
-) -> String {
+) -> std::io::Result<String> {
     let mut hasher = Sha256::new();
     hasher.update(raw_text.as_bytes());
     let id = format!("{:x}", hasher.finalize())[..10].to_string();
     let raw_path = store.join(format!("{id}.raw"));
     let meta_path = store.join(format!("{id}.meta.json"));
-    let _ = write_file_atomic(&raw_path, raw_text.as_bytes());
+    fs::create_dir_all(store)?;
+    write_file_atomic(&raw_path, raw_text.as_bytes())?;
     let raw_lines = raw_text.lines().count();
     let meta = json!({
         "id": id,
@@ -857,7 +864,7 @@ fn archive_stream(
     if raw_text.len() >= 16_384 || id.as_bytes().first().copied().unwrap_or(0) % 8 == 0 {
         prune_ring_buffer(store, DEFAULT_MAX_STORE_BYTES);
     }
-    id
+    Ok(id)
 }
 
 fn format_pipe_table(rows: &[Vec<String>], max_rows: usize) -> String {
@@ -1832,15 +1839,16 @@ fn try_summarize_compiler(clean: &str) -> Option<String> {
 }
 
 fn try_summarize_test_output(clean: &str) -> Option<String> {
-    static TEST_RES: OnceLock<(Regex, Regex, Regex, Regex, Regex)> = OnceLock::new();
-    let (pass_re, fail_re, skip_re, summary_re, assert_re) = TEST_RES.get_or_init(|| {
+    static TEST_RES: OnceLock<(Regex, Regex, Regex, Regex, Regex, Regex)> = OnceLock::new();
+    let (pass_re, fail_re, skip_re, summary_re, assert_re, dotnet_summary_re) =
+        TEST_RES.get_or_init(|| {
         (
             Regex::new(
                 r"(?:^test\s+\S+\s+\.\.\.\s+ok\b|^---\s+PASS:\s+\S+|\bPASSED\b|^PASS\s+\S|^✔\s+|\bok\s+\d+\s+-)",
             )
             .unwrap(),
             Regex::new(
-                r"(?:^test\s+(\S+)\s+\.\.\.\s+FAILED\b|^---\s+FAIL:\s+(\S+)|^(?:FAIL|FAILED|ERROR)\s+(\S+)|^✖\s+(.+)|^not ok\s+\d+\s+-\s+(.+))",
+                r"(?:^test\s+(\S+)\s+\.\.\.\s+FAILED\b|^---\s+FAIL:\s+(\S+)|^(?:FAIL|FAILED|ERROR)\s+(\S+)|^✖\s+(.+)|^not ok\s+\d+\s+-\s+(.+)|(?i:^Failed\s+(.+?)\s+\[[^\]]+\]$)|^(\S+\.py::.+?)\s+(?:FAILED|ERROR)(?:\s+\[\s*\d+%\])?$)",
             )
             .unwrap(),
             Regex::new(r"(?:^test\s+\S+\s+\.\.\.\s+ignored\b|\bSKIPPED\b|^---\s+SKIP:)").unwrap(),
@@ -1849,19 +1857,25 @@ fn try_summarize_test_output(clean: &str) -> Option<String> {
             )
             .unwrap(),
             Regex::new(
-                r"(?i)(?:panicked at|assertion|expected|received|AssertionError|TypeError|ValueError|RuntimeError|Error:|^\s*E\s+|^\s*left:|^\s*right:)",
+                r"(?i)(?:panicked at|assert(?:ion)?(?:[.\s:]|$)|expected|actual|received|error message:|stack trace:|AssertionError|TypeError|ValueError|RuntimeError|Error:|^\s*E\s+|^\s*left:|^\s*right:)",
             )
             .unwrap(),
+            Regex::new(r"(?i)^(?:Failed|Passed|Skipped)!?\s*-\s*Failed:\s*(\d+)\s*,\s*Passed:\s*(\d+)\s*,\s*Skipped:\s*(\d+)\s*,\s*Total:\s*(\d+)(?:\s*,|\s+-|\s*$)").unwrap(),
         )
     });
 
     let lines: Vec<&str> = clean.lines().collect();
     let mut passed = 0usize;
     let mut failed_names: Vec<String> = Vec::new();
-    let mut failed_seen: HashSet<String> = HashSet::new();
+    let mut failed_seen = HashSet::new();
     let mut skipped = 0usize;
     let mut summary_lines: Vec<String> = Vec::new();
     let mut failure_snippets: Vec<String> = Vec::new();
+    // Each complete VSTest summary represents one run, including retries.
+    // Detailed lines can be missing or repeated, so never add them to these totals.
+    let mut dotnet_counts = None;
+    let mut other_failures = HashSet::new();
+    let mut pytest_seen = false;
 
     for (idx, &ln) in lines.iter().enumerate() {
         let tr = ln.trim();
@@ -1869,11 +1883,27 @@ fn try_summarize_test_output(clean: &str) -> Option<String> {
             continue;
         }
         if let Some(cap) = fail_re.captures(tr) {
-            let name = (1..=5)
-                .find_map(|g| cap.get(g).map(|m| m.as_str().trim()))
+            let name = cap
+                .iter()
+                .skip(1)
+                .flatten()
+                .next()
+                .map(|m| m.as_str().trim())
                 .unwrap_or(tr);
+            // Pytest can list the same node in verbose output and the final summary.
+            // Keep the full node for identity, including parameter IDs containing spaces.
+            let node = name.split_once(".py::").is_some();
+            let name = if node && tr.starts_with("FAILED ") {
+                tr[7..].split(" - ").next().unwrap_or(name).trim()
+            } else {
+                name
+            };
+            pytest_seen |= node;
+            if cap.get(6).is_none() {
+                other_failures.insert(name);
+            }
             let nm = trunc_chars(name, 100);
-            if failed_seen.insert(nm.clone()) {
+            if failed_seen.insert(name) {
                 failed_names.push(nm);
             }
             if failure_snippets.len() < 8 {
@@ -1903,7 +1933,20 @@ fn try_summarize_test_output(clean: &str) -> Option<String> {
         } else if skip_re.is_match(tr) {
             skipped += 1;
         }
-        if summary_re.is_match(tr) && summary_lines.len() < 4 {
+        if let Some(cap) = dotnet_summary_re.captures(tr) {
+            let parse = |i: usize| cap[i].parse::<usize>().ok();
+            let (f, p, s, total) = (parse(1)?, parse(2)?, parse(3)?, parse(4)?);
+            if f.checked_add(p)?.checked_add(s)? != total {
+                return None;
+            }
+            let (failed, passed, skipped) = dotnet_counts.get_or_insert((0usize, 0usize, 0usize));
+            *failed = failed.checked_add(f)?;
+            *passed = passed.checked_add(p)?;
+            *skipped = skipped.checked_add(s)?;
+            if summary_lines.len() < 4 {
+                summary_lines.push(format!("  {}", trunc_chars(tr, 140)));
+            }
+        } else if summary_re.is_match(tr) && summary_lines.len() < 4 {
             summary_lines.push(format!("  {}", trunc_chars(tr, 140)));
         }
     }
@@ -1929,15 +1972,27 @@ fn try_summarize_test_output(clean: &str) -> Option<String> {
         }
     }
 
-    let has_runner_signal =
-        !summary_lines.is_empty() || passed >= 3 || (passed >= 1 && !failed_names.is_empty());
+    let has_runner_signal = pytest_seen
+        || !summary_lines.is_empty()
+        || passed >= 3
+        || (passed >= 1 && !failed_names.is_empty());
     if !has_runner_signal {
         return None;
     }
 
+    let (failed_count, passed, skipped) = if let Some((f, p, s)) = dotnet_counts {
+        (
+            f.checked_add(other_failures.len())?,
+            p.checked_add(passed)?,
+            s.checked_add(skipped)?,
+        )
+    } else {
+        (failed_names.len(), passed, skipped)
+    };
+
     let mut out = vec![format!(
         "Test Runner Digest (passed={passed}, failed={}, skipped={skipped} across {} lines):",
-        failed_names.len(),
+        failed_count,
         lines.len()
     )];
     if !failed_names.is_empty() {
@@ -3405,6 +3460,13 @@ pub fn compress_stream_in(
     )
 }
 
+/// Compiled by the parent CLI. This crate does not load files or run a shell for a filter.
+pub struct ToolFilter {
+    pub name: String,
+    pub apply: Box<dyn Fn(&str) -> String>,
+    pub preserve: Vec<String>,
+}
+
 pub fn compress_stream_with_budget(
     store: &Path,
     raw_text: &str,
@@ -3413,16 +3475,109 @@ pub fn compress_stream_with_budget(
     elapsed_ms: f64,
     inline_budget_bytes: usize,
 ) -> SieveResult {
+    compress_with_filter(
+        store,
+        raw_text,
+        label,
+        exit_code,
+        elapsed_ms,
+        inline_budget_bytes,
+        None,
+    )
+}
+
+// A fixture's literal signals cannot cover names in another project. If a filter
+// drops a live failure marker (e.g. max_lines cuts the middle), use the normal
+// digest instead. Limit the lookup set to the bounded candidate body.
+fn kept_diagnostics(input: &str, candidate: &str) -> bool {
+    static MARKERS: OnceLock<Regex> = OnceLock::new();
+    let markers=MARKERS.get_or_init(||Regex::new(
+        r"(?i)(?:\bFAILED\b|\bERROR\b|AssertionError|panicked at|^\s*(?:expected|actual|left|right):)"
+    ).unwrap());
+    let lines: HashSet<&str> = candidate.lines().map(str::trim).collect();
+    input
+        .lines()
+        .all(|line| !markers.is_match(line) || lines.contains(line.trim()))
+}
+
+pub fn compress_with_filter(
+    store: &Path,
+    raw_text: &str,
+    label: &str,
+    exit_code: i32,
+    elapsed_ms: f64,
+    inline_budget_bytes: usize,
+    filter: Option<&ToolFilter>,
+) -> SieveResult {
     let budget = if inline_budget_bytes == 0 {
         DEFAULT_INLINE_BUDGET_BYTES
     } else {
         inline_budget_bytes
     };
     let raw_bytes = raw_text.len();
-    let item_id = archive_stream(store, raw_text, label, exit_code, elapsed_ms);
+    let item_id = match archive_stream(store, raw_text, label, exit_code, elapsed_ms) {
+        Ok(id) => id,
+        Err(err) => {
+            eprintln!("[sieve] archive unavailable: {err}");
+            let rendered = enforce_inline_budget(raw_text, "[sieve: archive unavailable]", budget);
+            return SieveResult {
+                id: String::new(),
+                mode: "unarchived".into(),
+                exit_code,
+                raw_bytes,
+                digest_bytes: rendered.len(),
+                saved_pct: 0.0,
+                raw_tokens_est: est_tokens(raw_text),
+                digest_tokens_est: est_tokens(&rendered),
+                rendered,
+            };
+        }
+    };
+
+    // Always archive the original, never the transformed result. Do not present a
+    // verified fixture as a live match unless the current input really changed.
+    let mut filter_status = String::new();
+    if let Some(f) = filter {
+        let cleaned = strip_ansi(raw_text);
+        let body = (f.apply)(&cleaned);
+        let footer = format!(
+            "[sieve id={item_id} | mod={} | exit={exit_code} | peek: ap sieve peek {item_id}]",
+            f.name
+        );
+        let kept = f
+            .preserve
+            .iter()
+            .all(|signal| !cleaned.contains(signal) || body.contains(signal));
+        let status = if body.trim().is_empty() || !kept {
+            "rejected"
+        } else if body.trim_end() == cleaned.trim_end() {
+            "unchanged"
+        } else if body.len().saturating_add(1 + footer.len()) > budget.min(raw_bytes) {
+            "budget"
+        } else if !kept_diagnostics(&cleaned, &body) {
+            "diagnostic"
+        } else {
+            let rendered = format!("{body}\n{footer}");
+            let digest_bytes = rendered.len();
+            return SieveResult {
+                id: item_id,
+                mode: format!("mod:{}", f.name),
+                exit_code,
+                raw_bytes,
+                digest_bytes,
+                saved_pct: ((1.0 - digest_bytes as f64 / raw_bytes as f64) * 1000.0).round() / 10.0,
+                raw_tokens_est: est_tokens(raw_text),
+                digest_tokens_est: est_tokens(&rendered),
+                rendered,
+            };
+        };
+        filter_status = format!(" | mod={} fallback={status}", f.name);
+    }
 
     if raw_bytes <= PASSTHROUGH_BYTES && raw_bytes.saturating_add(96) <= budget {
-        let footer = format!("[sieve id={item_id} | exit={exit_code} | {raw_bytes}B passthrough]");
+        let footer = format!(
+            "[sieve id={item_id} | exit={exit_code} | {raw_bytes}B passthrough{filter_status}]"
+        );
         let rendered = enforce_inline_budget(raw_text.trim_end(), &footer, budget);
         let digest_bytes = rendered.len();
         return SieveResult {
@@ -3473,7 +3628,7 @@ pub fn compress_stream_with_budget(
 
     let raw_tok = est_tokens(raw_text);
     let footer = format!(
-        "[sieve id={item_id} | kind={kind} | exit={exit_code} | raw={raw_bytes}B (~{raw_tok} tok) | peek: ap sieve peek {item_id} --lines A:B | --section <H> | --grep REGEX]"
+        "[sieve id={item_id} | kind={kind}{filter_status} | exit={exit_code} | raw={raw_bytes}B (~{raw_tok} tok) | peek: ap sieve peek {item_id} --lines A:B | --section <H> | --grep REGEX]"
     );
     let rendered = enforce_inline_budget(&body_summary, &footer, budget);
     let dig_bytes = rendered.len();
@@ -3754,6 +3909,14 @@ fn normalize_sieve_cli_args(args: &[String]) -> Vec<String> {
 }
 
 pub fn run_cli(args: &[String]) -> i32 {
+    run_cli_with(args, |_| Err("Use ap sieve for tool Mods".into()), |_| {})
+}
+
+pub fn run_cli_with(
+    args: &[String],
+    load: fn(&str) -> Result<ToolFilter, String>,
+    mut observe: impl FnMut(&SieveResult),
+) -> i32 {
     let norm_args = normalize_sieve_cli_args(args);
     let cli = match Cli::try_parse_from(&norm_args) {
         Ok(c) => c,
@@ -3765,8 +3928,21 @@ pub fn run_cli(args: &[String]) -> i32 {
     };
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
+    // Resolve before running the user's command or consuming its stdin.
+    let requested = match &cli.subcmd {
+        SubCmd::Run { tool_mod, .. } | SubCmd::Pipe { tool_mod, .. } => tool_mod.as_deref(),
+        _ => None,
+    };
+    let filter = match requested.map(load).transpose() {
+        Ok(filter) => filter,
+        Err(e) => {
+            eprintln!("[sieve] {e}");
+            return 2;
+        }
+    };
     match cli.subcmd {
         SubCmd::Run {
+            tool_mod: _,
             json: as_json,
             inline_budget,
             cmd,
@@ -3833,14 +4009,16 @@ pub fn run_cli(args: &[String]) -> i32 {
                 .cloned()
                 .collect::<Vec<_>>()
                 .join(" ");
-            let res = compress_stream_with_budget(
+            let res = compress_with_filter(
                 &store,
                 &combined,
                 &label,
                 code,
                 elapsed_ms,
                 inline_budget,
+                filter.as_ref(),
             );
+            observe(&res);
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
             } else {
@@ -3849,6 +4027,7 @@ pub fn run_cli(args: &[String]) -> i32 {
             code
         }
         SubCmd::Pipe {
+            tool_mod: _,
             label,
             inline_budget,
             lines,
@@ -3858,7 +4037,10 @@ pub fn run_cli(args: &[String]) -> i32 {
         } => {
             let store = store_dir(&cwd);
             let mut raw = String::new();
-            let _ = std::io::stdin().read_to_string(&mut raw);
+            if let Err(e) = std::io::stdin().read_to_string(&mut raw) {
+                emit_err(as_json, &format!("[sieve] could not read UTF-8 input: {e}"));
+                return 1;
+            }
             if lines.is_some() || section.is_some() || query.is_some() {
                 let cache_dir = store.join("digest_cache");
                 let seed = format!("pipe:{label}:{}", cache_key_sha256(&raw));
@@ -3914,7 +4096,9 @@ pub fn run_cli(args: &[String]) -> i32 {
                     }
                 }
             }
-            let res = compress_stream_with_budget(&store, &raw, &label, 0, 0.0, inline_budget);
+            let res =
+                compress_with_filter(&store, &raw, &label, 0, 0.0, inline_budget, filter.as_ref());
+            observe(&res);
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
             } else {
@@ -4372,6 +4556,121 @@ pub fn run_cli(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summarizes_dotnet_test_counts_names_and_failure_details() {
+        let mut lines = vec!["Test run for Example.Tests".to_string()];
+        for i in 1..=240 {
+            lines.push(format!(
+                "  Passed Example.Tests.CatalogTests.Item{i:03} [< 1 ms]"
+            ));
+        }
+        lines.extend([
+            "  Failed Example.Tests.CatalogTests.RejectsUnknown [1 ms]".to_string(),
+            "    Error Message:".to_string(),
+            "     Assert.Equal() Failure: Values differ".to_string(),
+            "     Expected: \"known\"".to_string(),
+            "     Actual:   \"unknown\"".to_string(),
+            "    Stack Trace:".to_string(),
+            "     at CatalogTests.RejectsUnknown() in CatalogTests.cs:line 42".to_string(),
+            String::new(),
+            "  Failed Example.Tests.StorageTests.ReloadsState [2 ms]".to_string(),
+            "    Error Message:".to_string(),
+            "     Assert.True() Failure".to_string(),
+            "     Expected: True".to_string(),
+            "     Actual:   False".to_string(),
+            "    Stack Trace:".to_string(),
+            "     at StorageTests.ReloadsState() in StorageTests.cs:line 81".to_string(),
+            "  Skipped Example.Tests.HttpTests.RequiresNetwork [1 ms]".to_string(),
+            "Failed!  - Failed:     2, Passed:   240, Skipped:     1, Total:   243, Duration: 382 ms - Example.Tests.dll (net8.0)".to_string(),
+        ]);
+
+        let digest = try_summarize_test_output(&lines.join("\n"))
+            .expect("expected .NET console test digest");
+        assert!(
+            digest.contains("passed=240, failed=2, skipped=1"),
+            "{digest}"
+        );
+        assert!(
+            digest.contains("CatalogTests.RejectsUnknown")
+                && digest.contains("StorageTests.ReloadsState"),
+            "missing all failed test names:\n{digest}"
+        );
+        assert!(
+            digest.contains("Failed Tests (2): Example.Tests.CatalogTests.RejectsUnknown, Example.Tests.StorageTests.ReloadsState"),
+            "failure names should exclude duration suffixes:\n{digest}"
+        );
+        assert!(
+            digest.contains("Assert.Equal() Failure")
+                && digest.contains("Assert.True() Failure")
+                && digest.contains("CatalogTests.cs:line 42")
+                && digest.contains("StorageTests.cs:line 81"),
+            "missing failure message or stack detail:\n{digest}"
+        );
+    }
+
+    #[test]
+    fn aggregates_dotnet_summary_counts_across_test_assemblies() {
+        let raw = concat!(
+            "  Failed Example.AlphaTests.ParserTests.RejectsInvalid [2 ms]\n",
+            "    Error Message:\n",
+            "     Assert.True() Failure\n",
+            "Failed!  - Failed: 1, Passed: 4, Skipped: 0, Total: 5, Duration: 12 ms - AlphaTests.dll (net8.0)\n",
+            "Passed!  - Failed: 0, Passed: 7, Skipped: 2, Total: 9, Duration: 18 ms - BetaTests.dll (net8.0)\n",
+        );
+
+        let digest = try_summarize_test_output(raw).expect("expected .NET test digest");
+        assert!(
+            digest.contains("passed=11, failed=1, skipped=2"),
+            "{digest}"
+        );
+        assert!(digest.contains("ParserTests.RejectsInvalid"), "{digest}");
+    }
+
+    #[test]
+    fn dotnet_retries_count_completed_runs_and_keep_distinct_names() {
+        let raw = concat!(
+            "  Failed Cart.Tests.Price [1 ms]\n",
+            "Failed! - Failed: 1, Passed: 0, Skipped: 0, Total: 1, Duration: 1 ms - Cart.dll (net8.0)\n",
+            "  Failed Cart.Tests.Price [2 ms]\n",
+            "Failed! - Failed: 1, Passed: 0, Skipped: 0, Total: 1, Duration: 2 ms - Cart.dll (net8.0)\n",
+            "Passed! - Failed: 0, Passed: 1, Skipped: 0, Total: 1, Duration: 1 ms - Cart.dll (net8.0)\n",
+        );
+        let digest = try_summarize_test_output(raw).unwrap();
+        assert!(digest.contains("passed=1, failed=2, skipped=0"), "{digest}");
+        assert!(
+            digest.contains("Failed Tests (1): Cart.Tests.Price\n"),
+            "{digest}"
+        );
+        for bad in [
+            "Failed! - Failed: 1, Passed: 2, Skipped: 0, Total: 1",
+            "Failed! - Failed: 999999999999999999999999999, Passed: 0, Skipped: 0, Total: 1",
+        ] {
+            assert!(try_summarize_test_output(bad).is_none());
+        }
+    }
+
+    #[test]
+    fn dotnet_test_parser_ignores_truncated_and_unrelated_lines() {
+        let truncated = concat!(
+            "  Failed Example.Tests.ParserTests.RejectsInvalid [2 ms]\n",
+            "    Error Message:\n",
+            "     Assert.True() Failure\n",
+        );
+        assert!(
+            try_summarize_test_output(truncated).is_none(),
+            "truncated output without a runner summary must not fabricate counts"
+        );
+
+        let unrelated = concat!(
+            "The previous build failed while reading a file called Passed.txt\n",
+            "No test summary is present.\n"
+        );
+        assert!(
+            try_summarize_test_output(unrelated).is_none(),
+            "ordinary prose must not be classified as .NET test output"
+        );
+    }
 
     #[test]
     fn compiler_digest_handles_single_rust_error_and_go_errors() {

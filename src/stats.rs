@@ -42,6 +42,10 @@ impl Drop for ApHomeTestGuard {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_family: Option<String>,
     pub ts: u64,
     pub kind: String,
     pub raw_bytes: u64,
@@ -61,12 +65,15 @@ pub struct StatEvent {
 #[derive(Parser, Debug)]
 #[command(
     name = "stats",
-    about = "Show local token savings, log compression & Windows execution crashes prevented"
+    about = "See observed output sizes or estimates from local activity"
 )]
 struct StatsCli {
     /// Emit machine-readable JSON summary
     #[arg(long)]
     json: bool,
+    /// Inspect measured exec/sieve bytes and Mod hits without reading agent sessions
+    #[arg(long, conflicts_with = "reset")]
+    observed: bool,
     /// Reset local stats ledger
     #[arg(long)]
     reset: bool,
@@ -157,6 +164,9 @@ fn record_event_inner(
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let ev = StatEvent {
+        harness: label(std::env::var("AP_HARNESS").ok().as_deref(), HARNESSES).map(str::to_owned),
+        model_family: label(std::env::var("AP_MODEL_FAMILY").ok().as_deref(), FAMILIES)
+            .map(str::to_owned),
         ts,
         kind: kind.to_string(),
         raw_bytes,
@@ -528,7 +538,7 @@ pub fn render_gain_scorecard(summary: &SavingsSummary, cross: &CrossHarnessGain)
     );
     lines.push(format!("  Harnesses Detected   : {harnesses}"));
     lines.push(format!(
-        "  Tokens Saved         : ~{} ({} diet + {} retry avoided)",
+        "  Estimated token delta: ~{} ({} diet + {} retry avoided)",
         fmt_human_count(cross.context_tokens_saved),
         fmt_human_count(cross.context_direct_tokens_saved),
         fmt_human_count(summary.retry_tokens_avoided)
@@ -547,7 +557,7 @@ pub fn render_gain_scorecard(summary: &SavingsSummary, cross: &CrossHarnessGain)
         cross.kv_cache_cold_drops
     ));
     lines.push(format!(
-        "  Prevented Derailments: {} total ({} Windows heals, {} quality gates)",
+        "  Recorded actions     : {} total ({} Windows heals, {} quality gates)",
         cross.prevented_derailments, summary.windows_heals, summary.quality_gates
     ));
     lines.push(format!(
@@ -563,6 +573,97 @@ pub fn render_gain_scorecard(summary: &SavingsSummary, cross: &CrossHarnessGain)
     lines.join("\n")
 }
 
+// Explicit, bounded origin labels only. Never copy free-form environment strings,
+// command text, account names or session IDs into an attribution label.
+const HARNESSES: &[&str] = &[
+    "codex",
+    "pi",
+    "antigravity",
+    "claude-code",
+    "opencode",
+    "terminal",
+];
+const FAMILIES: &[&str] = &["gpt", "claude", "gemini", "deepseek", "local"];
+
+fn label(value: Option<&str>, allowed: &'static [&'static str]) -> Option<&'static str> {
+    allowed.iter().copied().find(|item| Some(*item) == value)
+}
+
+#[derive(Default, Serialize)]
+struct Observed {
+    harness: &'static str,
+    model_family: &'static str,
+    command: &'static str,
+    calls: u64,
+    nonzero: u64,
+    input_bytes: u64,
+    returned_bytes: u64,
+    mod_applied: u64,
+}
+
+fn observed_report(events: &[StatEvent]) -> Vec<Observed> {
+    let mut groups = BTreeMap::new();
+    for ev in events {
+        let command = match ev.kind.as_str() {
+            "exec" => "exec",
+            // Old dispatch records included list/search actions with zero placeholders.
+            "sieve" if ev.raw_bytes > 0 || ev.out_bytes > 0 => "sieve",
+            _ => continue,
+        };
+        let harness = label(ev.harness.as_deref(), HARNESSES).unwrap_or("unattributed");
+        let model_family = label(ev.model_family.as_deref(), FAMILIES).unwrap_or("unattributed");
+        let row = groups
+            .entry((harness, model_family, command))
+            .or_insert_with(|| Observed {
+                harness,
+                model_family,
+                command,
+                ..Default::default()
+            });
+        row.calls += 1;
+        row.nonzero += u64::from(ev.ok == Some(false));
+        row.input_bytes = row.input_bytes.saturating_add(ev.raw_bytes);
+        row.returned_bytes = row.returned_bytes.saturating_add(ev.out_bytes);
+        row.mod_applied += u64::from(command == "sieve" && ev.note.starts_with("mod:"));
+    }
+    groups.into_values().collect()
+}
+
+fn print_observed(cli: &StatsCli) {
+    let events = read_recent_stats_events(
+        cli.home.as_deref(),
+        MAX_STATS_READ_BYTES,
+        MAX_STATS_EVENTS,
+        cli.since_hours,
+    );
+    let rows = observed_report(&events);
+    if cli.json {
+        println!(
+            "{}",
+            json!({"since_hours":cli.since_hours,"rows":rows,"max_events":MAX_STATS_EVENTS,"max_read_bytes":MAX_STATS_READ_BYTES})
+        );
+        return;
+    }
+    println!("Local observations / explicit labels only / recent journal tail");
+    if rows.is_empty() {
+        println!("No measured commands yet. Try ap sieve run -- cargo test in a Rust project.");
+    }
+    for r in rows {
+        println!(
+            "{} / {} / {}   {} calls   {} nonzero   {} B -> {} B   {} Mod hits",
+            r.harness,
+            r.model_family,
+            r.command,
+            r.calls,
+            r.nonzero,
+            r.input_bytes,
+            r.returned_bytes,
+            r.mod_applied
+        );
+    }
+    println!("A call is not a completed task. Nonzero can mean a test failed. See AP_HARNESS and AP_MODEL_FAMILY.");
+}
+
 pub fn run_cli(args: &[String]) -> i32 {
     let is_gain = args.first().map(|s| s.as_str()) == Some("gain");
     let cli = match StatsCli::try_parse_from(args) {
@@ -573,6 +674,10 @@ pub fn run_cli(args: &[String]) -> i32 {
             return code;
         }
     };
+    if cli.observed {
+        print_observed(&cli);
+        return 0;
+    }
     let path = stats_file_path(cli.home.as_deref());
     if cli.reset {
         let _ = fs::remove_file(&path);
@@ -599,6 +704,9 @@ pub fn run_cli(args: &[String]) -> i32 {
             );
         } else {
             println!("{}", render_gain_scorecard(&summary, &cross));
+            println!(
+                "For measured bytes by explicit host and model labels, run ap gain --observed."
+            );
         }
         return 0;
     }
@@ -623,7 +731,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         summary.total_calls
     );
     println!(
-        "  Thinking Derailments Healed  : {} Windows/shell crashes prevented before retry loops",
+        "  Windows and shell actions   : {} recorded (not confirmed retries)",
         summary.windows_heals
     );
     println!(
@@ -746,6 +854,8 @@ mod tests {
 
         let lines = [
             serde_json::to_string(&StatEvent {
+                harness: None,
+                model_family: None,
                 ts: now,
                 kind: "sieve".to_string(),
                 raw_bytes: 400_000,
@@ -760,6 +870,8 @@ mod tests {
             })
             .unwrap(),
             serde_json::to_string(&StatEvent {
+                harness: None,
+                model_family: None,
                 ts: now,
                 kind: "exec".to_string(),
                 raw_bytes: 80_000,
@@ -773,6 +885,8 @@ mod tests {
             })
             .unwrap(),
             serde_json::to_string(&StatEvent {
+                harness: None,
+                model_family: None,
                 ts: now,
                 kind: "bad/cmd --token=SECRET_KIND_8822".to_string(),
                 raw_bytes: 20_000,
@@ -787,6 +901,8 @@ mod tests {
             .unwrap(),
             // Stale event (>48h old): included when since_hours=None, excluded when since_hours=Some(24)
             serde_json::to_string(&StatEvent {
+                harness: None,
+                model_family: None,
                 ts: old_ts,
                 kind: "atlas".to_string(),
                 raw_bytes: 1_000_000,
@@ -871,6 +987,8 @@ mod tests {
             .unwrap()
             .as_secs();
         let giant_scan = StatEvent {
+            harness: None,
+            model_family: None,
             ts: now,
             kind: "ls".to_string(),
             raw_bytes: 10_000_000_000,
@@ -908,6 +1026,6 @@ mod tests {
         let scorecard = render_gain_scorecard(&summary, &cross);
         assert!(scorecard.contains("ap gain"));
         assert!(scorecard.contains("KV Prompt Cache Hit"));
-        assert!(scorecard.contains("Prevented Derailments"));
+        assert!(scorecard.contains("Recorded actions"));
     }
 }

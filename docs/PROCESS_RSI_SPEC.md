@@ -1,5 +1,7 @@
 # Process-RSI Technical Specification (`ap` v3.0.0-rc1)
 
+[Replay and live filter selection](REPLAY.md)
+
 [English](./PROCESS_RSI_SPEC.md) · [简体中文](./PROCESS_RSI_SPEC.zh-CN.md) · [Architecture](./ARCHITECTURE.md) · [Benchmarks](./BENCHMARKS.md) · [AGENTS.md](../AGENTS.md)
 
 This specification defines the machine-verifiable contracts for `ap relay`, `ap gain`, `ap mine`, the declarative 3-layer Mod engine (`src/mod_cmd.rs`), and the automated PR Judge (`.github/workflows/verify-mod-pr.yml`).

@@ -1,5 +1,7 @@
 # Process-RSI 技术规范（`ap` v3.0.0-rc1）
 
+[回放与运行时过滤器选择](REPLAY.zh-CN.md)
+
 [English](./PROCESS_RSI_SPEC.md) · [简体中文](./PROCESS_RSI_SPEC.zh-CN.md) · [架构设计](./ARCHITECTURE.zh-CN.md) · [实测基准](./BENCHMARKS.md) · [AGENTS.md](../AGENTS.md)
 
 本规范定义 `ap relay`、`ap gain`、`ap mine`、声明式三层 Mod 引擎（`src/mod_cmd.rs`）以及自动化 PR 评审门禁（`.github/workflows/verify-mod-pr.yml`）的可机检工程契约。
