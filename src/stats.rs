@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -329,12 +329,14 @@ pub fn compute_savings_summary_from_events(
 
 const MAX_STATS_READ_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_STATS_EVENTS: usize = 250_000;
+pub const MAX_CONTEXT_RAW_BYTES_PER_EVENT: u64 = 64 * 1024;
 
-/// Read local `stats.jsonl` and compute an anonymized `SavingsSummary` (100% offline).
-pub fn compute_savings_summary(
+pub(crate) fn read_recent_stats_events(
     home_override: Option<&str>,
+    max_bytes: u64,
+    max_events: usize,
     since_hours: Option<u64>,
-) -> SavingsSummary {
+) -> Vec<StatEvent> {
     let path = stats_file_path(home_override);
     let now_s = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -345,10 +347,21 @@ pub fn compute_savings_summary(
     let mut events: Vec<StatEvent> = Vec::new();
     if let Ok(sm) = fs::symlink_metadata(&path) {
         if !sm.file_type().is_symlink() && sm.is_file() {
-            if let Ok(file) = fs::File::open(&path) {
-                let mut reader = BufReader::new(file.take(MAX_STATS_READ_BYTES));
+            if let Ok(mut file) = fs::File::open(&path) {
+                let file_len = sm.len();
+                let mut skipped_partial = false;
+                if file_len > max_bytes {
+                    let seek_pos = file_len.saturating_sub(max_bytes);
+                    if file.seek(SeekFrom::Start(seek_pos)).is_ok() && seek_pos > 0 {
+                        skipped_partial = true;
+                    }
+                }
+                let mut reader = BufReader::new(file.take(max_bytes));
                 let mut line = String::new();
-                while events.len() < MAX_STATS_EVENTS {
+                if skipped_partial {
+                    let _ = reader.read_line(&mut line);
+                }
+                while events.len() < max_events {
                     line.clear();
                     match reader.read_line(&mut line) {
                         Ok(0) | Err(_) => break,
@@ -364,8 +377,36 @@ pub fn compute_savings_summary(
             }
         }
     }
+    events
+}
 
+/// Read local `stats.jsonl` and compute an anonymized `SavingsSummary` (100% offline).
+pub fn compute_savings_summary(
+    home_override: Option<&str>,
+    since_hours: Option<u64>,
+) -> SavingsSummary {
+    let events = read_recent_stats_events(
+        home_override,
+        MAX_STATS_READ_BYTES,
+        MAX_STATS_EVENTS,
+        since_hours,
+    );
     compute_savings_summary_from_events(&events, since_hours)
+}
+
+pub fn compute_context_capped_summary_from_events(
+    events: &[StatEvent],
+    since_hours: Option<u64>,
+) -> SavingsSummary {
+    let capped: Vec<StatEvent> = events
+        .iter()
+        .map(|ev| {
+            let mut copy = ev.clone();
+            copy.raw_bytes = ev.raw_bytes.min(MAX_CONTEXT_RAW_BYTES_PER_EVENT);
+            copy
+        })
+        .collect();
+    compute_savings_summary_from_events(&capped, since_hours)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -377,6 +418,12 @@ pub struct CrossHarnessGain {
     pub turns_with_usage: u64,
     pub kv_cache_cold_drops: u64,
     pub prevented_derailments: u64,
+    pub context_raw_bytes: u64,
+    pub context_direct_tokens_saved: u64,
+    pub context_tokens_saved: u64,
+    pub context_compression_pct: f64,
+    pub context_wall_time_saved_secs: f64,
+    pub context_usd_saved: ModelTierUsdSavings,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -406,6 +453,13 @@ pub fn compute_cross_harness_gain(
         } else {
             Vec::new()
         };
+    let events = read_recent_stats_events(
+        home_override,
+        MAX_STATS_READ_BYTES,
+        MAX_STATS_EVENTS,
+        summary.since_hours,
+    );
+    let ctx_summary = compute_context_capped_summary_from_events(&events, summary.since_hours);
     let usage = &report["usage_summary"];
     CrossHarnessGain {
         harnesses_detected,
@@ -415,6 +469,12 @@ pub fn compute_cross_harness_gain(
         turns_with_usage: usage["turns_with_usage"].as_u64().unwrap_or(0),
         kv_cache_cold_drops: usage["kv_cache_cold_drops"].as_u64().unwrap_or(0),
         prevented_derailments: summary.windows_heals.saturating_add(summary.quality_gates),
+        context_raw_bytes: ctx_summary.raw_bytes,
+        context_direct_tokens_saved: ctx_summary.direct_tokens_saved,
+        context_tokens_saved: ctx_summary.estimated_total_tokens_saved,
+        context_compression_pct: ctx_summary.compression_pct,
+        context_wall_time_saved_secs: ctx_summary.estimated_wall_time_saved_secs,
+        context_usd_saved: ctx_summary.estimated_usd_saved,
     }
 }
 
@@ -469,15 +529,15 @@ pub fn render_gain_scorecard(summary: &SavingsSummary, cross: &CrossHarnessGain)
     lines.push(format!("  Harnesses Detected   : {harnesses}"));
     lines.push(format!(
         "  Tokens Saved         : ~{} ({} diet + {} retry avoided)",
-        fmt_human_count(summary.estimated_total_tokens_saved),
-        fmt_human_count(summary.direct_tokens_saved),
+        fmt_human_count(cross.context_tokens_saved),
+        fmt_human_count(cross.context_direct_tokens_saved),
         fmt_human_count(summary.retry_tokens_avoided)
     ));
     lines.push(format!(
         "  Est. USD Saved       : Gemini ${:.2} | GPT ${:.2} | Claude ${:.2} (+${:.2} KV cache)",
-        summary.estimated_usd_saved.gemini_usd,
-        summary.estimated_usd_saved.gpt_usd,
-        summary.estimated_usd_saved.claude_usd,
+        cross.context_usd_saved.gemini_usd,
+        cross.context_usd_saved.gpt_usd,
+        cross.context_usd_saved.claude_usd,
         cross.cache_savings_usd
     ));
     lines.push(format!(
@@ -492,10 +552,10 @@ pub fn render_gain_scorecard(summary: &SavingsSummary, cross: &CrossHarnessGain)
     ));
     lines.push(format!(
         "  Log Clutter Filtered : {} -> {} (-{:.1}%, ~{} saved)",
-        fmt_human_bytes(summary.raw_bytes),
+        fmt_human_bytes(cross.context_raw_bytes),
         fmt_human_bytes(summary.emitted_bytes),
-        summary.compression_pct,
-        fmt_human_dur(summary.estimated_wall_time_saved_secs)
+        cross.context_compression_pct,
+        fmt_human_dur(cross.context_wall_time_saved_secs)
     ));
     lines.push(
         "+----------------------------------------------------------------------+".to_string(),
@@ -801,11 +861,40 @@ mod tests {
     }
 
     #[test]
-    fn gain_json_remains_backward_compatible_with_savings_summary_and_renders_scorecard() {
+    fn gain_json_remains_backward_compatible_with_savings_summary_and_caps_disk_scans() {
         let dir = tempfile::tempdir().unwrap();
-        let home_s = dir.path().to_string_lossy().to_string();
+        let home = dir.path();
+        let stats_dir = home.join(".agent-primitives");
+        fs::create_dir_all(&stats_dir).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let giant_scan = StatEvent {
+            ts: now,
+            kind: "ls".to_string(),
+            raw_bytes: 10_000_000_000,
+            out_bytes: 512,
+            win_heals: 0,
+            guards: 0,
+            note: "du".to_string(),
+            ok: Some(true),
+            ms: Some(15),
+            err: None,
+        };
+        fs::write(
+            stats_dir.join("stats.jsonl"),
+            format!("{}\n", serde_json::to_string(&giant_scan).unwrap()),
+        )
+        .unwrap();
+
+        let home_s = home.to_string_lossy().to_string();
         let summary = compute_savings_summary(Some(&home_s), None);
         let cross = compute_cross_harness_gain(Some(&home_s), &summary);
+        assert_eq!(cross.context_raw_bytes, MAX_CONTEXT_RAW_BYTES_PER_EVENT);
+        assert!(cross.context_tokens_saved <= MAX_CONTEXT_RAW_BYTES_PER_EVENT / 4);
+        assert!(cross.context_usd_saved.gemini_usd < 0.05);
+
         let payload = GainSummaryJson {
             summary: summary.clone(),
             cross_harness: cross.clone(),

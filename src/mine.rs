@@ -1,10 +1,8 @@
 use crate::audit::{audit_home_ex, default_home_dir, Counters};
-use crate::stats::{stats_file_path, StatEvent};
+use crate::stats::read_recent_stats_events;
 use clap::{Parser, ValueEnum};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 
 const MAX_MINE_STATS_BYTES: u64 = 16 * 1024 * 1024;
@@ -88,44 +86,29 @@ pub struct KindAgg {
 }
 
 fn read_stats_aggregates(home_override: Option<&str>) -> (u64, BTreeMap<String, KindAgg>) {
-    let path = stats_file_path(home_override);
+    let events = read_recent_stats_events(
+        home_override,
+        MAX_MINE_STATS_BYTES,
+        MAX_MINE_STATS_EVENTS,
+        None,
+    );
     let mut aggs: BTreeMap<String, KindAgg> = BTreeMap::new();
-    let mut total = 0u64;
-
-    if let Ok(meta) = fs::symlink_metadata(&path) {
-        if !meta.file_type().is_symlink() && meta.is_file() {
-            if let Ok(file) = File::open(&path) {
-                let mut reader = BufReader::new(file.take(MAX_MINE_STATS_BYTES));
-                let mut line = String::new();
-                while total < MAX_MINE_STATS_EVENTS as u64 {
-                    line.clear();
-                    match reader.read_line(&mut line) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
-                            if let Ok(ev) = serde_json::from_str::<StatEvent>(line.trim_end()) {
-                                total = total.saturating_add(1);
-                                let key = sanitize_tool_slug(&ev.kind);
-                                let entry = aggs.entry(key).or_default();
-                                entry.calls = entry.calls.saturating_add(1);
-                                if ev.ok == Some(false) {
-                                    entry.errors = entry.errors.saturating_add(1);
-                                }
-                                entry.win_heals =
-                                    entry.win_heals.saturating_add(ev.win_heals as u64);
-                                entry.raw_bytes = entry.raw_bytes.saturating_add(ev.raw_bytes);
-                                entry.out_bytes = entry.out_bytes.saturating_add(ev.out_bytes);
-                                if let Some(ms) = ev.ms {
-                                    entry.total_ms = entry.total_ms.saturating_add(ms);
-                                    entry.ms_count = entry.ms_count.saturating_add(1);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+    let total = events.len() as u64;
+    for ev in events {
+        let key = sanitize_tool_slug(&ev.kind);
+        let entry = aggs.entry(key).or_default();
+        entry.calls = entry.calls.saturating_add(1);
+        if ev.ok == Some(false) {
+            entry.errors = entry.errors.saturating_add(1);
+        }
+        entry.win_heals = entry.win_heals.saturating_add(ev.win_heals as u64);
+        entry.raw_bytes = entry.raw_bytes.saturating_add(ev.raw_bytes);
+        entry.out_bytes = entry.out_bytes.saturating_add(ev.out_bytes);
+        if let Some(ms) = ev.ms {
+            entry.total_ms = entry.total_ms.saturating_add(ms);
+            entry.ms_count = entry.ms_count.saturating_add(1);
         }
     }
-
     (total, aggs)
 }
 
@@ -233,12 +216,15 @@ pub fn mine_friction_from_parts(
     );
 
     for (kind, agg) in stats_aggs {
-        if agg.errors == 0 && agg.win_heals == 0 && agg.out_bytes < 40_000 {
-            continue;
-        }
+        let excess_out_bytes = agg
+            .out_bytes
+            .saturating_sub(agg.calls.saturating_mul(8_192));
         let avg_ms = agg.total_ms.checked_div(agg.ms_count).unwrap_or(0);
         let retries = agg.errors.saturating_add(agg.win_heals);
-        let wasted_tokens = (agg.out_bytes / 4)
+        if retries == 0 && excess_out_bytes < 40_000 && avg_ms < 1_000 {
+            continue;
+        }
+        let wasted_tokens = (excess_out_bytes / 4)
             .saturating_add(agg.errors.saturating_mul(1_200))
             .saturating_add(agg.win_heals.saturating_mul(3_500));
         let friction_score = wasted_tokens
@@ -385,6 +371,8 @@ mod tests {
 
     #[test]
     fn mine_ranks_top_friction_and_redacts_secrets_and_paths() {
+        use crate::stats::StatEvent;
+        use std::fs;
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
         let stats_dir = home.join(".agent-primitives");
@@ -463,5 +451,28 @@ mod tests {
         assert!(report.candidates.is_empty());
         let md = render_mine_markdown(&report);
         assert!(md.contains("No friction hotspots detected yet"));
+    }
+
+    #[test]
+    fn mine_ignores_healthy_high_volume_primitive_calls() {
+        let mut aggs = BTreeMap::new();
+        aggs.insert(
+            "search".to_string(),
+            KindAgg {
+                calls: 10_000,
+                errors: 0,
+                win_heals: 0,
+                raw_bytes: 500_000_000,
+                out_bytes: 20_000_000, // 2 KB/call <= 8 KB healthy threshold
+                total_ms: 500_000,
+                ms_count: 10_000, // 50 ms avg
+            },
+        );
+        let report = mine_friction_from_parts(&Counters::default(), vec![], 10_000, aggs, 5);
+        assert!(
+            report.candidates.is_empty(),
+            "healthy high-volume search calls must not be reported as friction: {:?}",
+            report.candidates
+        );
     }
 }

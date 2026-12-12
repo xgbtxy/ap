@@ -47,7 +47,7 @@ Implemented in `src/stats.rs`.
 ap gain [--json] [--reset] [--since-hours <N>] [--home <DIR>]
 ```
 
-Combines local `stats.jsonl` savings (`direct_tokens_saved`, `retry_tokens_avoided`, `estimated_usd_saved.{gemini_usd,gpt_usd,claude_usd}`, `windows_heals`, `quality_gates`, `raw_bytes`, `emitted_bytes`, `compression_pct`, `estimated_wall_time_saved_secs`) with `compute_cross_harness_gain` (`harnesses_detected`, `prompt_cache_hit_pct`, `cache_savings_usd`, `total_tokens`, `turns_with_usage`, `kv_cache_cold_drops`, `prevented_derailments`). Runs 100% locally with zero network calls.
+Combines local `stats.jsonl` savings (tail-bounded at `32 MiB` / `250,000` events) with `compute_cross_harness_gain` (`harnesses_detected`, `prompt_cache_hit_pct`, `cache_savings_usd`, `total_tokens`, `turns_with_usage`, `kv_cache_cold_drops`, `prevented_derailments`, plus per-event `64 KiB`-capped `context_tokens_saved`, `context_usd_saved`, and `context_raw_bytes` so disk scans never inflate USD estimates). Runs 100% locally with zero network calls.
 
 ---
 
@@ -59,9 +59,9 @@ Implemented in `src/mine.rs`.
 ap mine [--home <DIR>] [--top 5] [--max-sessions 50] [--format md|json] [--json]
 ```
 
-- **Bounds**: Scans up to `max_sessions` per detected harness via `audit_home_ex` and up to `16 MiB` (`MAX_MINE_STATS_BYTES`) / `200,000` events (`MAX_MINE_STATS_EVENTS`) of `stats.jsonl`.
+- **Bounds**: Scans up to `max_sessions` per detected harness via `audit_home_ex` and up to the newest `16 MiB` (`MAX_MINE_STATS_BYTES`) / `200,000` events (`MAX_MINE_STATS_EVENTS`) of `stats.jsonl`.
 - **Privacy Guarantee**: Emits strictly anonymized aggregate counts (`Counters` and sanitized `stat-<kind>` slugs `^[a-z0-9_-]{1,32}$`). Zero prompts, file paths, raw commands, or secrets are emitted.
-- **Scored Friction Candidates**: Ranks 7 canonical audit buckets (`unfiltered-cli-output`, `blind-file-reread`, `broad-shell-search`, `inline-probe-script`, `fragile-patch-edit`, `unbounded-retry-loop`, `hanging-shell-command`) alongside noisy `stat-<kind>` buckets by `friction_score`, emitting ready-to-run `ap mod init tool <name>` commands and an `agent_brief`.
+- **Scored Friction Candidates**: Ranks 7 canonical audit buckets (`unfiltered-cli-output`, `blind-file-reread`, `broad-shell-search`, `inline-probe-script`, `fragile-patch-edit`, `unbounded-retry-loop`, `hanging-shell-command`) alongside noisy `stat-<kind>` buckets (scoring errors, heals, and excess output above `8 KiB/call` so healthy high-volume calls are excluded) by `friction_score`, emitting ready-to-run `ap mod init tool <name>` commands and an `agent_brief`.
 
 ---
 

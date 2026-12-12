@@ -47,7 +47,7 @@ ap relay resume --to <antigravity|codex|pi|claude|opencode|clipboard> [--dir .] 
 ap gain [--json] [--reset] [--since-hours <N>] [--home <DIR>]
 ```
 
-将本地 `stats.jsonl` 节省统计（`direct_tokens_saved`、`retry_tokens_avoided`、`estimated_usd_saved.{gemini_usd,gpt_usd,claude_usd}`、`windows_heals`、`quality_gates`、`raw_bytes`、`emitted_bytes`、`compression_pct`、`estimated_wall_time_saved_secs`）与 `compute_cross_harness_gain`（`harnesses_detected`、`prompt_cache_hit_pct`、`cache_savings_usd`、`total_tokens`、`turns_with_usage`、`kv_cache_cold_drops`、`prevented_derailments`）合并输出。全程 100% 本地运行，零云端请求。
+将本地 `stats.jsonl` 节省统计（尾部截断 `32 MiB` / `250,000` 条事件）与 `compute_cross_harness_gain`（`harnesses_detected`、`prompt_cache_hit_pct`、`cache_savings_usd`、`total_tokens`、`turns_with_usage`、`kv_cache_cold_drops`、`prevented_derailments` 以及单事件上限 `64 KiB` 的 `context_tokens_saved`/`context_usd_saved`/`context_raw_bytes`，防止全盘扫描虚高金额）合并输出。全程 100% 本地运行，零云端请求。
 
 ---
 
@@ -59,9 +59,9 @@ ap gain [--json] [--reset] [--since-hours <N>] [--home <DIR>]
 ap mine [--home <DIR>] [--top 5] [--max-sessions 50] [--format md|json] [--json]
 ```
 
-- **读取边界**：通过 `audit_home_ex` 每个检测到的宿主最多扫描 `max_sessions` 个会话，并读取最多 `16 MiB`（`MAX_MINE_STATS_BYTES`）/ `200,000` 条事件（`MAX_MINE_STATS_EVENTS`）的 `stats.jsonl`。
+- **读取边界**：通过 `audit_home_ex` 每个检测到的宿主最多扫描 `max_sessions` 个会话，并读取 `stats.jsonl` 尾部最新 `16 MiB`（`MAX_MINE_STATS_BYTES`）/ `200,000` 条事件（`MAX_MINE_STATS_EVENTS`）。
 - **隐私红线**：仅输出严格脱敏的聚合计数（`Counters` 与合规化后的 `stat-<kind>` 标识 `^[a-z0-9_-]{1,32}$`），绝不输出提示词、文件路径、原始命令或密钥。
-- **候选排序**：按 `friction_score` 对 7 类内置摩擦桶（`unfiltered-cli-output`、`blind-file-reread`、`broad-shell-search`、`inline-probe-script`、`fragile-patch-edit`、`unbounded-retry-loop`、`hanging-shell-command`）与高噪 `stat-<kind>` 排序，直接生成 `ap mod init tool <name>` 指令与 `agent_brief`。
+- **候选排序**：按 `friction_score` 对 7 类内置摩擦桶与高噪 `stat-<kind>`（仅统计报错、自愈及超出每调用 `8 KiB` 健康基线的溢写字节，排除正常高频调用干扰）排序，直接生成 `ap mod init tool <name>` 指令与 `agent_brief`。
 
 ---
 
