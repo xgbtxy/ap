@@ -1096,7 +1096,14 @@ mod tests {
         let py_src = std::fs::read_to_string(&out_py).unwrap();
         assert!(py_src.contains("from google.antigravity import Agent, LocalAgentConfig, types"));
         assert!(py_src.contains("types.McpStdioServer"));
-        assert!(py_src.contains("LocalAgentConfig(mcp_servers=[ap_server])"));
+        assert!(py_src.contains("LocalAgentConfig("));
+        assert!(py_src.contains("CompactionConfig(token_threshold=120_000)"));
+        assert!(py_src.contains("BudgetConfig("));
+        assert!(py_src.contains("max_input_tokens=80_000"));
+        assert!(py_src.contains("scope=BudgetScope.FORWARD_LOOKING"));
+        assert!(py_src.contains("@hooks.on_compaction"));
+        assert!(py_src.contains("\"baton\""));
+        assert!(py_src.contains("\"checkpoint\""));
         assert!(py_src.contains("\"mcp\", \"--profile\", \"deferred\""));
         // google-antigravity >= 0.1.24: `Agent.chat()` returns a lazy `ChatResponse`; drain via `.text()`.
         assert!(py_src.contains("print(await response.text())"));

@@ -9,6 +9,11 @@
   "homepage": "https://github.com/xgbtxy/ap",
   "repository": "https://github.com/xgbtxy/ap",
   "license": "MIT",
+  "interface": {
+    "displayName": "Agent Primitives (ap)",
+    "shortDescription": "Single-binary Rust AST, FTS5, Hashline, and 39-tool MCP toolkit",
+    "composerIcon": "./assets/icon-400.png"
+  },
   "keywords": [
     "rust",
     "tree-sitter",

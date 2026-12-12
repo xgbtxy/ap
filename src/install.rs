@@ -1218,21 +1218,198 @@ fn py_escape_str(s: &str) -> String {
     out
 }
 
+/// Detected or assumed `google-antigravity` Python SDK capabilities for codegen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AntigravitySdkCapabilities {
+    pub compaction_config: bool,
+    pub budget_config: bool,
+    pub on_compaction_hook: bool,
+}
+
+impl Default for AntigravitySdkCapabilities {
+    fn default() -> Self {
+        Self {
+            compaction_config: true,
+            budget_config: true,
+            on_compaction_hook: true,
+        }
+    }
+}
+
+/// Parse JSON output from the optional `google.antigravity` Python SDK capability probe.
+/// Returns `None` when the SDK is not installed or introspection errored so codegen
+/// falls back to runtime-guarded modern defaults.
+pub fn parse_antigravity_sdk_probe_json(raw: &str) -> Option<AntigravitySdkCapabilities> {
+    let v: Value = serde_json::from_str(raw.trim()).ok()?;
+    if v.get("installed").and_then(|b| b.as_bool()) != Some(true) {
+        return None;
+    }
+    if v.get("error").is_some() {
+        return None;
+    }
+    Some(AntigravitySdkCapabilities {
+        compaction_config: v
+            .get("compaction_config")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false),
+        budget_config: v
+            .get("budget_config")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false),
+        on_compaction_hook: v
+            .get("on_compaction_hook")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false),
+    })
+}
+
+/// Probe the active Python environment (if available) for installed `google.antigravity`
+/// SDK signatures (`CompactionConfig`, `BudgetConfig`/`BudgetScope.FORWARD_LOOKING`,
+/// and `@hooks.on_compaction`). Returns `None` when Python or the SDK is absent.
+pub fn probe_antigravity_sdk_capabilities() -> Option<AntigravitySdkCapabilities> {
+    let probe_py = concat!(
+        "import importlib.util, inspect, json\n",
+        "try:\n",
+        "    spec = importlib.util.find_spec('google.antigravity')\n",
+        "except (ModuleNotFoundError, ValueError):\n",
+        "    spec = None\n",
+        "if spec is None:\n",
+        "    print(json.dumps({'installed': False}))\n",
+        "else:\n",
+        "    res = {'installed': True, 'compaction_config': False, 'budget_config': False, 'on_compaction_hook': False}\n",
+        "    try:\n",
+        "        from google.antigravity import LocalAgentConfig, types\n",
+        "        sig_params = {k for k, p in inspect.signature(LocalAgentConfig.__init__).parameters.items() if p.kind != inspect.Parameter.VAR_KEYWORD}\n",
+        "        params = sig_params | set(getattr(LocalAgentConfig, 'model_fields', {}))\n",
+        "        cc = getattr(types, 'CompactionConfig', None)\n",
+        "        if cc is not None:\n",
+        "            cc_fields = set(getattr(cc, 'model_fields', {})) | set(inspect.signature(cc).parameters)\n",
+        "            res['compaction_config'] = 'token_threshold' in cc_fields and 'compaction_config' in params\n",
+        "        bc = getattr(types, 'BudgetConfig', None)\n",
+        "        bs = getattr(types, 'BudgetScope', None)\n",
+        "        if bc is not None and bs is not None and hasattr(bs, 'FORWARD_LOOKING'):\n",
+        "            bc_fields = set(getattr(bc, 'model_fields', {})) | set(inspect.signature(bc).parameters)\n",
+        "            res['budget_config'] = {'max_input_tokens', 'scope'} <= bc_fields and 'budget_config' in params\n",
+        "        try:\n",
+        "            from google.antigravity import hooks as _hooks\n",
+        "            res['on_compaction_hook'] = hasattr(_hooks, 'on_compaction') and 'hooks' in params\n",
+        "        except Exception:\n",
+        "            res['on_compaction_hook'] = False\n",
+        "    except Exception as exc:\n",
+        "        res['error'] = str(exc)\n",
+        "    print(json.dumps(res))\n",
+    );
+    for bin in ["python3", "python"] {
+        let Ok(out) = std::process::Command::new(bin)
+            .args(["-c", probe_py])
+            .output()
+        else {
+            continue;
+        };
+        if out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if let Some(caps) = parse_antigravity_sdk_probe_json(&stdout) {
+                return Some(caps);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_antigravity_sdk_caps() -> AntigravitySdkCapabilities {
+    match probe_antigravity_sdk_capabilities() {
+        Some(caps) if caps != AntigravitySdkCapabilities::default() => {
+            eprintln!(
+                "[ap install --target antigravity-sdk] Installed google-antigravity SDK compatibility probe: compaction_config={}, budget_config={}, on_compaction_hook={}",
+                caps.compaction_config, caps.budget_config, caps.on_compaction_hook
+            );
+            caps
+        }
+        Some(caps) => caps,
+        None => AntigravitySdkCapabilities::default(),
+    }
+}
+
 /// Render a ready-to-run `google-antigravity` Python SDK (`LocalAgentConfig`) snippet
-/// wiring `ap` as a native MCP stdio server (`types.McpStdioServer`).
+/// wiring `ap` as a native MCP stdio server (`types.McpStdioServer`) with proactive
+/// compaction (`CompactionConfig`), forward-looking net input budget (`BudgetConfig`),
+/// and `@hooks.on_compaction` baton-refresh hook.
 pub fn render_antigravity_sdk_python(ap_cmd: &str, mcp_profile: &str) -> String {
+    render_antigravity_sdk_python_with_caps(
+        ap_cmd,
+        mcp_profile,
+        AntigravitySdkCapabilities::default(),
+    )
+}
+
+/// Render the `google-antigravity` Python SDK setup tailored to explicit SDK capabilities.
+pub fn render_antigravity_sdk_python_with_caps(
+    ap_cmd: &str,
+    mcp_profile: &str,
+    caps: AntigravitySdkCapabilities,
+) -> String {
     let args_py: String = mcp_args_for_profile(mcp_profile)
         .into_iter()
         .map(|a| format!("\"{a}\""))
         .collect::<Vec<_>>()
         .join(", ");
     let cmd_py = py_escape_str(ap_cmd);
+    let any_extended = caps.compaction_config || caps.budget_config || caps.on_compaction_hook;
+
     // Built line-by-line (never `\`-continued string literals, which would strip Python indentation).
-    let lines: [String; 23] = [
+    let mut lines: Vec<String> = vec![
         "\"\"\"google-antigravity Python SDK MCP stdio setup generated by `ap install --target antigravity-sdk`.\"\"\"".to_string(),
         "import asyncio".to_string(),
-        "".to_string(),
-        "from google.antigravity import Agent, LocalAgentConfig, types".to_string(),
+    ];
+    if any_extended {
+        lines.push("import inspect".to_string());
+        if caps.on_compaction_hook {
+            lines.push("import logging".to_string());
+        }
+        lines.push("from typing import Any".to_string());
+    }
+    lines.push("".to_string());
+    lines.push("from google.antigravity import Agent, LocalAgentConfig, types".to_string());
+
+    if caps.on_compaction_hook {
+        lines.extend([
+            "".to_string(),
+            "try:".to_string(),
+            "    from google.antigravity import hooks".to_string(),
+            "except ImportError:".to_string(),
+            "    hooks = None".to_string(),
+        ]);
+    }
+    if caps.compaction_config || caps.budget_config {
+        let mut type_imports = Vec::new();
+        if caps.budget_config {
+            type_imports.push("BudgetConfig");
+            type_imports.push("BudgetScope");
+        }
+        if caps.compaction_config {
+            type_imports.push("CompactionConfig");
+        }
+        lines.extend([
+            "".to_string(),
+            "try:".to_string(),
+            format!(
+                "    from google.antigravity.types import {}",
+                type_imports.join(", ")
+            ),
+            "except ImportError:".to_string(),
+        ]);
+        if caps.budget_config {
+            lines.push("    BudgetConfig = getattr(types, \"BudgetConfig\", None)".to_string());
+            lines.push("    BudgetScope = getattr(types, \"BudgetScope\", None)".to_string());
+        }
+        if caps.compaction_config {
+            lines.push(
+                "    CompactionConfig = getattr(types, \"CompactionConfig\", None)".to_string(),
+            );
+        }
+    }
+
+    lines.extend([
         "".to_string(),
         "".to_string(),
         format!("def build_ap_agent_config(command: str = \"{cmd_py}\") -> LocalAgentConfig:"),
@@ -1241,7 +1418,78 @@ pub fn render_antigravity_sdk_python(ap_cmd: &str, mcp_profile: &str) -> String 
         "        command=command,".to_string(),
         format!("        args=[{args_py}],"),
         "    )".to_string(),
-        "    return LocalAgentConfig(mcp_servers=[ap_server])".to_string(),
+    ]);
+
+    if !any_extended {
+        lines.push("    return LocalAgentConfig(mcp_servers=[ap_server])".to_string());
+    } else {
+        lines.extend([
+            "    config_kwargs: dict[str, Any] = {\"mcp_servers\": [ap_server]}".to_string(),
+            "    model_fields = getattr(LocalAgentConfig, \"model_fields\", {})".to_string(),
+            "    try:".to_string(),
+            "        sig_params = {k for k, p in inspect.signature(LocalAgentConfig.__init__).parameters.items() if p.kind != inspect.Parameter.VAR_KEYWORD}".to_string(),
+            "    except (TypeError, ValueError):".to_string(),
+            "        sig_params = set()".to_string(),
+            "    init_params = sig_params | set(model_fields)".to_string(),
+        ]);
+        if caps.compaction_config {
+            lines.extend([
+                "    if CompactionConfig is not None and \"compaction_config\" in init_params:"
+                    .to_string(),
+                "        config_kwargs[\"compaction_config\"] = CompactionConfig(token_threshold=120_000)".to_string(),
+            ]);
+        }
+        if caps.budget_config {
+            lines.extend([
+                "    if (".to_string(),
+                "        BudgetConfig is not None".to_string(),
+                "        and BudgetScope is not None".to_string(),
+                "        and hasattr(BudgetScope, \"FORWARD_LOOKING\")".to_string(),
+                "        and \"budget_config\" in init_params".to_string(),
+                "    ):".to_string(),
+                "        config_kwargs[\"budget_config\"] = BudgetConfig(".to_string(),
+                "            max_input_tokens=80_000,".to_string(),
+                "            scope=BudgetScope.FORWARD_LOOKING,".to_string(),
+                "        )".to_string(),
+            ]);
+        }
+        if caps.on_compaction_hook {
+            lines.extend([
+                "    if hooks is not None and hasattr(hooks, \"on_compaction\") and \"hooks\" in init_params:".to_string(),
+                "        _logger = logging.getLogger(\"antigravity.ap\")".to_string(),
+                "        @hooks.on_compaction".to_string(),
+                "        async def refresh_baton_on_compaction(_step: Any) -> None:".to_string(),
+                "            try:".to_string(),
+                "                proc = await asyncio.create_subprocess_exec(".to_string(),
+                "                    command,".to_string(),
+                "                    \"baton\",".to_string(),
+                "                    \"checkpoint\",".to_string(),
+                "                    \"--note\",".to_string(),
+                "                    \"antigravity-sdk on_compaction\",".to_string(),
+                "                    stdout=asyncio.subprocess.DEVNULL,".to_string(),
+                "                    stderr=asyncio.subprocess.DEVNULL,".to_string(),
+                "                )".to_string(),
+                "                try:".to_string(),
+                "                    rc = await asyncio.wait_for(proc.wait(), timeout=5.0)".to_string(),
+                "                    if rc != 0:".to_string(),
+                "                        _logger.warning(\"ap baton checkpoint exited with code %s\", rc)".to_string(),
+                "                except asyncio.TimeoutError:".to_string(),
+                "                    try:".to_string(),
+                "                        proc.kill()".to_string(),
+                "                        await asyncio.wait_for(proc.wait(), timeout=2.0)".to_string(),
+                "                    except (ProcessLookupError, asyncio.TimeoutError):".to_string(),
+                "                        pass".to_string(),
+                "                    _logger.warning(\"ap baton checkpoint timed out after 5s\")".to_string(),
+                "            except OSError as exc:".to_string(),
+                "                _logger.warning(\"ap baton checkpoint skipped: %s\", exc)".to_string(),
+                "".to_string(),
+                "        config_kwargs[\"hooks\"] = [refresh_baton_on_compaction]".to_string(),
+            ]);
+        }
+        lines.push("    return LocalAgentConfig(**config_kwargs)".to_string());
+    }
+
+    lines.extend([
         "".to_string(),
         "".to_string(),
         "async def main() -> None:".to_string(),
@@ -1252,7 +1500,7 @@ pub fn render_antigravity_sdk_python(ap_cmd: &str, mcp_profile: &str) -> String 
         "".to_string(),
         "".to_string(),
         "if __name__ == \"__main__\":\n    asyncio.run(main())".to_string(),
-    ];
+    ]);
     let mut out = lines.join("\n");
     out.push('\n');
     out
@@ -1488,7 +1736,8 @@ pub fn cmd_init_with_out(
     // Standalone `ap install --target antigravity-sdk` codegen / file emission path
     if harnesses.as_slice() == ["antigravity-sdk"] {
         let sdk_profile = mcp_for("antigravity-sdk");
-        let py_snippet = render_antigravity_sdk_python("ap", sdk_profile);
+        let sdk_caps = resolve_antigravity_sdk_caps();
+        let py_snippet = render_antigravity_sdk_python_with_caps("ap", sdk_profile, sdk_caps);
         if let Some(out_p) = out_target {
             match write_antigravity_sdk_file(Path::new(out_p), &py_snippet, None) {
                 Ok(written) => {
@@ -1516,7 +1765,8 @@ pub fn cmd_init_with_out(
             } else {
                 "ap".to_string()
             };
-            let local_snippet = render_antigravity_sdk_python(&local_cmd, sdk_profile);
+            let local_snippet =
+                render_antigravity_sdk_python_with_caps(&local_cmd, sdk_profile, sdk_caps);
             let target_py = repo_dir.join(".agents").join("antigravity_sdk_mcp.py");
             match write_antigravity_sdk_file(&target_py, &local_snippet, Some(&repo_dir)) {
                 Ok(written) => {
@@ -1537,7 +1787,9 @@ pub fn cmd_init_with_out(
 
     let custom_sdk_out = if explicit_agents && harnesses.contains(&"antigravity-sdk") {
         if let Some(out_p) = out_target {
-            let sdk_py = render_antigravity_sdk_python("ap", mcp_for("antigravity-sdk"));
+            let sdk_caps = resolve_antigravity_sdk_caps();
+            let sdk_py =
+                render_antigravity_sdk_python_with_caps("ap", mcp_for("antigravity-sdk"), sdk_caps);
             match write_antigravity_sdk_file(Path::new(out_p), &sdk_py, None) {
                 Ok(written) => Some(written),
                 Err(e) => {
@@ -1735,8 +1987,12 @@ pub fn cmd_init_with_out(
             if let Some(ref written) = custom_sdk_out {
                 mcp_paths.push(written.clone());
             } else {
-                let sdk_py =
-                    render_antigravity_sdk_python(&ap_abs_here, mcp_for("antigravity-sdk"));
+                let sdk_caps = resolve_antigravity_sdk_caps();
+                let sdk_py = render_antigravity_sdk_python_with_caps(
+                    &ap_abs_here,
+                    mcp_for("antigravity-sdk"),
+                    sdk_caps,
+                );
                 let target_py = repo_dir.join(".agents").join("antigravity_sdk_mcp.py");
                 match write_antigravity_sdk_file(&target_py, &sdk_py, Some(&repo_dir)) {
                     Ok(written) => mcp_paths.push(written),
@@ -1941,8 +2197,12 @@ pub fn cmd_init_with_out(
         if let Some(ref written) = custom_sdk_out {
             mcp_paths.push(written.clone());
         } else {
-            let sdk_py =
-                render_antigravity_sdk_python(&global_bin_posix, mcp_for("antigravity-sdk"));
+            let sdk_caps = resolve_antigravity_sdk_caps();
+            let sdk_py = render_antigravity_sdk_python_with_caps(
+                &global_bin_posix,
+                mcp_for("antigravity-sdk"),
+                sdk_caps,
+            );
             let target_py = home.join(".agents").join("antigravity_sdk_mcp.py");
             match write_antigravity_sdk_file(&target_py, &sdk_py, Some(&home)) {
                 Ok(written) => mcp_paths.push(written),
@@ -4662,5 +4922,228 @@ console.log(JSON.stringify(emittedApInvocations));
         };
         drop(borrowed);
         assert!(sentinel.is_file(), "borrowed dir must never be removed");
+    }
+
+    fn find_python_bin() -> Option<&'static str> {
+        ["python3", "python"].into_iter().find(|&bin| {
+            std::process::Command::new(bin)
+                .arg("--version")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        })
+    }
+
+    #[test]
+    fn antigravity_sdk_python_embeds_compaction_budget_and_on_compaction_hook() {
+        let py_src = render_antigravity_sdk_python("ap", "deferred");
+        assert!(py_src.contains("from google.antigravity import Agent, LocalAgentConfig, types"));
+        assert!(py_src.contains("CompactionConfig(token_threshold=120_000)"));
+        assert!(py_src.contains("max_input_tokens=80_000,"));
+        assert!(py_src.contains("scope=BudgetScope.FORWARD_LOOKING,"));
+        assert!(py_src.contains("@hooks.on_compaction"));
+        assert!(py_src.contains("refresh_baton_on_compaction"));
+        assert!(py_src.contains("\"baton\","));
+        assert!(py_src.contains("\"checkpoint\","));
+        assert!(py_src.contains("except (ProcessLookupError, asyncio.TimeoutError):"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let gen_path = tmp.path().join("generated_agent.py");
+        fs::write(&gen_path, &py_src).unwrap();
+
+        let py_bin =
+            find_python_bin().expect("python3/python required to verify generated SDK script");
+        let py_compile = std::process::Command::new(py_bin)
+            .args(["-m", "py_compile", &gen_path.to_string_lossy()])
+            .output()
+            .unwrap();
+        assert!(
+            py_compile.status.success(),
+            "py_compile failed:\nstderr={}",
+            String::from_utf8_lossy(&py_compile.stderr)
+        );
+
+        // Verify Python AST structure and runtime compatibility against BOTH modern and legacy
+        // mock `google.antigravity` packages in isolated temp directories.
+        let verify_script = r#"
+import ast, asyncio, importlib.util, os, sys, tempfile
+
+gen_path = sys.argv[1]
+src = open(gen_path, encoding="utf-8").read()
+tree = ast.parse(src)
+fn_names = {n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+assert {"build_ap_agent_config", "refresh_baton_on_compaction", "main"} <= fn_names, fn_names
+
+# 1) Modern mock SDK: CompactionConfig, BudgetConfig, BudgetScope.FORWARD_LOOKING, hooks.on_compaction
+modern_root = tempfile.mkdtemp()
+pkg = os.path.join(modern_root, "google", "antigravity")
+os.makedirs(pkg)
+open(os.path.join(modern_root, "google", "__init__.py"), "w").close()
+open(os.path.join(pkg, "types.py"), "w").write("""
+class BudgetScope:
+    LIFETIME = "LIFETIME"
+    FORWARD_LOOKING = "FORWARD_LOOKING"
+
+class CompactionConfig:
+    model_fields = {"token_threshold": None}
+    def __init__(self, *, token_threshold=None):
+        self.token_threshold = token_threshold
+
+class BudgetConfig:
+    model_fields = {"max_input_tokens": None, "scope": None}
+    def __init__(self, *, max_input_tokens=None, scope=BudgetScope.LIFETIME):
+        self.max_input_tokens = max_input_tokens
+        self.scope = scope
+
+class McpStdioServer:
+    def __init__(self, *, name, command, args):
+        self.name = name
+        self.command = command
+        self.args = args
+""")
+open(os.path.join(pkg, "hooks.py"), "w").write("""
+def on_compaction(fn):
+    fn._is_on_compaction = True
+    return fn
+""")
+open(os.path.join(pkg, "__init__.py"), "w").write("""
+from . import hooks, types
+
+class LocalAgentConfig:
+    model_fields = {"mcp_servers": None, "compaction_config": None, "budget_config": None, "hooks": None}
+    def __init__(self, *, mcp_servers=None, compaction_config=None, budget_config=None, hooks=None):
+        self.mcp_servers = mcp_servers or []
+        self.compaction_config = compaction_config
+        self.budget_config = budget_config
+        self.hooks = hooks or []
+
+class Agent:
+    def __init__(self, config):
+        self.config = config
+""")
+
+sys.path.insert(0, modern_root)
+spec = importlib.util.spec_from_file_location("gen_modern", gen_path)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+cfg = mod.build_ap_agent_config(command="ap-test")
+assert len(cfg.mcp_servers) == 1 and cfg.mcp_servers[0].command == "ap-test"
+assert cfg.mcp_servers[0].args == ["mcp", "--profile", "deferred"]
+assert cfg.compaction_config.token_threshold == 120_000
+assert cfg.budget_config.max_input_tokens == 80_000
+assert cfg.budget_config.scope == "FORWARD_LOOKING"
+assert len(cfg.hooks) == 1 and getattr(cfg.hooks[0], "_is_on_compaction", False) is True
+asyncio.run(cfg.hooks[0](None))  # OSError when 'ap-test' absent must be swallowed cleanly
+
+# 2) Legacy mock SDK: no hooks, no CompactionConfig/BudgetConfig -> must degrade gracefully
+for k in [m for m in list(sys.modules) if m == "google" or m.startswith("google.")]:
+    del sys.modules[k]
+sys.path.pop(0)
+legacy_root = tempfile.mkdtemp()
+lpkg = os.path.join(legacy_root, "google", "antigravity")
+os.makedirs(lpkg)
+open(os.path.join(legacy_root, "google", "__init__.py"), "w").close()
+open(os.path.join(lpkg, "types.py"), "w").write("""
+class McpStdioServer:
+    def __init__(self, *, name, command, args):
+        self.name = name
+        self.command = command
+        self.args = args
+""")
+open(os.path.join(lpkg, "__init__.py"), "w").write("""
+from . import types
+
+class LocalAgentConfig:
+    def __init__(self, *, mcp_servers=None):
+        self.mcp_servers = mcp_servers or []
+
+class Agent:
+    def __init__(self, config):
+        self.config = config
+""")
+sys.path.insert(0, legacy_root)
+spec2 = importlib.util.spec_from_file_location("gen_legacy", gen_path)
+mod2 = importlib.util.module_from_spec(spec2)
+spec2.loader.exec_module(mod2)
+cfg2 = mod2.build_ap_agent_config(command="ap-legacy")
+assert len(cfg2.mcp_servers) == 1 and cfg2.mcp_servers[0].command == "ap-legacy"
+"#;
+        let run = std::process::Command::new(py_bin)
+            .args(["-c", verify_script, &gen_path.to_string_lossy()])
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "generated SDK verification failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+
+    #[test]
+    fn antigravity_sdk_capabilities_probe_and_partial_render() {
+        assert_eq!(
+            parse_antigravity_sdk_probe_json(r#"{"installed":false}"#),
+            None
+        );
+        assert_eq!(
+            parse_antigravity_sdk_probe_json(
+                r#"{"installed":true,"error":"broken wheel","compaction_config":false,"budget_config":false,"on_compaction_hook":false}"#
+            ),
+            None
+        );
+        assert_eq!(
+            parse_antigravity_sdk_probe_json(
+                r#"{"installed":true,"compaction_config":true,"budget_config":false,"on_compaction_hook":true}"#
+            ),
+            Some(AntigravitySdkCapabilities {
+                compaction_config: true,
+                budget_config: false,
+                on_compaction_hook: true,
+            })
+        );
+
+        let partial = render_antigravity_sdk_python_with_caps(
+            "ap",
+            "full",
+            AntigravitySdkCapabilities {
+                compaction_config: true,
+                budget_config: false,
+                on_compaction_hook: false,
+            },
+        );
+        assert!(partial.contains("CompactionConfig(token_threshold=120_000)"));
+        assert!(!partial.contains("BudgetConfig("));
+        assert!(!partial.contains("@hooks.on_compaction"));
+
+        let minimal = render_antigravity_sdk_python_with_caps(
+            "ap",
+            "full",
+            AntigravitySdkCapabilities {
+                compaction_config: false,
+                budget_config: false,
+                on_compaction_hook: false,
+            },
+        );
+        assert!(minimal.contains("return LocalAgentConfig(mcp_servers=[ap_server])"));
+        assert!(!minimal.contains("CompactionConfig"));
+        assert!(!minimal.contains("BudgetConfig"));
+
+        if let Some(py_bin) = find_python_bin() {
+            let tmp = tempfile::tempdir().unwrap();
+            for (name, src) in [("partial.py", partial), ("minimal.py", minimal)] {
+                let p = tmp.path().join(name);
+                fs::write(&p, src).unwrap();
+                let chk = std::process::Command::new(py_bin)
+                    .args(["-m", "py_compile", &p.to_string_lossy()])
+                    .output()
+                    .unwrap();
+                assert!(
+                    chk.status.success(),
+                    "py_compile failed for {name}: {}",
+                    String::from_utf8_lossy(&chk.stderr)
+                );
+            }
+        }
     }
 }
