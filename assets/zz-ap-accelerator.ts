@@ -119,6 +119,7 @@ const QUOTE_OR_BS_ERR =
 const TIMEOUT_ERR_RE = /\b(?:timed out|timeout|deadline exceeded|ETIMEDOUT)\b/i;
 const SEARCH_CMD_RE =
 	/^\s*(?:export\s+\S+\s*;?\s*|\$env:\w+\s*=\s*\S+\s*;?\s*)*(?:grep|egrep|fgrep|rg|find|fd|ls|dir|tree|Get-ChildItem|Select-String)\b/i;
+const CD_LEAD_RE = /^(\s*cd\s+(?:'[^']+'|"[^"]+"|[^\s&|;]+)\s*(?:&&|;)\s*)([\s\S]+)$/;
 const ENOENT_ERR_RE =
 	/no such file or directory|cannot find the path|FileNotFoundError|ENOENT/i;
 const PATH_MISMATCH_RE = /\/mnt\/[a-z]\//i;
@@ -2171,12 +2172,29 @@ export function shouldAutoSieveShellOutput(
 	return false;
 }
 
+function missingPathTip(toolName: string, cmd: string): string {
+	if (PATH_MISMATCH_RE.test(cmd)) {
+		return `[ap path-tip] Detected /mnt/<drive>/ path; use native drive paths (C:/...) in Windows tools/Python or verify cwd before retrying.`;
+	}
+	if (toolName === "bash" && BASH_BS_PATH_RE.test(cmd)) {
+		return `[ap path-tip] Unquoted Windows backslashes in Git Bash are stripped as escapes; use forward slashes (C:/path/to/file) or single quotes.`;
+	}
+	return `[ap enoent-tip] Path not found; verify actual paths via \`ap atlas map\` / \`ap search -l\` or check cwd before retrying.`;
+}
+
 export function classifyShellFailureTip(
 	toolName: string,
 	cmd: string,
 	outText: string,
 ): string | undefined {
 	if (isBenignGrepNoMatch(cmd, outText)) return undefined;
+	// A filename may itself contain a diagnostic keyword such as "timeout".
+	if (outText.startsWith("[ap read] path not found: ")) {
+		const command = cmd.match(CD_LEAD_RE)?.[2] ?? cmd.trimStart();
+		if (command.startsWith(`"${AP_BIN}" read `) || /^ap(?:\.exe)?\s+read\s/i.test(command)) {
+			return missingPathTip(toolName, cmd);
+		}
+	}
 	if (/syntax error near unexpected token [`'"]?\(/i.test(outText) && /\bfor\s+%%?[A-Za-z_]|cd\s+\/d\b/i.test(cmd)) {
 		return `[ap cmd-for-tip] Windows CMD \`for %x in (...)\` & \`cd /d\` syntax fails in Git Bash; use POSIX \`for x in ...; do ...; done\` (single-quoted/braced) or run via \`powershell\`.`;
 	}
@@ -2214,15 +2232,7 @@ export function classifyShellFailureTip(
 			}
 		}
 	}
-	if (ENOENT_ERR_RE.test(outText)) {
-		if (PATH_MISMATCH_RE.test(cmd)) {
-			return `[ap path-tip] Detected /mnt/<drive>/ path; use native drive paths (C:/...) in Windows tools/Python or verify cwd before retrying.`;
-		}
-		if (toolName === "bash" && BASH_BS_PATH_RE.test(cmd)) {
-			return `[ap path-tip] Unquoted Windows backslashes in Git Bash are stripped as escapes; use forward slashes (C:/path/to/file) or single quotes.`;
-		}
-		return `[ap enoent-tip] Path not found; verify actual paths via \`ap atlas map\` / \`ap search -l\` or check cwd before retrying.`;
-	}
+	if (ENOENT_ERR_RE.test(outText)) return missingPathTip(toolName, cmd);
 	if (/\b(?:ModuleNotFoundError|ImportError)\b/i.test(outText)) {
 		return `[ap py-tip] Missing Python package; zero-dependency \`ap read\` (.docx/.xlsx/.pdf/PE/ELF/hex/JSON-path), \`ap query\` (SQLite/CSV/Excel) & \`ap search\` work without pip packages.`;
 	}
@@ -4996,7 +5006,7 @@ function accelerateSingleBashSegment(seg: string, toolName: string): string | un
 	const fastGrep = rewriteSlowRecursiveGrep(seg, toolName);
 	if (fastGrep) return fastGrep;
 
-	const cdLeadM = seg.match(/^(\s*cd\s+(?:'[^']+'|"[^"]+"|[^\s&|;]+)\s*(?:&&|;)\s*)([\s\S]+)$/);
+	const cdLeadM = seg.match(CD_LEAD_RE);
 	const cdLeadPfx = cdLeadM ? cdLeadM[1] : "";
 	const cmdTailBody = cdLeadM ? cdLeadM[2] : seg;
 	const bareTail = stripBenignStderrRedir(cmdTailBody);
@@ -5531,6 +5541,8 @@ function accelerateCompoundSegments(cmd: string, toolName: string): string | und
 	parts.push({ text: cur, sep: "" });
 	if (parts.length < 2) return undefined;
 
+	// GNU sed returns 2 for an unreadable input. ap read returns 1 for a missing path.
+	const readsStatus = cmd.includes("$?") || cmd.includes("${?}");
 	let anyChanged = false;
 	const out: string[] = [];
 	for (const part of parts) {
@@ -5542,7 +5554,8 @@ function accelerateCompoundSegments(cmd: string, toolName: string): string | und
 			const isConditionalGrep =
 				(part.sep === "&&" || part.sep === "||") &&
 				/^(?:(?:grep|egrep|fgrep|rg|findstr)\b|cat\s+[^|;&]+\|\s*(?:grep|egrep|fgrep|rg)\b)/i.test(core);
-			const accel = isConditionalGrep ? undefined : accelerateSingleBashSegment(core, toolName);
+			const keepSed = readsStatus && /^sed\s/.test(core);
+			const accel = isConditionalGrep || keepSed ? undefined : accelerateSingleBashSegment(core, toolName);
 			if (accel) {
 				nextCore = accel;
 				anyChanged = true;
