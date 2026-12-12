@@ -1,0 +1,241 @@
+use serde_json::Value;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+const LOG: &[u8] = include_bytes!("../mods/tools/cargo-pytest-sieve/fixtures/before.txt");
+fn command(dir: &Path) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_ap"));
+    c.current_dir(dir)
+        .env("AP_HOME", dir.join("stats"))
+        .env("SIEVE_HOME", dir.join("sieve"))
+        .env_remove("AP_MCP_CHILD")
+        .env_remove("AP_HARNESS")
+        .env_remove("AP_MODEL_FAMILY");
+    c
+}
+fn json(o: Output) -> Value {
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    serde_json::from_slice(&o.stdout).unwrap()
+}
+fn pipe(dir: &Path, args: &[&str], data: &[u8]) -> Value {
+    let mut proc = command(dir)
+        .args(["sieve", "pipe", "--json"])
+        .args(args)
+        .env("AP_HARNESS", "pi")
+        .env("AP_MODEL_FAMILY", "gpt")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    proc.stdin.take().unwrap().write_all(data).unwrap();
+    json(proc.wait_with_output().unwrap())
+}
+
+#[test]
+fn demo_replays_both_paths_and_leaves_no_project_or_usage_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let r = json(command(d).args(["demo", "--json"]).output().unwrap());
+    assert_eq!(r["passed"], true);
+    assert_eq!(r["standard"]["retained"], 4);
+    assert_eq!(r["filtered"]["retained"], 4);
+    assert_eq!(r["filtered"]["archived"], true);
+    assert!(r["standard"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("failed=2,"));
+    assert!(r["encoding"].is_null());
+    let page = command(d)
+        .args(["demo", "--html", "--zh"])
+        .output()
+        .unwrap();
+    let html = String::from_utf8(page.stdout).unwrap();
+    assert!(page.status.success() && html.contains("两处失败") && html.contains("4/4"));
+    assert!(!html.contains("<script") && !html.contains("ap sieve peek"));
+    assert_eq!(std::fs::read_dir(d).unwrap().count(), 0);
+}
+
+#[test]
+fn installed_filter_is_explicit_and_keeps_the_original_and_observed_counts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let baseline = pipe(d, &[], LOG);
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("mods/tools/cargo-pytest-sieve");
+    let installed = json(
+        command(d)
+            .args(["mod", "install"])
+            .arg(source)
+            .arg("--json")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(installed["ok"], true);
+    let unchanged = pipe(d, &[], LOG);
+    assert_eq!(baseline["rendered"], unchanged["rendered"]);
+    let live = pipe(d, &["--mod", "cargo-pytest-sieve"], LOG);
+    assert_eq!(live["mode"], "mod:cargo-pytest-sieve");
+    assert_ne!(live["rendered"], baseline["rendered"]);
+    assert_eq!(live["id"], baseline["id"]);
+    let id = live["id"].as_str().unwrap();
+    assert_eq!(
+        std::fs::read(d.join("sieve").join(format!("{id}.raw"))).unwrap(),
+        LOG
+    );
+    for sample in [&live, &baseline] {
+        for marker in [
+            "backoff_caps_at_deadline",
+            "test_upstream_retry",
+            "503 == 200",
+            "src/retry.rs:64:9",
+        ] {
+            assert!(sample["rendered"].as_str().unwrap().contains(marker));
+        }
+    }
+    let peek = command(d)
+        .args(["sieve", "peek", id, "--lines", "1:2"])
+        .output()
+        .unwrap();
+    assert!(
+        peek.status.success()
+            && String::from_utf8_lossy(&peek.stdout).contains("Updating crates.io")
+    );
+    let report = json(
+        command(d)
+            .args(["gain", "--observed", "--json"])
+            .output()
+            .unwrap(),
+    );
+    let rows = report["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["harness"], "pi");
+    assert_eq!(rows[0]["model_family"], "gpt");
+    assert_eq!(rows[0]["calls"], 3);
+    assert_eq!(rows[0]["input_bytes"], LOG.len() * 3);
+    assert_eq!(rows[0]["mod_applied"], 1);
+}
+
+#[test]
+fn filter_runs_once_and_forwards_nonzero_child_exit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    std::fs::write(d.join("input.txt"), LOG).unwrap();
+    let mut c = command(d);
+    c.args([
+        "sieve",
+        "run",
+        "--mod",
+        "builtin:cargo-pytest-sieve",
+        "--json",
+        "--",
+    ]);
+    #[cfg(windows)]
+    c.args([
+        "cmd.exe",
+        "/D",
+        "/C",
+        "type input.txt & echo run>>runs & exit /b 9",
+    ]);
+    #[cfg(not(windows))]
+    c.args(["sh", "-c", "cat input.txt; echo run >> runs; exit 9"]);
+    let result = c.output().unwrap();
+    assert_eq!(result.status.code(), Some(9), "{result:?}");
+    let r: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(r["mode"], "mod:builtin:cargo-pytest-sieve");
+    assert_eq!(r["exit_code"], 9);
+    assert_eq!(
+        std::fs::read_to_string(d.join("runs"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    let invalid = command(d)
+        .args(["sieve", "run", "--mod", "../oops", "--", "missing-program"])
+        .output()
+        .unwrap();
+    assert_eq!(invalid.status.code(), Some(2));
+}
+
+#[test]
+fn fallback_is_visible_and_not_counted_as_a_match() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let res = pipe(
+        d,
+        &["--mod", "builtin:cargo-pytest-sieve"],
+        b"already compact\n",
+    );
+    assert_eq!(res["mode"], "passthrough");
+    assert!(res["rendered"]
+        .as_str()
+        .unwrap()
+        .contains("fallback=unchanged"));
+    let report = json(
+        command(d)
+            .args(["gain", "--observed", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(report["rows"][0]["mod_applied"], 0);
+}
+
+#[test]
+fn pytest_parametrized_failures_count_once_and_unrelated_prose_stays_generic() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let padding = "tool output\n".repeat(200);
+    let log=format!("{padding}tests/a.py::test_name[one two] FAILED [100%]\nFAILED tests/a.py::test_name[one two] - AssertionError\n");
+    let r = pipe(d, &[], log.as_bytes());
+    assert!(r["rendered"].as_str().unwrap().contains("failed=1,"));
+    assert!(r["rendered"]
+        .as_str()
+        .unwrap()
+        .contains("test_name[one two]"));
+    let r = pipe(
+        d,
+        &[],
+        format!("{padding}The last deployment FAILED [100%]\n").as_bytes(),
+    );
+    assert_ne!(r["mode"], "test");
+}
+
+#[test]
+fn unknown_labels_are_not_persisted_and_archive_errors_do_not_advertise_peek() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    std::fs::write(d.join("sieve"), "file, not a directory").unwrap();
+    let res = json(
+        command(d)
+            .args(["sieve", "pipe", "--json"])
+            .stdin(Stdio::null())
+            .env("AP_HARNESS", "unapproved-marker")
+            .env("AP_MODEL_FAMILY", "unapproved-marker")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(res["mode"], "unarchived");
+    assert!(!res["rendered"].as_str().unwrap().contains("peek"));
+    assert!(!std::fs::read_to_string(d.join("stats/stats.jsonl"))
+        .unwrap()
+        .contains("unapproved-marker"));
+}
+
+#[test]
+fn rejects_a_filter_that_loses_a_real_failure_between_other_lines() {
+    let tmp = tempfile::tempdir().unwrap();
+    let raw = format!(
+        "{}tests/demo.py::test_missing FAILED [100%]\n",
+        "ok\n".repeat(600)
+    );
+    let filter = ap_sieve::ToolFilter {
+        name: "sample".into(),
+        preserve: vec![],
+        apply: Box::new(|_| "only successes".into()),
+    };
+    let r = ap_sieve::compress_with_filter(tmp.path(), &raw, "pytest", 1, 0.0, 0, Some(&filter));
+    assert!(r.rendered.contains("fallback=diagnostic"), "{}", r.rendered);
+    assert!(r.rendered.contains("test_missing"));
+    assert_eq!(r.exit_code, 1);
+}

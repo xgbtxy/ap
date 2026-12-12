@@ -4023,6 +4023,14 @@ const catE = healCommand(`cat ${{FILE}} | grep -E "ERROR|warn" | head -n 10`, "b
 assert.ok(catE && catE.includes(`"ap" search --max 10`), `expected safe ap search, got: ${{catE}}`);
 assert.ok(!catE.includes(" -o"), `cat | grep -E must never inject -o: ${{catE}}`);
 
+// A hyphen inside an ordinary path is part of the filename.
+for (const cmd of ["cat @ | head -n 2", "head -n 3 @", "tail -n 2 @", "sed -n '2,3p' @", "cat @ | grep ERROR | head -n 2"]) {{
+  const regular = healCommand(cmd.replace("@", "build_1/my_log.txt"), "bash");
+  const hyphen = healCommand(cmd.replace("@", "build-1/my-log.txt"), "bash");
+  assert.ok(regular && regular.includes("build_1/my_log.txt"), cmd);
+  assert.equal(hyphen, regular.replace("build_1/my_log.txt", "build-1/my-log.txt"), cmd);
+}}
+
 // Fast-path A3 positive: explicit `cat f | grep -oE` still accelerates safely (and without -n/-A)
 const catOE = healCommand(`cat ${{FILE}} | grep -oE 'token_[a-z]+'`, "bash");
 assert.ok(catOE && catOE.includes("rg -a --no-ignore -o"), `expected rg -o fast-path: ${{catOE}}`);

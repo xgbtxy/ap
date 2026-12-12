@@ -22,6 +22,8 @@ pub mod query;
 pub mod read;
 pub mod related;
 pub mod relay;
+mod replay;
+mod runtime_filter;
 pub mod search;
 pub mod semantic_diff;
 pub mod stats;
@@ -35,7 +37,7 @@ use clap::{Parser, Subcommand};
 #[command(
     name = "ap",
     version,
-    about = "The open Process-RSI kernel for coding agents — 100% local speedups, 1-second cross-agent handoff, AST editing, global undo, Windows shell shield & declarative Mods"
+    about = "Windows-first tools for coding agents. Replay a failure, keep test diagnostics, and inspect local results."
 )]
 struct TopCli {
     #[command(subcommand)]
@@ -44,7 +46,22 @@ struct TopCli {
 
 #[derive(Subcommand, Debug)]
 enum TopCmd {
-    /// 1-command auto-setup for all detected coding agents & SDKs (`ap init` / `ap install --target <harness>`)
+    /// Replay a mixed test log offline without configuring an agent
+    Demo {
+        /// Print the measurements as JSON
+        #[arg(long, conflicts_with = "html")]
+        json: bool,
+        /// Print a self-contained HTML report to stdout
+        #[arg(long)]
+        html: bool,
+        /// Also run a fixed Python encoding example in a temporary directory
+        #[arg(long)]
+        python: bool,
+        /// Simplified Chinese output
+        #[arg(long)]
+        zh: bool,
+    },
+    /// Set up agent rules and skills. Opt into hooks and MCP with --with-hooks and --with-mcp
     #[command(visible_alias = "install")]
     Init {
         #[arg(short = 'a', long, alias = "target", default_value = "auto")]
@@ -78,9 +95,11 @@ enum TopCmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Unified cross-agent ROI scorecard (tokens saved, cache hit %, est. USD saved & heals)
+    /// Inspect output sizes with --observed or see estimated savings
     #[command(name = "gain", visible_alias = "stats")]
     Stats {
+        #[arg(long)]
+        observed: bool,
         #[arg(long)]
         json: bool,
         #[arg(long)]
@@ -360,7 +379,29 @@ fn dispatch_primitive(name: &str, tail_args: &[String]) -> Option<i32> {
         "mod" => Some(mod_cmd::run_cli(&sub_argv)),
         "pi" => return Some(pi_patch::run_cli(&sub_argv)),
         "profile" => return Some(profile::run_cli(&sub_argv)),
-        "sieve" => Some(ap_sieve::run_cli(&sub_argv)),
+        "sieve" => {
+            let mut measured = false;
+            let code = ap_sieve::run_cli_with(&sub_argv, runtime_filter::load, |result| {
+                measured = true;
+                if !from_mcp && !cfg!(test) {
+                    stats::record_event_ex(
+                        "sieve",
+                        result.raw_bytes as u64,
+                        result.digest_bytes as u64,
+                        0,
+                        0,
+                        &result.mode,
+                        result.exit_code == 0,
+                        t0.elapsed().as_millis() as u64,
+                        None,
+                    );
+                }
+            });
+            if measured {
+                return Some(code);
+            }
+            Some(code)
+        }
         "baton" => {
             if !is_help && tail_args.first().map(String::as_str) == Some("promote") {
                 let mut recall_argv = vec!["recall".to_string()];
@@ -521,6 +562,12 @@ fn main() {
     };
 
     let code = match cli.cmd {
+        TopCmd::Demo {
+            json,
+            html,
+            python,
+            zh,
+        } => replay::run(json, html, python, zh),
         TopCmd::Init {
             agent,
             only,

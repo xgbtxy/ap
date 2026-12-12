@@ -54,7 +54,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Execution engine built from real LLM <thinking> bottlenecks — eliminates blind reads, edit misses, Windows/macOS shell crashes & hung browser checks so coding agents finish 2x faster with zero slop"
+description = "Windows-first coding agent tools for shell execution, test log replay and local diagnostics"
 default-run = "ap"
 
 [[bin]]
@@ -85,8 +85,6 @@ tree-sitter.workspace = true
 tree-sitter-javascript.workspace = true
 tree-sitter-typescript.workspace = true
 zip.workspace = true
-
-[dev-dependencies]
 tempfile = "3.14"
 
 [profile.release]

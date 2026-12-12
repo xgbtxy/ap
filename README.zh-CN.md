@@ -1,66 +1,75 @@
-<div align="center">
-  <img src="./assets/logo.svg" width="60" height="60" alt="ap logo" />
-  <h1>ap</h1>
-  <p><strong>模型厂商迭代权重（RSI Weights），<code>ap</code> 进化执行闭环（RSI Loop）。</strong></p>
-  <p>单个零依赖 Rust 二进制：把冗长日志、Windows/Shell 报错与跨框架摩擦转化为秒级提速、1 秒交接胶囊与声明式 Mod。</p>
-  <p>
-    <a href="https://github.com/xgbtxy/ap/actions/workflows/ci.yml"><img src="https://github.com/xgbtxy/ap/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-    <a href="https://github.com/xgbtxy/ap/releases/latest"><img src="https://img.shields.io/github/v/release/xgbtxy/ap?color=22c55e&label=%E7%9B%B4%E6%8E%A5%E4%B8%8B%E8%BD%BD" alt="Latest Release" /></a>
-    <img src="https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-Windows%20%7C%20macOS%20%7C%20Linux-0ea5e9" alt="Platform" />
-    <img src="https://img.shields.io/badge/%E8%BF%90%E8%A1%8C%E6%97%B6%E4%BE%9D%E8%B5%96-0%20(Rust%20%E5%8D%95%E6%96%87%E4%BB%B6)-f59e0b" alt="Zero Dependencies" />
-    <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b" alt="MIT License" /></a>
-    <a href="https://glama.ai/mcp/servers/xgbtxy/ap"><img src="https://glama.ai/mcp/servers/xgbtxy/ap/badges/score.svg" alt="ap MCP server on Glama" /></a>
-  </p>
-  <p>
-    <a href="./README.md"><strong>English</strong></a> · <strong>简体中文</strong> · <a href="./docs/BENCHMARKS.md">实测基准</a> · <a href="./CONTRIBUTING.zh-CN.md">参与共建</a> · <a href="https://github.com/xgbtxy/ap/releases/latest">安装包下载</a>
-  </p>
-  <img src="./assets/ap-demo.svg" width="640" alt="ap terminal demo: atlas, splice, sieve" />
-  <img src="./assets/hero-comparison.zh-CN.svg" width="100%" alt="未装 ap 与安装 ap 对比" />
-</div>
+<img src="./assets/logo.svg" width="52" alt="ap">
 
----
+# ap · 让编程 Agent 在 Windows 上少重跑一次
 
-## 一眼看懂的实测效果
+[English](README.md) · **简体中文** · [版本下载](https://github.com/xgbtxy/ap/releases) · [参与共建](CONTRIBUTING.zh-CN.md)
 
-**噪声脱水前后对比（`cargo test` 刷屏在 `< 2 ms` 内压缩，真实报错一条不丢）：**
+你让 Agent 跑了一组测试。它看到了 Rust 的报错，却漏掉同一份日志里的 Python 失败。下一轮它修完 Rust 又跑了一遍，才发现还有问题。
 
-```text
-压缩前（原始构建输出：184 行，约 2,400 tokens）            压缩后（ap sieve / Mod 过滤：4 行，节省 -95% tokens）
-  Compiling serde v1.0.219 ...                           panicked at src/retry.rs:64:9: backoff overflow
-  test net::pool::tests::keepalive ... ok                test result: FAILED. 18 passed; 1 failed
-  ...（180+ 行通过项与下载刷屏）...
-```
+我们在自己的测试样本里就遇到了这件事。所以 `ap` 的第一项体验是让你亲自检查一份摘要。
 
-**跨智能体本地收益账单（`ap gain` —— 演示输出，100% 离线，零云端上传）：**
-
-```text
-+----------------------------------------------------------------------+
-|  ap gain — Unified Process-RSI Scorecard (100% Local, Zero Upload)   |
-+----------------------------------------------------------------------+
-  Harnesses Detected   : codex, antigravity, pi, claude-code
-  Tokens Saved         : ~186,800 (142,300 diet + 44,500 retry avoided)
-  Est. USD Saved       : Gemini $0.2335 | GPT $0.4670 | Claude $0.5604 (+$1.84 KV cache)
-  KV Prompt Cache Hit  : 96.4% (312 turns, 2 cold drops)
-  Prevented Derailments: 19 total (11 Windows heals, 8 quality gates)
-  Log Clutter Filtered : 612.4 KB -> 19.2 KB (-96.9%, ~18.4s wall time saved)
-+----------------------------------------------------------------------+
-```
-
----
-
-## 15 秒极速上手
-
-不需要 Python、Node 或 Docker。一行命令装好单文件 `ap`，现有编程工具自动接管提速：
+## 先跑一次，无需配置 Agent
 
 ```powershell
-# Windows（PowerShell）
-curl.exe -fsSL https://raw.githubusercontent.com/xgbtxy/ap/main/install.ps1 | iex
+ap demo --zh
 ```
 
-```bash
-# macOS / Linux
-curl -fsSL https://raw.githubusercontent.com/xgbtxy/ap/main/install.sh | sh
+此页对应 **v3 开发预览**。如果 `ap --help` 里没有 `demo`，请在本分支源码根目录执行 `cargo run --locked --bin ap -- demo --zh`。稳定安装包和开发分支可能不同。下文的 `ap` 均指这个预览版。
+
+从同一份 [67 行合成日志](mods/tools/cargo-pytest-sieve/fixtures/before.txt) 出发，程序在本地生成两份结果。一次 Windows 实测如下。
+
+| 结果 | 输出字节 | 失败用例名 | 源码位置和断言 | 归档原文 |
+|---|---:|---:|---|---|
+| 原始日志 | 2,641 | 2 | 齐全 | 输入 |
+| 默认摘要 | 716 | 2 | 齐全 | 逐字节一致 |
+| 指定工具 Mod | 655 | 2 | 齐全 | 逐字节一致 |
+
+字节数包括归档提示。回放要求两处失败、源码位置和断言都能找回，还会校验默认摘要的失败计数。任何一项不符合预期，命令退出码为 1。演示结束后清理临时目录，不安装 Hook，不读取聊天记录，不调用模型。没有测量真实模型重试次数或账单。
+
+```powershell
+ap demo --zh --html | Set-Content -Encoding utf8 report.html
+ap demo --python --zh
+ap demo --json
 ```
+
+第二条额外调用 PATH 上的 Python，给子进程设置 cp1252，比较直接运行与经 `ap exec` 运行同一个中文输出脚本。系统编码保持不变。
+
+## 用在自己的任务里
+
+```powershell
+ap sieve run -- cargo test
+ap sieve run --mod builtin:cargo-pytest-sieve -- python -m pytest -v
+ap gain --observed --since-hours 24
+```
+
+- `run` 只执行一次目标命令，并保留退出码。摘要末尾给出原文 ID，执行 `ap sieve peek ID --lines 40:70` 查看指定行。把 ID 换成实际值。
+- 已有日志可用 `Get-Content -Raw build.log | ap sieve pipe`。输入为 UTF-8 文本。管道只能看到传入的内容，无法得知上游测试退出码。
+- 原文会保存在本地归档中。处理私有项目时设置独立的 `SIEVE_HOME`，避免把日志放入版本控制。请勿把敏感日志用于公开复现。
+
+## 接入你使用的 Agent
+
+先运行 `ap doctor --json`，再决定是否更改配置。直接用命令行无需初始化。`ap init` 可以写入规则和技能，Hook 和 MCP 有独立开关。先看 `ap init --help`，按需选择。
+
+| 宿主 | 第一项检查 |
+|---|---|
+| [Pi](docs/PI_RUNTIME.zh-CN.md) | 查看扩展版本，用带连字符的路径验证命令改写 |
+| [Codex](mods/harnesses/codex/) | 区分 MCP 可用和命令实际经过 ap |
+| [Antigravity](mods/harnesses/antigravity/) | 确认正在运行的是哪个 Hook，避免把其他插件的效果算给 ap |
+
+配置存在、调用发生、任务完成是三个不同的状态。要按来源统计，请由启动器给 ap 子进程设置 `AP_HARNESS` 和 `AP_MODEL_FAMILY`。没有标签的历史记录归入 `unattributed`。详情见[使用和回滚说明](docs/REPLAY.zh-CN.md)。
+
+## 把你的失败样本变成可复用的改进
+
+在仓库根目录运行以下命令。安装只会校验和复制文件。通过 `--mod` 指定后，这一次调用才会使用该过滤器。下次省略参数就恢复默认行为。
+
+```powershell
+ap mod install mods/tools/cargo-pytest-sieve
+Get-Content -Raw mods/tools/cargo-pytest-sieve/fixtures/before.txt | ap sieve pipe --mod cargo-pytest-sieve --json
+```
+
+输出里查找 `"mode": "mod:cargo-pytest-sieve"`。如果没有改善、超出预算或丢失受保护的信息，会回到标准处理路径。查看 `rendered` 的回退原因。
+
+**最小贡献只需三样东西**。一段手写合成输入、必须保留的内容、一个不应触发改写的反例。不要提交真实会话、客户文件或机器信息。参见[贡献指南](CONTRIBUTING.zh-CN.md)。
 
 <details>
 <summary><strong>更多安装方式（Scoop、Homebrew、Docker、官方 MCP Registry、Antigravity 插件）</strong></summary>
@@ -72,43 +81,6 @@ curl -fsSL https://raw.githubusercontent.com/xgbtxy/ap/main/install.sh | sh
 - **Antigravity 插件：** 运行 [`plugin/plugin.json`](./plugin/plugin.json) 同目录下的 [`plugin/install.ps1`](./plugin/install.ps1) 或 [`plugin/install.sh`](./plugin/install.sh)
 
 </details>
-
-日常只需记住这四句（其余全自动在后台生效）：
-
-```bash
-ap init                          # 自动识别本机智能体、挂载 Hook 与 MCP 档位
-ap gain                          # 查看省下的 Token、费用、KV 缓存命中与拦截崩溃数
-ap relay pack && ap relay resume --to codex   # 1 秒生成 <=1,500 字符跨工具交接胶囊
-ap mine                          # 离线挖掘本机最高频浪费点并生成 Mod 脚手架指令
-```
-
----
-
-## 三层解耦架构（为什么 `ap` 越用越强、永不过时）
-
-### 第 1 层：日常开箱即用提速底座
-跑完 `ap init` 后照常对话即可，底层物理瓶颈由单个 Rust 核心自动兜底：
-- **`init` / `relay` / `gain`**：一键接好 15+ 宿主，打包 `<=1,500` 字符交接胶囊（`.ap/RELAY.md`），量化离线收益。
-- **`atlas` / `undo` / `exec`**：`<50ms` Tree-sitter 代码结构图、无 Git 安全快照撤回、UTF-8/PowerShell 防崩溃执行与日志脱水。
-- **内置专业工具**：`scan`（28 条零误报安全与后量子 CBOM 规则）、`mcp`（39 个强类型工具及瘦身 `--profile`）、`read`（直读 `.docx`/`.xlsx`/`.pdf`/二进制）、`query`（免 Python SQL）、`probe`（HTTP/WS/CDP/Win32）。
-
-### 第 2 层：抗升级的宿主 Mod（`mods/harnesses/`）
-官方 CLI 迭代极快，外部插槽能解决的绝不侵入核心二进制。[`mods/harnesses/`](./mods/harnesses) 为 **Codex**、**Antigravity**、**Pi**、**Claude Code**、**OpenCode** 提供声明式外部 Hook、扩展与 `.ap/RELAY.md` 桥接，官方更新后依然稳固。
-
-### 第 3 层：按需适配任意工具与模型（`mods/tools/` & `mods/packs/`）
-**不必等模型厂商更新。用 `ap mine` 挖出卡点，用 `ap mod verify` 验通，直接发一个 Mod。**
-- **工具 Mod（[`mods/tools/`](./mods/tools)）**：封装高噪 CLI、Chrome CDP DOM 快照、SQLite 转储、Office 文档与 Cargo/pytest 构建输出（覆盖 `cli`、`browser`、`database`、`office`、`build` 等 10 大类）。
-- **模型 Pack（[`mods/packs/`](./mods/packs)）**：按模型家族锁定上下文预算、严格 JSON Schema 与推理预设（`gpt-6-3`、`gemini-4`、`deepseek`）。
-
----
-
-## 复制这段话，让你的 AI 替你写一个 Mod 或 PR
-
-把下面几句话粘贴到本仓库中的 **Codex 6.3**、**Antigravity**、**Claude Code** 或 **Pi**：
-
-> 请阅读 [`AGENTS.md`](./AGENTS.md) 与 [`docs/PROCESS_RSI_SPEC.zh-CN.md`](./docs/PROCESS_RSI_SPEC.zh-CN.md)。运行 `ap mine` 找出我近期本地会话中浪费 Token 最多的工具或刷屏输出，用 `ap mod init` 创建 Mod 脚手架，补齐真实的 `before`/`after`/`negative_control` 用例，并确保通过 `ap mod verify`（压缩率 `>=60%`、负向对照组保留 `>=80%`、40 次 p95 `<5ms` 且零隐私泄露）后再整理 PR。
-
----
 
 ## 工程规范与深度文档
 

@@ -382,6 +382,8 @@ mod tests {
             .unwrap()
             .as_secs();
         let ev = StatEvent {
+            harness: None,
+            model_family: None,
             ts: now,
             kind: "exec".to_string(),
             raw_bytes: 200_000,
