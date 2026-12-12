@@ -1,0 +1,3 @@
+{"sessionInit":{"model":"gemini-4","reasoningPreset":"balanced"}}
+{"toolError":{"tool":"ap_probe","detail":"raster_guard: headless screenshot failed with timeout"}}
+{"candidates":[{"finishReason":"ERROR","exitCode":2}]}

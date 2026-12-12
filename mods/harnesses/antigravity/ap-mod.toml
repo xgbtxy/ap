@@ -1,0 +1,54 @@
+[mod]
+name = "antigravity"
+version = "0.1.0"
+kind = "harness"
+summary = "Sub-5ms PreToolUse/PostToolUse hook contract, log compression, edit-heal, >150K image-read guard, and .ap/RELAY.md bridge for Antigravity."
+license = "MIT"
+tags = ["antigravity", "hooks", "mcp", "relay"]
+
+[harness]
+target = "antigravity"
+upstream_compat = "antigravity >=2.39.0"
+cli_bin = "agy"
+config_paths = [
+  ".gemini/config/hooks.json",
+  ".gemini/config/GEMINI.md",
+  ".agents/skills",
+]
+hook_wire = ".gemini/config/hooks.json"
+mcp_wire = "ap mcp --profile core"
+relay_wire = ".ap/RELAY.md"
+hook_events = [
+  "SessionStart",
+  "PreToolUse",
+  "PostToolUse",
+  "Stop",
+]
+capabilities = [
+  "sub-5ms-hook-shield",
+  "sieve-log-compression",
+  "bom-ast-edit-heal",
+  "high-context-raster-image-guard",
+  "relay-capsule-bridge",
+]
+
+[transform]
+drop_line_regexes = [
+  '^\[lsp-telemetry\]',
+  '^\[watcher:trace\]',
+  '^\[context-cache:heartbeat\]',
+]
+keep_line_regexes = [
+  '(?i)(^error:|^warn:|\[hook:|RELAY\.md|failed|summary:)',
+]
+collapse_repeats = true
+max_lines = 40
+
+[verify]
+min_token_reduction_pct = 65.0
+max_p95_ms = 5.0
+min_negative_retention_pct = 90.0
+must_contain = [
+  "[hook:PreToolUse] guard blocked oversized raster read (>150K context budget)",
+  "ERROR: PostToolUse test command exited with status 101",
+]

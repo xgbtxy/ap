@@ -1,0 +1,33 @@
+[ooxml:meta] pkg=quarterly_review.xlsx rels=14 styles=86 shared_strings=412
+[ooxml:meta] calc_chain_entries=128 workbook_protection=false
+<a:theme name="Office Theme" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"/>
+<x:numFmt numFmtId="164" formatCode="$#,##0.00;($#,##0.00)"/>
+<x:numFmt numFmtId="165" formatCode="0.0%"/>
+<x:font><name val="Calibri"/><sz val="11"/><color theme="1"/></x:font>
+<x:font><name val="Calibri"/><sz val="11"/><b/><color theme="1"/></x:font>
+<x:xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
+<x:xf numFmtId="164" fontId="1" fillId="2" borderId="1" xfId="0" applyNumberFormat="1"/>
+<x:xf numFmtId="165" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1"/>
+<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/></w:style>
+<w:pPr><w:spacing w:before="240" w:after="120"/><w:outlineLvl w:val="0"/></w:pPr>
+<w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:sz w:val="28"/></w:rPr>
+# Executive Revenue & Margin Summary
+[Sheet: Q4_Forecast]
+| Region | ARR ($K) | YoY Growth |
+| --- | --- | --- |
+| North America | 4,820.00 | 31.4% |
+| EMEA | 2,910.00 | 24.8% |
+| APAC | #REF! | #DIV/0! |
+| [empty] | [empty] | [empty] |
+| [empty] | [empty] | [empty] |
+| [empty] | [empty] | [empty] |
+| [empty] | [empty] | [empty] |
+| [empty] | [empty] | [empty] |
+| [empty] | [empty] | [empty] |
+| [empty] | [empty] | [empty] |
+| [empty] | [empty] | [empty] |
+| [empty] | [empty] | [empty] |
+| [empty] | [empty] | [empty] |
+| [empty] | [empty] | [empty] |
+| [empty] | [empty] | [empty] |
+[Comment: finance-review] Cell B6 (#REF!) points to deleted sheet 'APAC_Raw_v1'; restore range APAC_Actuals!D2:D19.

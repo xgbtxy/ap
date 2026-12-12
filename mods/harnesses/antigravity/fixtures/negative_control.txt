@@ -1,0 +1,3 @@
+[hook:PreToolUse] shell command auto-healed for UTF-8 lock
+WARN: Cargo.lock has uncommitted dependency change
+summary: 14 tests passed, 0 failed

@@ -1,0 +1,29 @@
+[session:boot] loaded .ap/RELAY.md capsule (branch=feat/mod-engine, 1142 chars)
+[context-cache:heartbeat] prefix_hash=9f81c2ab04 hit_ratio=0.942 ttl_sec=295
+[context-cache:heartbeat] prefix_hash=9f81c2ab04 hit_ratio=0.944 ttl_sec=290
+[watcher:trace] fs_event kind=modify rel_path=target/debug/incremental/chunk_01.bin
+[watcher:trace] fs_event kind=modify rel_path=target/debug/incremental/chunk_02.bin
+[watcher:trace] fs_event kind=modify rel_path=target/debug/incremental/chunk_03.bin
+[watcher:trace] fs_event kind=modify rel_path=target/debug/incremental/chunk_04.bin
+[watcher:trace] fs_event kind=modify rel_path=target/debug/incremental/chunk_05.bin
+[watcher:trace] fs_event kind=modify rel_path=target/debug/incremental/chunk_06.bin
+[lsp-telemetry] method=textDocument/semanticTokens/full elapsed_ms=14 tokens=4280
+[lsp-telemetry] method=textDocument/inlayHint elapsed_ms=8 items=96
+[lsp-telemetry] method=textDocument/documentSymbol elapsed_ms=6 symbols=54
+[lsp-telemetry] method=workspace/diagnostic/refresh elapsed_ms=11 crates=9
+[lsp-telemetry] method=textDocument/codeLens elapsed_ms=9 lenses=22
+[hook:PreToolUse] guard blocked oversized raster read (>150K context budget) -> delegate to subagent or ap probe
+[watcher:trace] fs_event kind=modify rel_path=target/debug/deps/libap_sieve.rmeta
+[watcher:trace] fs_event kind=modify rel_path=target/debug/deps/libap_atlas.rmeta
+[watcher:trace] fs_event kind=modify rel_path=target/debug/deps/libap_guard.rmeta
+[watcher:trace] fs_event kind=modify rel_path=target/debug/deps/libap_splice.rmeta
+[lsp-telemetry] method=textDocument/hover elapsed_ms=3cached=true
+[lsp-telemetry] method=textDocument/completion elapsed_ms=12 candidates=128
+[context-cache:heartbeat] prefix_hash=9f81c2ab04 hit_ratio=0.951 ttl_sec=260
+[context-cache:heartbeat] prefix_hash=9f81c2ab04 hit_ratio=0.953 ttl_sec=245
+[watcher:trace] fs_event kind=create rel_path=target/debug/deps/test_runner_tmp_01
+[watcher:trace] fs_event kind=create rel_path=target/debug/deps/test_runner_tmp_02
+[watcher:trace] fs_event kind=create rel_path=target/debug/deps/test_runner_tmp_03
+[watcher:trace] fs_event kind=create rel_path=target/debug/deps/test_runner_tmp_04
+ERROR: PostToolUse test command exited with status 101 (src/parser.rs:88 assertion failed)
+summary: 1 high-context derailment prevented, 1 actionable test failure isolated

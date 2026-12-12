@@ -1,0 +1,21 @@
+[opencode:boot] loaded .ap/RELAY.md capsule (branch=fix/store-tx, 980 chars)
+[opencode:lsp-warm] server=gopls status=indexing packages=14
+[opencode:lsp-warm] server=gopls status=indexing packages=28
+[opencode:lsp-warm] server=gopls status=indexing packages=42
+[opencode:lsp-warm] server=gopls status=ready packages=42
+[opencode:indexer] symbol_cache chunk=01 entries=600
+[opencode:indexer] symbol_cache chunk=02 entries=1200
+[opencode:indexer] symbol_cache chunk=03 entries=1800
+[opencode:indexer] symbol_cache chunk=04 entries=2400
+[opencode:indexer] symbol_cache chunk=05 entries=3000
+[opencode:indexer] symbol_cache chunk=06 entries=3600
+[opencode:bus-debug] rpc method=tools/call name=ap_atlas id=11
+[opencode:bus-debug] rpc response id=11 bytes=1420 elapsed_ms=19
+[atlas] atlas mapped 38 files in 19.2ms (saved ~29,400 blind-read tokens)
+[opencode:bus-debug] rpc method=tools/call name=ap_exec id=12
+[opencode:bus-debug] stream chunk=01 bytes=4096
+[opencode:bus-debug] stream chunk=02 bytes=4096
+[opencode:bus-debug] stream chunk=03 bytes=4096
+[opencode:bus-debug] stream chunk=04 bytes=4096
+ERROR: go test ./internal/store failed at tx_test.go:92 (deadlock on rollback)
+summary: 1 package failed, relay updated

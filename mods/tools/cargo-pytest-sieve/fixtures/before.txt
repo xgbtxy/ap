@@ -1,0 +1,67 @@
+    Updating crates.io index
+   Locking 34 packages to latest compatible versions
+  Downloading crates ...
+  Downloaded autocfg v1.4.0
+  Downloaded cfg-if v1.0.0
+  Downloaded itoa v1.0.14
+  Downloaded memchr v2.7.4
+  Downloaded ryu v1.0.18
+   Compiling proc-macro2 v1.0.92
+   Compiling unicode-ident v1.0.14
+   Compiling memchr v2.7.4
+   Compiling serde v1.0.215
+   Compiling ryu v1.0.18
+   Compiling itoa v1.0.14
+   Compiling cfg-if v1.0.0
+   Compiling aho-corasick v1.1.3
+   Compiling regex-syntax v0.8.5
+   Compiling regex-automata v0.4.9
+   Compiling quote v1.0.37
+   Compiling syn v2.0.90
+   Compiling serde_derive v1.0.215
+   Compiling serde_json v1.0.133
+   Compiling regex v1.11.1
+   Compiling gateway-core v0.4.2
+running 19 tests
+test config::tests::parses_default_timeouts ... ok
+test config::tests::rejects_zero_pool_size ... ok
+test health::tests::liveness_returns_200 ... ok
+test health::tests::readiness_checks_upstream ... ok
+test pool::tests::acquires_idle_connection ... ok
+test pool::tests::evicts_stale_socket ... ok
+test pool::tests::fair_queue_under_contention ... ok
+test router::tests::matches_exact_prefix ... ok
+test router::tests::matches_wildcard_param ... ok
+test router::tests::normalizes_trailing_slash ... ok
+test router::tests::rejects_traversal_segment ... ok
+test tls::tests::loads_pem_bundle ... ok
+test tls::tests::rotates_session_ticket ... ok
+test auth::tests::verifies_hmac_signature ... ok
+test auth::tests::rejects_expired_nonce ... ok
+test auth::tests::enforces_scope_claim ... ok
+test metrics::tests::exports_histogram_buckets ... ok
+test metrics::tests::resets_window_counters ... ok
+test retry::tests::backoff_caps_at_deadline ... FAILED
+
+failures:
+
+---- retry::tests::backoff_caps_at_deadline stdout ----
+thread 'retry::tests::backoff_caps_at_deadline' panicked at src/retry.rs:64:9:
+backoff 8200ms exceeded cap 5000ms
+
+test result: FAILED. 18 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+
+platform linux -- Python 3.12.6, pytest-8.3.3, pluggy-1.5.0
+cachedir: .pytest_cache
+rootdir: /workspace/e2e
+plugins: anyio-4.6.0
+collecting ...
+tests/e2e/test_gateway.py::test_healthz PASSED [ 12%]
+tests/e2e/test_gateway.py::test_readyz PASSED [ 25%]
+tests/e2e/test_gateway.py::test_cors_preflight PASSED [ 37%]
+tests/e2e/test_gateway.py::test_gzip_negotiation PASSED [ 50%]
+tests/e2e/test_gateway.py::test_rate_limit_headers PASSED [ 62%]
+tests/e2e/test_gateway.py::test_graceful_drain PASSED [ 75%]
+tests/e2e/test_gateway.py::test_upstream_retry FAILED [ 87%]
+AssertionError: assert 503 == 200
+short test summary info: FAILED tests/e2e/test_gateway.py::test_upstream_retry

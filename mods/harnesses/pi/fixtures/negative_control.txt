@@ -1,0 +1,3 @@
+[pi:exec] ap pi status verified 22/22 runtime hunks healthy
+ERROR: TypeScript typecheck failed in src/index.ts:19 (TS2322)
+summary: 1 compile error

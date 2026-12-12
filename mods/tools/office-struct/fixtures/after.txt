@@ -1,0 +1,8 @@
+# Executive Revenue & Margin Summary
+[Sheet: Q4_Forecast]
+| Region | ARR ($K) | YoY Growth |
+| --- | --- | --- |
+| North America | 4,820.00 | 31.4% |
+| EMEA | 2,910.00 | 24.8% |
+| APAC | #REF! | #DIV/0! |
+[Comment: finance-review] Cell B6 (#REF!) points to deleted sheet 'APAC_Raw_v1'; restore range APAC_Actuals!D2:D19.

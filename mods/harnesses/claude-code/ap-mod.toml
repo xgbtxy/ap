@@ -1,0 +1,52 @@
+[mod]
+name = "claude-code"
+version = "0.1.0"
+kind = "harness"
+summary = "Starter Process-RSI adapter for Claude Code wiring PreToolUse/PostToolUse hooks, cache-pinned scoped MCP tools, undo snapshots, and .ap/RELAY.md."
+license = "MIT"
+tags = ["claude-code", "hooks", "mcp", "relay"]
+
+[harness]
+target = "claude-code"
+upstream_compat = "claude-code >=1.0.0"
+cli_bin = "claude"
+config_paths = [
+  ".claude/settings.json",
+  ".claude/CLAUDE.md",
+  ".claude/skills",
+]
+hook_wire = ".claude/settings.json"
+mcp_wire = "ap mcp --profile scoped"
+relay_wire = ".ap/RELAY.md"
+hook_events = [
+  "PreToolUse",
+  "PostToolUse",
+  "Stop",
+]
+capabilities = [
+  "scoped-mcp-cache-pinning",
+  "sieve-bash-compression",
+  "non-git-undo-snapshots",
+  "relay-capsule-bridge",
+]
+
+[transform]
+drop_line_regexes = [
+  '^\[claude:hook-debug\]',
+  '^\[mcp:stdio-ping\]',
+  '^  Read \d+ lines from transient cache',
+]
+keep_line_regexes = [
+  '(?i)(error|warn|undo|relay|failed|summary:)',
+]
+collapse_repeats = true
+max_lines = 40
+
+[verify]
+min_token_reduction_pct = 65.0
+max_p95_ms = 5.0
+min_negative_retention_pct = 90.0
+must_contain = [
+  "ap undo snapshot",
+  "ERROR: ruff check failed",
+]

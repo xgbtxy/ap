@@ -1,0 +1,5 @@
+# Headcount Plan
+[Sheet: Summary]
+| Team | Open Roles |
+| --- | --- |
+| Core Engine | 3 |

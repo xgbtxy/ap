@@ -1,0 +1,5 @@
+{"type":"session.init","model":"deepseek-reasoner","reasoning_preset":"reasoning","mcp_profile":"deferred"}
+{"type":"guard.notice","rule":"json_repair","status":"repaired_trailing_comma","strict_json_schema":true}
+{"choices":[{"delta":{"tool_calls":[{"id":"call_01","type":"function","function":{"name":"ap_verify","arguments":"{\"all\":true}"}}]},"finish_reason":null}]}
+{"type":"tool.error","tool":"ap_splice","detail":"json_repair failed: unclosed string literal in tool_calls payload"}
+{"choices":[{"delta":{},"finish_reason":"stop","verify":"cargo test --workspace"}]}

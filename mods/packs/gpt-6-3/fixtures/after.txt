@@ -1,0 +1,4 @@
+{"type":"response.created","model":"gpt-6.3","reasoning_preset":"high-effort","mcp_profile":"core"}
+{"type":"guard.notice","rule":"empty_cwd_guard","status":"armed","strict_json_schema":true}
+{"type":"tool.error","tool":"ap_splice","detail":"schema_violation: missing required field 'target_symbol'"}
+{"type":"response.completed","status":"needs_verify","verify_cmd":"cargo test --workspace"}

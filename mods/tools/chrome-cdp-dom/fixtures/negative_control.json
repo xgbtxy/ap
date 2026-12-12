@@ -1,0 +1,6 @@
+{
+  "error": "Inspector.targetCrashed",
+  "message": "Renderer process exited unexpectedly",
+  "status": "error",
+  "url": "https://shop.example.test/checkout"
+}

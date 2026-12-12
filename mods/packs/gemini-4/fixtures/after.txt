@@ -1,0 +1,5 @@
+{"sessionInit":{"model":"gemini-4","reasoningPreset":"balanced","mcpProfile":"scoped"}}
+{"guardNotice":{"rule":"raster_guard","status":"armed","maxContextTokens":150000}}
+{"candidates":[{"content":{"parts":[{"functionCall":{"name":"ap_atlas","args":{"mode":"map","path":"src/mod_cmd.rs"}}}]}}]}
+{"toolError":{"tool":"read_file","detail":"raster_guard blocked binary image read above 150K context threshold"}}
+{"candidates":[{"finishReason":"STOP","verify":"cargo test --workspace"}]}

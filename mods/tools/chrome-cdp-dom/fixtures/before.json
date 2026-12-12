@@ -1,0 +1,152 @@
+{
+  "backendNodeId": 1,
+  "documentURL": "https://shop.example.test/checkout",
+  "frameId": "FRAME_ROOT_9841A",
+  "layoutTree": {
+    "devicePixelRatio": 2.0,
+    "scrollOffsetX": 0,
+    "scrollOffsetY": 148,
+    "viewportHeight": 900,
+    "viewportWidth": 1440
+  },
+  "status": "ok",
+  "title": "Checkout - Acme Store",
+  "url": "https://shop.example.test/checkout",
+  "computedStyle": {
+    "backgroundColor": "rgb(248, 250, 252)",
+    "boxSizing": "border-box",
+    "color": "rgb(15, 23, 42)",
+    "display": "block",
+    "fontFamily": "Inter, system-ui, -apple-system, sans-serif",
+    "fontSize": "16px",
+    "lineHeight": "24px",
+    "marginBottom": "0px",
+    "marginLeft": "0px",
+    "marginRight": "0px",
+    "marginTop": "0px",
+    "overflowX": "hidden",
+    "overflowY": "auto"
+  },
+  "children": [
+    {
+      "backendNodeId": 11,
+      "svgPathData": "M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm5 11h-4v4h-2v-4H7v-2h4V7h2v4h4v2z",
+      "computedStyle": {
+        "fill": "currentColor",
+        "height": "24px",
+        "pointerEvents": "none",
+        "width": "24px"
+      },
+      "boundingBox": { "height": 24, "width": 24, "x": 20, "y": 18 }
+    },
+    {
+      "backendNodeId": 12,
+      "scriptId": "bundle_analytics_01",
+      "sourceURL": "https://cdn.example.test/assets/telemetry-chunk-8f12c9.js",
+      "integrityHash": "sha384-99887766554433221100AABBCCDDEEFF00112233445566778899AABBCCDDEEFF"
+    },
+    {
+      "backendNodeId": 15,
+      "tag": "a",
+      "role": "link",
+      "id": "nav-cart",
+      "href": "/cart",
+      "text": "Cart (2)",
+      "boundingBox": { "height": 36, "width": 92, "x": 1280, "y": 16 },
+      "computedStyle": {
+        "alignItems": "center",
+        "borderRadius": "6px",
+        "color": "rgb(37, 99, 235)",
+        "cursor": "pointer",
+        "display": "inline-flex",
+        "fontWeight": "600",
+        "paddingBottom": "8px",
+        "paddingLeft": "12px",
+        "paddingRight": "12px",
+        "paddingTop": "8px",
+        "textDecoration": "none"
+      },
+      "eventListeners": [
+        { "passive": false, "type": "click", "useCapture": false },
+        { "passive": true, "type": "mouseenter", "useCapture": false }
+      ]
+    },
+    {
+      "backendNodeId": 22,
+      "tag": "form",
+      "role": "form",
+      "id": "checkout-form",
+      "action": "/api/checkout",
+      "boundingBox": { "height": 420, "width": 540, "x": 450, "y": 120 },
+      "computedStyle": {
+        "backgroundColor": "rgb(255, 255, 255)",
+        "borderColor": "rgb(226, 232, 240)",
+        "borderRadius": "12px",
+        "borderStyle": "solid",
+        "borderWidth": "1px",
+        "boxShadow": "0 4px 12px rgba(0, 0, 0, 0.06)",
+        "display": "flex",
+        "flexDirection": "column",
+        "gap": "16px",
+        "padding": "24px"
+      },
+      "children": [
+        {
+          "backendNodeId": 23,
+          "cssText": ".field-group { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }",
+          "styleSheetId": "sheet_checkout_inline_04"
+        },
+        {
+          "backendNodeId": 25,
+          "tag": "input",
+          "role": "textbox",
+          "id": "promo-code",
+          "name": "promo",
+          "type": "text",
+          "value": "LAUNCH20",
+          "boundingBox": { "height": 40, "width": 492, "x": 474, "y": 168 },
+          "computedStyle": {
+            "border": "1px solid rgb(203, 213, 225)",
+            "borderRadius": "8px",
+            "fontSize": "14px",
+            "height": "40px",
+            "outline": "none",
+            "padding": "8px 12px"
+          }
+        },
+        {
+          "backendNodeId": 28,
+          "tag": "button",
+          "role": "button",
+          "id": "submit-order",
+          "text": "Pay Now",
+          "disabled": true,
+          "boundingBox": { "height": 44, "width": 492, "x": 474, "y": 290 },
+          "computedStyle": {
+            "backgroundColor": "rgb(148, 163, 184)",
+            "borderRadius": "8px",
+            "color": "rgb(255, 255, 255)",
+            "cursor": "not-allowed",
+            "fontWeight": "700",
+            "opacity": "0.65"
+          }
+        },
+        {
+          "backendNodeId": 31,
+          "tag": "div",
+          "role": "alert",
+          "id": "form-error",
+          "text": "Billing postal code is required",
+          "boundingBox": { "height": 32, "width": 492, "x": 474, "y": 348 },
+          "computedStyle": {
+            "backgroundColor": "rgb(254, 242, 242)",
+            "borderColor": "rgb(248, 113, 113)",
+            "color": "rgb(185, 28, 28)",
+            "fontSize": "13px",
+            "padding": "6px 10px"
+          }
+        }
+      ]
+    }
+  ]
+}

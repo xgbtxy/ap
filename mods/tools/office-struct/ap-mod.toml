@@ -1,0 +1,44 @@
+[mod]
+name = "office-struct"
+version = "0.1.0"
+kind = "tool"
+summary = "Strip OOXML style, font, theme, and empty-grid boilerplate from docx/xlsx/pptx dumps while preserving headings, data tables, formula errors, and review comments."
+license = "MIT"
+tags = ["office", "docx", "xlsx", "pptx", "ooxml"]
+
+[tool]
+category = "office"
+mode = "sieve"
+target_commands = [
+  "ap read *.docx",
+  "ap read *.xlsx",
+  "ap read *.pptx",
+]
+entrypoint = "ap read"
+mcp_tool = "ap_read"
+preserve_signals = [
+  "[Sheet: Q4_Forecast]",
+  "#REF!",
+  "[Comment: finance-review]",
+]
+
+[transform]
+drop_line_regexes = [
+  '^\s*<(?:w:rPr|w:pPr|w:style|x:numFmt|x:xf|x:font|a:theme|mc:Ignorable)\b',
+  '^\[ooxml:meta\]',
+  '^\|\s*\[empty\]\s*\|\s*\[empty\]\s*\|\s*\[empty\]\s*\|$',
+]
+keep_line_regexes = [
+  '(#REF!|#VALUE!|#DIV/0!|#NAME\?|\[Comment:|^#+\s|^\[Sheet:)',
+]
+collapse_repeats = true
+max_lines = 60
+
+[verify]
+min_token_reduction_pct = 70.0
+max_p95_ms = 5.0
+min_negative_retention_pct = 90.0
+must_contain = [
+  "#REF!",
+  "[Comment: finance-review]",
+]

@@ -1,0 +1,45 @@
+[mod]
+name = "cargo-pytest-sieve"
+version = "0.1.0"
+kind = "tool"
+summary = "Sieve verbose Cargo and pytest build/test streams down to compiler diagnostics, panics, assertion diffs, and final summaries."
+license = "MIT"
+tags = ["cargo", "pytest", "build", "ci", "sieve"]
+
+[tool]
+category = "build"
+mode = "sieve"
+target_commands = [
+  "cargo test",
+  "cargo check",
+  "pytest",
+]
+entrypoint = "ap exec"
+mcp_tool = "ap_exec"
+preserve_signals = [
+  "panicked at src/retry.rs:64:9",
+  "AssertionError: assert 503 == 200",
+  "test result: FAILED. 18 passed; 1 failed",
+]
+
+[transform]
+drop_line_regexes = [
+  '^\s*(?:Downloading|Downloaded|Compiling|Fresh|Checking|Locking)\s+',
+  '^test\s+\S+\s+\.\.\.\s+ok$',
+  '^tests/\S+::\S+\s+PASSED\s+\[\s*\d+%\]$',
+  '^(?:platform |cachedir: |rootdir: |plugins: |collecting \.\.\.)',
+]
+keep_line_regexes = [
+  '(?i)(^error|FAILED|AssertionError|panicked at|test result:|short test summary)',
+]
+collapse_repeats = true
+max_lines = 60
+
+[verify]
+min_token_reduction_pct = 70.0
+max_p95_ms = 5.0
+min_negative_retention_pct = 90.0
+must_contain = [
+  "panicked at src/retry.rs:64:9",
+  "AssertionError: assert 503 == 200",
+]

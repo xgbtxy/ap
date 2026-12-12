@@ -1,0 +1,4 @@
+On branch main
+Changes to be committed:
+  modified:   src/lib.rs
+  new file:   tests/smoke.rs

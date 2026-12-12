@@ -1,0 +1,36 @@
+[mod]
+name = "gemini-4"
+version = "0.1.0"
+kind = "pack"
+summary = "Model pack for Gemini 4: 1M context budget, strict JSON schema, scoped MCP profile, and thought-part/usageMetadata/keepalive compression."
+license = "MIT"
+tags = ["gemini-4", "pack", "json-schema", "streaming"]
+
+[pack]
+model_family = "gemini-4"
+context_budget_tokens = 1000000
+strict_json_schema = true
+mcp_profile = "scoped"
+verify_gates = ["schema", "negative-control", "p95-5ms", "raster-guard"]
+reasoning_preset = "balanced"
+
+[transform]
+drop_line_regexes = [
+  '^\{"candidates":\[\{"content":\{"parts":\[\{"thought":true',
+  '^\{"usageMetadata":\{"promptTokenCount"',
+  '^\{"serverEvent":"keepalive"',
+]
+keep_line_regexes = [
+  '(?i)(error|failed|finishReason|raster_guard|verify|functionCall)',
+]
+collapse_repeats = true
+max_lines = 40
+
+[verify]
+min_token_reduction_pct = 65.0
+max_p95_ms = 5.0
+min_negative_retention_pct = 90.0
+must_contain = [
+  "raster_guard",
+  "finishReason",
+]

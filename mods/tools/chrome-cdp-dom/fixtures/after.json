@@ -1,0 +1,43 @@
+{
+  "children": [
+    {
+      "href": "/cart",
+      "id": "nav-cart",
+      "role": "link",
+      "tag": "a",
+      "text": "Cart (2)"
+    },
+    {
+      "action": "/api/checkout",
+      "children": [
+        {
+          "id": "promo-code",
+          "name": "promo",
+          "role": "textbox",
+          "tag": "input",
+          "type": "text",
+          "value": "LAUNCH20"
+        },
+        {
+          "disabled": true,
+          "id": "submit-order",
+          "role": "button",
+          "tag": "button",
+          "text": "Pay Now"
+        },
+        {
+          "id": "form-error",
+          "role": "alert",
+          "tag": "div",
+          "text": "Billing postal code is required"
+        }
+      ],
+      "id": "checkout-form",
+      "role": "form",
+      "tag": "form"
+    }
+  ],
+  "status": "ok",
+  "title": "Checkout - Acme Store",
+  "url": "https://shop.example.test/checkout"
+}

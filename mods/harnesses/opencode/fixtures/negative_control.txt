@@ -1,0 +1,2 @@
+ERROR: build failed in cmd/server/main.go:28: undefined: NewRouter
+summary: exit status 2

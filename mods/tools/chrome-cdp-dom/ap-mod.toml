@@ -1,0 +1,51 @@
+[mod]
+name = "chrome-cdp-dom"
+version = "0.1.0"
+kind = "tool"
+summary = "Prune verbose Chrome DevTools Protocol DOM and Accessibility JSON snapshots down to actionable controls, alerts, links, and form state."
+license = "MIT"
+tags = ["browser", "cdp", "dom", "accessibility", "json"]
+
+[tool]
+category = "browser"
+mode = "filter"
+target_commands = [
+  "ap probe cdp",
+  "DOM.getDocument",
+  "Accessibility.getFullAXTree",
+]
+entrypoint = "ap probe cdp"
+mcp_tool = "ap_smoke"
+preserve_signals = [
+  "submit-order",
+  "Billing postal code is required",
+]
+
+[transform]
+json_keep_keys = [
+  "action",
+  "children",
+  "disabled",
+  "error",
+  "href",
+  "id",
+  "message",
+  "name",
+  "role",
+  "status",
+  "tag",
+  "text",
+  "title",
+  "type",
+  "url",
+  "value",
+]
+
+[verify]
+min_token_reduction_pct = 70.0
+max_p95_ms = 5.0
+min_negative_retention_pct = 90.0
+must_contain = [
+  "submit-order",
+  "Billing postal code is required",
+]

@@ -4,26 +4,26 @@
     "atlas_map_tokens_est": 483,
     "orientation_reduction_pct": 98.9,
     "raw_corpus_tokens_est": 42338,
-    "scan_latency_ms": 20.2,
+    "scan_latency_ms": 18.9,
     "scanned_files": 64,
     "scanned_target": "sdk_corpus (64 Rust modules via Tree-sitter)"
   },
-  "engine": "agent-primitives v2.94.0 (Rust, Tree-sitter, bundled SQLite FTS5)",
-  "generated_at": "2026-12-03T16:54:32Z",
+  "engine": "agent-primitives v3.0.0-rc.1 (Rust, Tree-sitter, bundled SQLite FTS5)",
+  "generated_at": "2026-12-12T06:11:45Z",
   "idle_frontmatter_tokens_per_folder": {
     "atlas": 47,
     "baton": 60,
-    "guard": 51,
+    "guard": 52,
     "probe": 54,
     "recall": 58,
     "sieve": 59,
-    "splice": 61
+    "splice": 62
   },
   "iosm_memory_benchmarks": {
     "baton_graph_handoff": {
       "claim_nodes": 15,
       "deadend_collision_detected": true,
-      "drift_and_render_latency_ms": 0.4,
+      "drift_and_render_latency_ms": 0.39,
       "evidence_nodes": 30,
       "handoff_tokens_est": 457,
       "transitive_invalidation_ok": true,
@@ -39,8 +39,8 @@
       "queries": 20
     },
     "recall_scale_10k_rules": {
-      "median_query_latency_ms": 0.39,
-      "p95_query_latency_ms": 1.82,
+      "median_query_latency_ms": 0.33,
+      "p95_query_latency_ms": 1.46,
       "top1_recall_accuracy": "20/20 (100%)",
       "vault_rules": 10000
     }
@@ -50,12 +50,12 @@
     "dead_code_pruned_pct": 62.5,
     "pruned_dead_files": 15,
     "reachable_files": 9,
-    "slice_latency_ms": 8.73,
+    "slice_latency_ms": 8.45,
     "total_code_files": 24
   },
   "recall_benchmark_200_rules": {
     "avg_injected_tokens_top2": 47.8,
-    "median_query_latency_ms": 1.86,
+    "median_query_latency_ms": 1.74,
     "monolithic_agents_md_tokens": 6880,
     "token_reduction_pct": 99.3,
     "top1_recall_accuracy": "20/20 (100%)",
@@ -63,9 +63,9 @@
   },
   "sieve_benchmarks": [
     {
-      "latency_ms": 33.93,
-      "out_bytes": 724,
-      "out_tokens_est": 181,
+      "latency_ms": 32.14,
+      "out_bytes": 740,
+      "out_tokens_est": 185,
       "raw_bytes": 172075,
       "raw_tokens_est": 43019,
       "reduction_pct": 99.6,
@@ -73,9 +73,9 @@
       "workload": "sieve: 2,500-line CI/pytest log (Coding Agent)"
     },
     {
-      "latency_ms": 18.14,
-      "out_bytes": 417,
-      "out_tokens_est": 105,
+      "latency_ms": 15.86,
+      "out_bytes": 433,
+      "out_tokens_est": 109,
       "raw_bytes": 107906,
       "raw_tokens_est": 26977,
       "reduction_pct": 99.6,
@@ -83,31 +83,31 @@
       "workload": "sieve: 400-record JSON API dump (Personal/Coding Agent)"
     },
     {
-      "fts5_search_latency_ms": 7.73,
-      "latency_ms": 15.27,
-      "out_bytes": 582,
-      "out_tokens_est": 146,
+      "fts5_search_latency_ms": 6.97,
+      "latency_ms": 12.88,
+      "out_bytes": 598,
+      "out_tokens_est": 150,
       "raw_bytes": 19100,
       "raw_tokens_est": 4775,
-      "reduction_pct": 97.0,
+      "reduction_pct": 96.9,
       "signal_preserved": true,
       "workload": "sieve: 300-record JSONL stream + bundled FTS5 search"
     },
     {
-      "latency_ms": 16.94,
-      "out_bytes": 792,
-      "out_tokens_est": 198,
+      "latency_ms": 16.4,
+      "out_bytes": 856,
+      "out_tokens_est": 214,
       "raw_bytes": 48174,
       "raw_tokens_est": 12044,
-      "reduction_pct": 98.4,
+      "reduction_pct": 98.2,
       "signal_preserved": true,
       "workload": "sieve: Noisy HTML page w/ JS+CSS + <table> (Personal Agent)"
     },
     {
-      "latency_ms": 17.34,
+      "latency_ms": 14.37,
       "mode": "compiler",
-      "out_bytes": 764,
-      "out_tokens_est": 191,
+      "out_bytes": 780,
+      "out_tokens_est": 195,
       "raw_bytes": 26583,
       "raw_tokens_est": 6646,
       "reduction_pct": 97.1,
@@ -115,7 +115,7 @@
       "workload": "sieve: ANSI-colored Cargo/rustc compiler diagnostics (Coding Agent)"
     },
     {
-      "latency_ms": 12.42,
+      "latency_ms": 11.08,
       "out_bytes": 118,
       "out_tokens_est": 30,
       "raw_bytes": 70,
@@ -126,15 +126,15 @@
     }
   ],
   "splice_surgeon_benchmark": {
-    "ast_rename_latency_ms": 8.44,
+    "ast_rename_latency_ms": 6.51,
     "ast_rename_ok": true,
-    "atomic_apply_latency_ms": 8.72,
+    "atomic_apply_latency_ms": 5.66,
     "crlf_preserved": true,
     "full_module_tokens_est": 1048,
-    "repo_ast_check_latency_ms": 5.51,
+    "repo_ast_check_latency_ms": 5.21,
     "symbol_read_reduction_pct": 95.4,
     "symbol_view_tokens_est": 48,
-    "view_latency_ms": 1.08,
+    "view_latency_ms": 0.9,
     "zero_escaping_atomic_apply_ok": true
   }
 }

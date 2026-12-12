@@ -1,25 +1,61 @@
-# `agent-primitives` Repository Operating Rules (`v2.48+` Pure-Rust Edition)
+# `agent-primitives` (`ap`) v3.0.0-rc1 — Repository Operating Contract
 
-Before proposing, adding, or modifying anything in this repository, read **[docs/HANDBOOK.md](./docs/HANDBOOK.md)** / **[docs/HANDBOOK.zh-CN.md](./docs/HANDBOOK.zh-CN.md)**, **[CONTRIBUTING.md](./CONTRIBUTING.md)** / **[CONTRIBUTING.zh-CN.md](./CONTRIBUTING.zh-CN.md)**, and **[.github/PULL_REQUEST_TEMPLATE.md](./.github/PULL_REQUEST_TEMPLATE.md)**.
+Read **[docs/PROCESS_RSI_SPEC.md](./docs/PROCESS_RSI_SPEC.md)**, **[docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)**, **[CONTRIBUTING.md](./CONTRIBUTING.md)**, and **[.github/PULL_REQUEST_TEMPLATE.md](./.github/PULL_REQUEST_TEMPLATE.md)** before proposing or modifying code or Mods.
 
-## Core Philosophy (4-Source Recursive Self-Improvement)
-1. **Observe Real Coding-Agent Runs & Survey Mature OSS First**: Ground every upgrade in (a) external community pain points & proven open-source mechanisms (`Aider`, `RTK`, `SWE-agent`, `ripgrep`, `ast-grep`, `oh-my-pi`, Tree-sitter, SQLite FTS5, Chromium CDP) and (b) actual process friction across agent execution logs (`ap audit --maintainer` zero-PII numeric brief across `OpenCode`, `Codex`, `Pi`, `Claude Code`, `Antigravity`, `Qwen Code`, `Gemini CLI`, `Grok`) — strictly anonymized mechanics only, zero private data or misuse.
-2. **Synthesize Lean Pure-Rust Primitives (Never Reinvent Slop)**: Distill battle-tested mechanisms into zero-dependency Pure Rust rather than bloated wrappers or verbose prompt walls.
-3. **Empirical Verification & Reviewer-First PR Delivery**: Validate every improvement with synthetic tests AND realistic Before-vs-After practical measurements, keeping English (`*.md`) & Simplified Chinese (`*.zh-CN.md`) aligned, and documenting exact `file :: symbol (lines)` change maps in PRs matching **[.github/PULL_REQUEST_TEMPLATE.md](./.github/PULL_REQUEST_TEMPLATE.md)**.
+---
 
-## Six Non-Negotiable Engineering Invariants
-1. **Zero AI Slop**: Zero pure-prompt checklists, zero `Regex::new` inside hot loops (`OnceLock` DFAs), zero swallowed errors, `0` `clippy -D warnings`.
-2. **Crate-Level Physical Isolation + Single Binary (`ap`)**: All 7 crates (`crates/ap-*`) maintain **zero sibling `ap-*` dependencies** (`test_crate_physical_isolation_and_frontmatter_budget`), linking into one native binary `ap` (`ap.exe`) exposing both Unix CLI and `ap mcp` stdio JSON-RPC.
-3. **Zero External Runtime Prerequisite**: Prebuilt binaries across Linux (`musl` + `arm64`), macOS (`arm64` + `x64`), and Windows (`x64` MSVC) via 1-line `install.sh` / `install.ps1` / `cargo install`.
-4. **Hard Context & Latency Budgets**: `SKILL.md` frontmatter **`< 65 tokens`** per folder (`390 tokens` total); core AST/SQLite/Hook latency **`< 20 ms`**.
-5. **Tools Enforce Rules, Not Prose**: Recurring mistakes become deterministic `.agents/guard.json` rules, `atlas product` contract checks, or `probe smoke` steps.
-6. **Empirical Truth & 1:1 Bilingual Parity**: Validate with live controlled A/B runs (beginner, legacy, and empty-dir random projects) and keep English (`*.md`) & Simplified Chinese (`*.zh-CN.md`) synchronized.
+## 1. Front-Door CLI Surface (6+2)
 
-## Required Verification Before Every Commit
+`src/main.rs` exposes **6 everyday commands + 2 Process-RSI meta commands** on the front door (`ap --help`), while keeping all specialist primitives accessible directly:
+
+- **Front-Door (6+2)**:
+  - `ap init` (alias `install`): auto-wire 15+ coding agents, hooks, SDK snippets & MCP profiles
+  - `ap relay`: 0-token cross-agent handoff capsule (`pack`, `show`, `resume --to <antigravity|codex|pi|claude|opencode|clipboard>`)
+  - `ap gain` (alias `stats`): unified cross-agent ROI scorecard (tokens, USD, KV cache, heals)
+  - `ap atlas` (alias `orient`): sub-50ms Tree-sitter structural map, surface, impact & tracer
+  - `ap undo`: restore files from agent edit snapshots (works inside or outside Git)
+  - `ap exec`: UTF-8 lock, Bash/PowerShell auto-heal, port unlock & log compression
+  - `ap mine`: local zero-telemetry Process-RSI friction miner (Top-N wasted-token targets + Mod briefs)
+  - `ap mod`: declarative 3-layer Mod manager (`list`, `verify`, `init`, `install`, `check`)
+- **Built-in Specialist & Hidden Commands**: `doctor`, `read`, `ls`, `diff`, `query`, `search`, `scan`, `status`, `uninstall`, `usage`, `mcp`, `bench`, `sieve`, `baton`, `recall`, `guard`, `probe` (`win`, `cdp`, `http`, `ws`, `tls`, `tcp`, `listen`, `ports`, `ps`, `ui`, `smoke`, `fuzz`, `mutate`), `pi`, `profile`, `audit`, `digest`, `dashboard`.
+
+---
+
+## 2. Three-Layer Declarative Extension Slots (`mods/`)
+
+Never hardcode harness-specific, tool-specific, or model-specific logic inside the universal core when a declarative Mod suffices:
+
+| Slot | Path | Purpose | Required Manifest Section |
+| :--- | :--- | :--- | :--- |
+| **Layer 2 · Harness** | `mods/harnesses/<name>/` | External hooks, extensions, MCP wires & `.ap/RELAY.md` bridges that survive CLI updates (`codex`, `antigravity`, `pi`, `claude-code`, `opencode`) | `[mod]` (`kind = "harness"`) + `[harness]` |
+| **Layer 3 · Tool** | `mods/tools/<name>/` | CLI/browser/database/office/build noise filters, sieves, wrappers, bridges & MCP adapters | `[mod]` (`kind = "tool"`) + `[tool]` |
+| **Layer 3 · Pack** | `mods/packs/<name>/` | Model-family context budgets, strict JSON Schema & reasoning/MCP presets (`gpt-6-3`, `gemini-4`, `deepseek`) | `[mod]` (`kind = "pack"`) + `[pack]` |
+
+---
+
+## 3. Non-Negotiable Engineering Invariants
+
+1. **MSRV `1.80` Compatibility**: `Cargo.toml` pins `rust-version = "1.80"`. Never use Rust `1.82+` APIs such as `Option::is_none_or` (use `.map_or(true, ...)` or `.is_some_and(...)` instead).
+2. **Zero Crate Coupling**: All `crates/ap-*` crates (`ap-atlas`, `ap-baton`, `ap-guard`, `ap-probe`, `ap-recall`, `ap-sieve`, `ap-splice`, plus standalone `ap-winjob` and `ap-hook`) MUST maintain **0 sibling `ap-*` dependencies** (enforced by `test_crate_physical_isolation_and_frontmatter_budget`).
+3. **Hard Context & Latency Budgets**:
+   - `skills/<name>/SKILL.md` YAML frontmatter strictly `< 85` tokens per folder (target `< 65`).
+   - `ap-mod` deterministic transforms MUST run at `< 5.0 ms` 40-iteration p95; `filter`/`sieve` tool mods MUST achieve `>= 60.0%` token reduction without stripping negative-control signals (`>= 80.0%` default retention).
+4. **Zero AI Slop & Hot-Loop Regex Discipline**: Never compile `Regex::new` inside hot loops (compile once in `OnceLock` or `CompiledTransform::compile`). Zero swallowed errors, zero `clippy -D warnings`.
+5. **Privacy & Symlink Safety**: Zero local host paths (`C:\Users\...`, `/home/...`, `D:\...`), emails, IPv4 addresses, or API tokens anywhere in code, fixtures, or docs. Never leave temporary `.ap/` directories inside the repository after tests.
+6. **1:1 Bilingual Parity**: Keep English (`*.md`) and Simplified Chinese (`*.zh-CN.md`) specifications and user docs synchronized whenever CLI flags, schemas, or contracts change.
+
+---
+
+## 4. Mandatory Verification Gates Before Every Commit / PR
+
+Run every gate below from the repository root and confirm `0` errors and `0` warnings:
+
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo run --release --bin ap -- doctor
-cargo run --release --bin ap -- bench --out bench/results.json
+cargo test --workspace -- --test-threads=2
+cargo run --bin ap -- mod verify --all --json
+cargo run --bin ap -- mod check --json
 ```
+
+If touching `mods/**` or `src/mod_cmd.rs`, `.github/workflows/verify-mod-pr.yml` automatically runs these exact gates and posts the PR scorecard (`<!-- ap-mod-verify-scorecard -->`).

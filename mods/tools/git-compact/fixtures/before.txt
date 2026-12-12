@@ -1,0 +1,46 @@
+## feat/oauth-refresh...origin/feat/oauth-refresh [ahead 1]
+ M src/oauth.rs
+UU src/token_cache.rs
+?? target/debug/deps/liboauth-01a9f2.rmeta
+?? target/debug/deps/liboauth-02b8e3.rmeta
+?? target/debug/deps/liboauth-03c7d4.rmeta
+?? target/debug/deps/liboauth-04d6c5.rmeta
+?? target/debug/deps/liboauth-05e5b6.rmeta
+?? target/debug/deps/liboauth-06f4a7.rmeta
+?? node_modules/.cache/vite/deps_temp_01/chunk-ABCD01.js
+?? node_modules/.cache/vite/deps_temp_01/chunk-ABCD02.js
+?? node_modules/.cache/vite/deps_temp_01/chunk-ABCD03.js
+?? node_modules/.cache/vite/deps_temp_01/chunk-ABCD04.js
+?? node_modules/.cache/vite/deps_temp_01/chunk-ABCD05.js
+?? node_modules/.cache/vite/deps_temp_01/chunk-ABCD06.js
+?? .next/cache/webpack/client-development/0.pack.gz
+?? .next/cache/webpack/client-development/1.pack.gz
+?? .next/cache/webpack/client-development/2.pack.gz
+diff --git a/package-lock.json b/package-lock.json
+index 81f4a21..93b7e04 100644
++      "version": "4.19.2",
++      "resolved": "https://registry.example.test/pkg/-/pkg-core-4.19.2.tgz",
++      "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
++      "version": "4.19.3",
++      "resolved": "https://registry.example.test/pkg/-/pkg-util-4.19.3.tgz",
++      "integrity": "sha512-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB==",
++      "version": "5.0.1",
++      "resolved": "https://registry.example.test/pkg/-/pkg-http-5.0.1.tgz",
++      "integrity": "sha512-CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC==",
++      "version": "5.0.2",
++      "resolved": "https://registry.example.test/pkg/-/pkg-jose-5.0.2.tgz",
++      "integrity": "sha512-DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD==",
++      "version": "5.0.3",
++      "resolved": "https://registry.example.test/pkg/-/pkg-oid-5.0.3.tgz",
++      "integrity": "sha512-EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE==",
+diff --git a/src/token_cache.rs b/src/token_cache.rs
+index 1122334..5566778 100644
+--- a/src/token_cache.rs
++++ b/src/token_cache.rs
+@@ -41,5 +41,9 @@ pub fn ttl_seconds(skew_ms: u64) -> u64 {
+<<<<<<< HEAD
+    300_u64.saturating_sub(skew_ms / 1000)
+=======
+    600_u64.saturating_sub(skew_ms / 1000)
+>>>>>>> origin/main
+}

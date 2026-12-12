@@ -1,0 +1,22 @@
+{"sessionInit":{"model":"gemini-4","reasoningPreset":"balanced","mcpProfile":"scoped"}}
+{"serverEvent":"keepalive","seq":1,"elapsedMs":150}
+{"candidates":[{"content":{"parts":[{"thought":true,"text":"Inspecting repository layout and checking Cargo.toml workspace members..."}]}}]}
+{"usageMetadata":{"promptTokenCount":12400,"candidatesTokenCount":48,"thoughtsTokenCount":128}}
+{"candidates":[{"content":{"parts":[{"thought":true,"text":"Evaluating tree-sitter symbol boundaries in src/mod_cmd.rs..."}]}}]}
+{"usageMetadata":{"promptTokenCount":12400,"candidatesTokenCount":96,"thoughtsTokenCount":256}}
+{"serverEvent":"keepalive","seq":2,"elapsedMs":300}
+{"candidates":[{"content":{"parts":[{"thought":true,"text":"Checking raster context threshold and image read budget..."}]}}]}
+{"usageMetadata":{"promptTokenCount":12400,"candidatesTokenCount":144,"thoughtsTokenCount":384}}
+{"candidates":[{"content":{"parts":[{"thought":true,"text":"Preparing structured tool invocation payload for ap_atlas..."}]}}]}
+{"usageMetadata":{"promptTokenCount":12400,"candidatesTokenCount":192,"thoughtsTokenCount":512}}
+{"serverEvent":"keepalive","seq":3,"elapsedMs":450}
+{"candidates":[{"content":{"parts":[{"thought":true,"text":"Streaming incremental candidate tokens for workspace summary..."}]}}]}
+{"usageMetadata":{"promptTokenCount":12400,"candidatesTokenCount":240,"thoughtsTokenCount":640}}
+{"serverEvent":"keepalive","seq":4,"elapsedMs":600}
+{"candidates":[{"content":{"parts":[{"thought":true,"text":"Waiting on background compilation check before emitting result..."}]}}]}
+{"usageMetadata":{"promptTokenCount":12400,"candidatesTokenCount":288,"thoughtsTokenCount":768}}
+{"serverEvent":"keepalive","seq":5,"elapsedMs":750}
+{"guardNotice":{"rule":"raster_guard","status":"armed","maxContextTokens":150000}}
+{"candidates":[{"content":{"parts":[{"functionCall":{"name":"ap_atlas","args":{"mode":"map","path":"src/mod_cmd.rs"}}}]}}]}
+{"toolError":{"tool":"read_file","detail":"raster_guard blocked binary image read above 150K context threshold"}}
+{"candidates":[{"finishReason":"STOP","verify":"cargo test --workspace"}]}

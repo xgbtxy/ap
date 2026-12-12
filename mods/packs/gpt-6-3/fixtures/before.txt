@@ -1,0 +1,18 @@
+{"type":"response.created","model":"gpt-6.3","reasoning_preset":"high-effort","mcp_profile":"core"}
+{"type":"stream.heartbeat","seq":1,"elapsed_ms":100,"buffer_bytes":4096}
+{"type":"response.reasoning_summary.delta","item_id":"rs_01","delta":"Checking workspace manifest and Cargo.toml dependencies..."}
+{"type":"response.reasoning_summary.delta","item_id":"rs_01","delta":"Scanning src/mod_cmd.rs for PackSection schema validation..."}
+{"type":"response.reasoning_summary.delta","item_id":"rs_01","delta":"Checking strict_json_schema constraints on tool arguments..."}
+{"type":"stream.heartbeat","seq":2,"elapsed_ms":200,"buffer_bytes":8192}
+{"type":"response.output_text.delta","item_id":"msg_01","delta":"{"}
+{"type":"response.output_text.delta","item_id":"msg_01","delta":"\"status\":\"running\","}
+{"type":"response.output_text.delta","item_id":"msg_01","delta":"\"step\":\"validate\","}
+{"type":"response.output_text.delta","item_id":"msg_01","delta":"\"details\":\"checking 13 mod manifests\""}
+{"type":"response.output_text.delta","item_id":"msg_01","delta":"}"}
+{"type":"stream.heartbeat","seq":3,"elapsed_ms":300,"buffer_bytes":12288}
+{"type":"response.output_text.delta","item_id":"msg_01","delta":"Applying AST-safe edit via ap splice on target symbol..."}
+{"type":"response.output_text.delta","item_id":"msg_01","delta":"Running cargo clippy and unit test suite..."}
+{"type":"stream.heartbeat","seq":4,"elapsed_ms":400,"buffer_bytes":16384}
+{"type":"guard.notice","rule":"empty_cwd_guard","status":"armed","strict_json_schema":true}
+{"type":"tool.error","tool":"ap_splice","detail":"schema_violation: missing required field 'target_symbol'"}
+{"type":"response.completed","status":"needs_verify","verify_cmd":"cargo test --workspace"}

@@ -1,0 +1,25 @@
+[pi:boot] relay loaded from .ap/RELAY.md (strict_json_schema=true, tools=6)
+[pi:schema-trace] pinned tool=ap_read sha256=41a8bc01 bytes=412
+[pi:schema-trace] pinned tool=ap_search sha256=52b9cd02 bytes=398
+[pi:schema-trace] pinned tool=ap_edit sha256=63caef03 bytes=446
+[pi:schema-trace] pinned tool=ap_exec sha256=74dbf004 bytes=380
+[pi:schema-trace] pinned tool=ap_atlas sha256=85ec0105 bytes=402
+[pi:schema-trace] pinned tool=ap_smoke sha256=96fd1206 bytes=390
+[pi:exec] command spill guard staged 9.4KB powershell payload; stdin closed cleanly
+[winjob:poll] job_handle=0x0140 active_procs=4 cpu_ms=110
+[winjob:poll] job_handle=0x0140 active_procs=4 cpu_ms=240
+[winjob:poll] job_handle=0x0140 active_procs=3 cpu_ms=390
+[winjob:poll] job_handle=0x0140 active_procs=3 cpu_ms=520
+[pi:stream-chunk] seq=01 bytes=4096 text="building module chunk 01/12..."
+[pi:stream-chunk] seq=02 bytes=4096 text="building module chunk 02/12..."
+[pi:stream-chunk] seq=03 bytes=4096 text="building module chunk 03/12..."
+[pi:stream-chunk] seq=04 bytes=4096 text="building module chunk 04/12..."
+[pi:stream-chunk] seq=05 bytes=4096 text="building module chunk 05/12..."
+[pi:stream-chunk] seq=06 bytes=4096 text="building module chunk 06/12..."
+[pi:stream-chunk] seq=07 bytes=4096 text="building module chunk 07/12..."
+[pi:stream-chunk] seq=08 bytes=4096 text="building module chunk 08/12..."
+[winjob:poll] job_handle=0x0140 active_procs=2 cpu_ms=680
+[winjob:poll] job_handle=0x0140 active_procs=2 cpu_ms=810
+WARN: reaped detached child tree (2 orphan node workers terminated after test exit)
+ERROR: test/runner.test.ts:57 expected exitCode 0, received 1
+summary: 0 orphan locks, 1 failing test isolated

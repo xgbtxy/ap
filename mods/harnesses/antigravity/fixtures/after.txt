@@ -1,0 +1,4 @@
+[session:boot] loaded .ap/RELAY.md capsule (branch=feat/mod-engine, 1142 chars)
+[hook:PreToolUse] guard blocked oversized raster read (>150K context budget) -> delegate to subagent or ap probe
+ERROR: PostToolUse test command exited with status 101 (src/parser.rs:88 assertion failed)
+summary: 1 high-context derailment prevented, 1 actionable test failure isolated

@@ -1,0 +1,4 @@
+{"type":"session.init","model":"gpt-6.3","preset":"review","relay":".ap/RELAY.md"}
+{"type":"guard.notice","rule":"empty_cwd_guard","status":"armed","workspace_manifest":"Cargo.toml"}
+{"type":"tool.error","tool":"apply_patch","detail":"apply_patch failed on src/engine.rs: CRLF/BOM mismatch healed via ap splice"}
+{"type":"turn.completed","status":"needs_verify","verify_cmd":"cargo test --workspace"}

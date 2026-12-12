@@ -1,0 +1,14 @@
+## feat/oauth-refresh...origin/feat/oauth-refresh [ahead 1]
+ M src/oauth.rs
+UU src/token_cache.rs
+diff --git a/package-lock.json b/package-lock.json
+diff --git a/src/token_cache.rs b/src/token_cache.rs
+--- a/src/token_cache.rs
++++ b/src/token_cache.rs
+@@ -41,5 +41,9 @@ pub fn ttl_seconds(skew_ms: u64) -> u64 {
+<<<<<<< HEAD
+    300_u64.saturating_sub(skew_ms / 1000)
+=======
+    600_u64.saturating_sub(skew_ms / 1000)
+>>>>>>> origin/main
+}

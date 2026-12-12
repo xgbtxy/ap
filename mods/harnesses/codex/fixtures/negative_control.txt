@@ -1,0 +1,3 @@
+{"type":"session.init","model":"gpt-6.3","preset":"math_algo"}
+{"type":"tool.error","tool":"exec","detail":"cargo check failed: missing lifetime specifier in src/graph.rs:44"}
+{"type":"turn.completed","status":"failed","exit_code":101}

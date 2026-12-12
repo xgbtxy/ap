@@ -1,0 +1,36 @@
+[mod]
+name = "deepseek"
+version = "0.1.0"
+kind = "pack"
+summary = "Model pack for DeepSeek: 128k context budget, strict JSON schema, deferred MCP profile, and SSE reasoning_content/keep-alive compression."
+license = "MIT"
+tags = ["deepseek", "pack", "json-schema", "streaming"]
+
+[pack]
+model_family = "deepseek"
+context_budget_tokens = 128000
+strict_json_schema = true
+mcp_profile = "deferred"
+verify_gates = ["schema", "negative-control", "p95-5ms", "json-repair"]
+reasoning_preset = "reasoning"
+
+[transform]
+drop_line_regexes = [
+  '^\{"choices":\[\{"delta":\{"reasoning_content":',
+  '^: keep-alive',
+  '^\{"id":"chatcmpl-.*","object":"chat\.completion\.chunk","choices":\[\{"delta":\{\},"finish_reason":null',
+]
+keep_line_regexes = [
+  '(?i)(error|failed|tool_calls|json_repair|verify|finish_reason":"stop")',
+]
+collapse_repeats = true
+max_lines = 40
+
+[verify]
+min_token_reduction_pct = 65.0
+max_p95_ms = 5.0
+min_negative_retention_pct = 90.0
+must_contain = [
+  "json_repair",
+  "tool_calls",
+]

@@ -1,0 +1,4 @@
+[claude:session] relay synchronized from .ap/RELAY.md
+[guard] ap undo snapshot recorded for app/router.py before multi-hunk edit
+ERROR: ruff check failed on app/router.py:73 (F821 Undefined name 'RequestContext')
+summary: 1 lint failure isolated, undo snapshot ready

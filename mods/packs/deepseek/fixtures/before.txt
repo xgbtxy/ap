@@ -1,0 +1,21 @@
+{"type":"session.init","model":"deepseek-reasoner","reasoning_preset":"reasoning","mcp_profile":"deferred"}
+: keep-alive
+{"choices":[{"delta":{"reasoning_content":"First, let us inspect the function signature in src/mod_cmd.rs..."}}]}
+{"choices":[{"delta":{"reasoning_content":"Next, ensure that strict_json_schema is enabled for structured actions..."}}]}
+{"id":"chatcmpl-01","object":"chat.completion.chunk","choices":[{"delta":{},"finish_reason":null}]}
+: keep-alive
+{"choices":[{"delta":{"reasoning_content":"Checking regex patterns in drop_line_regexes and keep_line_regexes..."}}]}
+{"choices":[{"delta":{"reasoning_content":"Inspecting negative_control.txt token retention threshold >= 90%..."}}]}
+{"id":"chatcmpl-02","object":"chat.completion.chunk","choices":[{"delta":{},"finish_reason":null}]}
+: keep-alive
+{"choices":[{"delta":{"reasoning_content":"Preparing compact JSON payload arguments without trailing commas..."}}]}
+{"choices":[{"delta":{"reasoning_content":"Running local check gate before emitting final summary..."}}]}
+{"id":"chatcmpl-03","object":"chat.completion.chunk","choices":[{"delta":{},"finish_reason":null}]}
+: keep-alive
+{"choices":[{"delta":{"reasoning_content":"Evaluating AST boundary spans across workspace crates..."}}]}
+{"choices":[{"delta":{"reasoning_content":"Confirming zero private paths or secrets in generated fixtures..."}}]}
+{"id":"chatcmpl-04","object":"chat.completion.chunk","choices":[{"delta":{},"finish_reason":null}]}
+{"type":"guard.notice","rule":"json_repair","status":"repaired_trailing_comma","strict_json_schema":true}
+{"choices":[{"delta":{"tool_calls":[{"id":"call_01","type":"function","function":{"name":"ap_verify","arguments":"{\"all\":true}"}}]},"finish_reason":null}]}
+{"type":"tool.error","tool":"ap_splice","detail":"json_repair failed: unclosed string literal in tool_calls payload"}
+{"choices":[{"delta":{},"finish_reason":"stop","verify":"cargo test --workspace"}]}

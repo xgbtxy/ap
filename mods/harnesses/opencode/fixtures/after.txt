@@ -1,0 +1,4 @@
+[opencode:boot] loaded .ap/RELAY.md capsule (branch=fix/store-tx, 980 chars)
+[atlas] atlas mapped 38 files in 19.2ms (saved ~29,400 blind-read tokens)
+ERROR: go test ./internal/store failed at tx_test.go:92 (deadlock on rollback)
+summary: 1 package failed, relay updated

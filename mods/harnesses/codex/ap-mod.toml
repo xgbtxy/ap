@@ -1,0 +1,53 @@
+[mod]
+name = "codex"
+version = "0.1.0"
+kind = "harness"
+summary = "openai/codex-informed hooks.json wire, empty-cwd scan timeout guard, workload reasoning presets, gpt-6.3 detection, and .ap/RELAY.md bridge."
+license = "MIT"
+tags = ["codex", "gpt-6.3", "hooks", "relay"]
+
+[harness]
+target = "codex"
+upstream_compat = "openai/codex >=0.1.0"
+cli_bin = "codex"
+config_paths = [
+  ".codex/hooks.json",
+  ".codex/AGENTS.md",
+  ".agents/skills",
+]
+hook_wire = ".codex/hooks.json"
+mcp_wire = "ap mcp --profile core"
+relay_wire = ".ap/RELAY.md"
+hook_events = [
+  "SessionStart",
+  "PreToolUse",
+  "PostToolUse",
+]
+capabilities = [
+  "empty-cwd-scan-timeout-guard",
+  "workload-reasoning-presets",
+  "day0-gpt-6.3-model-probe",
+  "patch-bom-crlf-heal",
+  "relay-capsule-bridge",
+]
+
+[transform]
+drop_line_regexes = [
+  '^\{"type":"turn\.heartbeat"',
+  '^\{"type":"delta\.stdout_chunk"',
+  '^\{"type":"fs\.walk_progress"',
+]
+keep_line_regexes = [
+  '(?i)(error|failed|guard|preset|relay|turn\.completed)',
+]
+collapse_repeats = true
+max_lines = 40
+
+[verify]
+min_token_reduction_pct = 65.0
+max_p95_ms = 5.0
+min_negative_retention_pct = 90.0
+must_contain = [
+  "empty_cwd_guard",
+  "apply_patch failed",
+]

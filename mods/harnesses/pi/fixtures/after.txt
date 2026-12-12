@@ -1,0 +1,5 @@
+[pi:boot] relay loaded from .ap/RELAY.md (strict_json_schema=true, tools=6)
+[pi:exec] command spill guard staged 9.4KB powershell payload; stdin closed cleanly
+WARN: reaped detached child tree (2 orphan node workers terminated after test exit)
+ERROR: test/runner.test.ts:57 expected exitCode 0, received 1
+summary: 0 orphan locks, 1 failing test isolated

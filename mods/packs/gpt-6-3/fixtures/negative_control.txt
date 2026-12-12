@@ -1,0 +1,3 @@
+{"type":"response.created","model":"gpt-6.3","reasoning_preset":"high-effort"}
+{"type":"tool.error","tool":"exec","detail":"schema_violation: invalid JSON payload for strict_json_schema"}
+{"type":"response.completed","status":"failed","exit_code":1}

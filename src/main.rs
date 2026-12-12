@@ -14,11 +14,14 @@ pub mod install;
 pub mod ipc_graph;
 pub mod ls;
 pub mod mcp;
+pub mod mine;
+pub mod mod_cmd;
 pub mod pi_patch;
 pub mod profile;
 pub mod query;
 pub mod read;
 pub mod related;
+pub mod relay;
 pub mod search;
 pub mod semantic_diff;
 pub mod stats;
@@ -32,7 +35,7 @@ use clap::{Parser, Subcommand};
 #[command(
     name = "ap",
     version,
-    about = "Elevate AI coding efficiency on Windows & macOS by solving where LLM <thinking> gets derailed — instant repo clarity, BOM/AST-safe edits, crash-free shell exec & headless browser verification"
+    about = "The open Process-RSI kernel for coding agents — 100% local speedups, 1-second cross-agent handoff, AST editing, global undo, Windows shell shield & declarative Mods"
 )]
 struct TopCli {
     #[command(subcommand)]
@@ -70,8 +73,13 @@ enum TopCmd {
         #[arg(long)]
         out: Option<String>,
     },
-    /// View prevented thinking derailments, browser verifications & efficiency gains
-    #[command(visible_alias = "gain")]
+    /// 0-token cross-agent handoff capsule (`pack`, `resume --to <harness>`, `show`)
+    Relay {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Unified cross-agent ROI scorecard (tokens saved, cache hit %, est. USD saved & heals)
+    #[command(name = "gain", visible_alias = "stats")]
     Stats {
         #[arg(long)]
         json: bool,
@@ -82,7 +90,35 @@ enum TopCmd {
         #[arg(long)]
         home: Option<String>,
     },
+    /// Sub-50ms Tree-sitter structural map, security surface, diff impact & call-chain tracer
+    #[command(alias = "orient")]
+    Atlas {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Restore files from the most recent agent edit snapshot (works even outside Git!)
+    Undo {
+        #[arg(long)]
+        list: bool,
+    },
+    /// Run commands with UTF-8 lock, Bash-in-PowerShell auto-heal, port unlock & log compression
+    Exec {
+        #[arg(short = 'c', long = "cmd")]
+        cmd: Option<String>,
+    },
+    /// Local zero-telemetry Process-RSI friction miner (Top-5 wasted-token tools & Mod briefs)
+    Mine {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Declarative 3-layer Mod manager (`list`, `verify`, `init`, `install`, `check`)
+    #[command(name = "mod")]
+    Mod {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Check Windows/macOS shell, UTF-8, headless browser CDP & agent wiring health (optional <1s `--bench`)
+    #[command(hide = true)]
     Doctor {
         #[arg(long)]
         json: bool,
@@ -90,39 +126,29 @@ enum TopCmd {
         bench: bool,
     },
     /// Read any file (.docx, .xlsx, .pptx, .pdf, .csv, GBK/UTF-16) or URL without context overflow
+    #[command(hide = true)]
     Read { target: Option<String> },
     /// Fast, token-efficient directory listing with depth, sorting, filters & Windows/Git-Bash path support
+    #[command(hide = true)]
     Ls { path: Option<String> },
     /// Run exact SQL joins & aggregations across .xlsx, GBK/UTF-8 .csv/.tsv & .json files
+    #[command(hide = true)]
     Query {
         #[arg(short = 'f', long = "file")]
         files: Vec<String>,
         sql: Option<String>,
     },
     /// Universal .gitignore-aware regex search with enclosing AST symbol spans + .docx/.xlsx/GBK
+    #[command(hide = true)]
     Search { pattern: Option<String> },
-    /// Sub-50ms Tree-sitter structural map, security surface, diff impact & call-chain tracer
-    #[command(alias = "orient")]
-    Atlas {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
     /// Deterministic static security & PQC CBOM scanner (28 zero-FP CWE/MCP/Agent-Exploit/Agent-Poison rules + CycloneDX 1.6 + SARIF 2.1.0 + `--compliance-report` + `--cra-pack` + `--rulepack`)
+    #[command(hide = true)]
     Scan {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Run commands with UTF-8 lock, Bash-in-PowerShell auto-heal, port unlock & log compression
-    Exec {
-        #[arg(short = 'c', long = "cmd")]
-        cmd: Option<String>,
-    },
-    /// Restore files from the most recent agent edit snapshot (works even outside Git!)
-    Undo {
-        #[arg(long)]
-        list: bool,
-    },
     /// Show current repository and global multi-agent installation status
+    #[command(hide = true)]
     Status {
         #[arg(long)]
         dir: Option<String>,
@@ -130,6 +156,7 @@ enum TopCmd {
         home: Option<String>,
     },
     /// Cleanly remove installed skills, hooks, MCP configs, and rule blocks
+    #[command(hide = true)]
     Uninstall {
         #[arg(long)]
         here: bool,
@@ -139,6 +166,7 @@ enum TopCmd {
         home: Option<String>,
     },
     /// Local zero-telemetry token, prompt-cache hit-rate & estimated cost report across coding agents
+    #[command(hide = true)]
     Usage {
         #[arg(long, default_value = "")]
         home: String,
@@ -156,6 +184,7 @@ enum TopCmd {
         json: bool,
     },
     /// Start native Model Context Protocol (MCP) stdio JSON-RPC server
+    #[command(hide = true)]
     Mcp {
         /// Exposed tool profile: full (all tools, default), core (everyday tools), scoped (aliases: slim/subagent; 6 everyday tools, sorted for prompt-cache pinning), audit (alias: security; 6 security-audit tools), or deferred (aliases: minimal/lazy; 2 meta-tools)
         #[arg(long, default_value = "")]
@@ -171,6 +200,7 @@ enum TopCmd {
         json: bool,
     },
     /// Run deterministic micro-benchmark suite (with honest negative controls)
+    #[command(hide = true)]
     Bench {
         #[arg(long, default_value = "bench/results.json")]
         out: String,
@@ -325,6 +355,9 @@ fn dispatch_primitive(name: &str, tail_args: &[String]) -> Option<i32> {
         "exec" => return Some(exec::run_cli(&sub_argv)),
         "undo" => return Some(undo::run_cli(&sub_argv)),
         "stats" | "gain" => return Some(stats::run_cli(&sub_argv)),
+        "relay" => Some(relay::run_cli(&sub_argv)),
+        "mine" => Some(mine::run_cli(&sub_argv)),
+        "mod" => Some(mod_cmd::run_cli(&sub_argv)),
         "pi" => return Some(pi_patch::run_cli(&sub_argv)),
         "profile" => return Some(profile::run_cli(&sub_argv)),
         "sieve" => Some(ap_sieve::run_cli(&sub_argv)),
@@ -480,7 +513,7 @@ fn main() {
             let _ = e.print();
             if is_help {
                 println!(
-                    "\nInternal Engine Modules (automatically invoked by agents via MCP & hooks):\n  atlas / splice / probe / sieve / guard / recall / baton / audit"
+                    "\nSecondary & Enterprise Commands (100% compatible — run `ap <cmd> --help`):\n  scan, query, read, ls, search, probe, doctor, usage, mcp, bench, status, uninstall, stats\nInternal Engine Modules (also exposed via MCP & hooks):\n  splice, sieve, guard, recall, baton, batch, digest, ui, diff"
                 );
             }
             std::process::exit(code);
@@ -513,6 +546,24 @@ fn main() {
             &model_profile,
             out.as_deref(),
         ),
+        TopCmd::Relay { args: sub } => {
+            let mut sub_argv = Vec::with_capacity(sub.len() + 1);
+            sub_argv.push("relay".to_string());
+            sub_argv.extend(sub);
+            relay::run_cli(&sub_argv)
+        }
+        TopCmd::Mine { args: sub } => {
+            let mut sub_argv = Vec::with_capacity(sub.len() + 1);
+            sub_argv.push("mine".to_string());
+            sub_argv.extend(sub);
+            mine::run_cli(&sub_argv)
+        }
+        TopCmd::Mod { args: sub } => {
+            let mut sub_argv = Vec::with_capacity(sub.len() + 1);
+            sub_argv.push("mod".to_string());
+            sub_argv.extend(sub);
+            mod_cmd::run_cli(&sub_argv)
+        }
         TopCmd::Stats { .. } => stats::run_cli(&args[1..]),
         TopCmd::Doctor { json, bench } => install::cmd_doctor_ex(json, bench),
         TopCmd::Read { .. } => read::run_cli(&args[1..]),
@@ -1352,6 +1403,90 @@ mod tests {
                     tmp_s.clone(),
                     "--home".to_string(),
                     tmp_s,
+                ],
+            ),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn top_cli_and_dispatch_cover_v3_kernel_primitives() {
+        assert!(matches!(
+            TopCli::try_parse_from(["ap", "relay", "show", "--json"])
+                .expect("ap relay parses")
+                .cmd,
+            TopCmd::Relay { .. }
+        ));
+        assert!(matches!(
+            TopCli::try_parse_from(["ap", "gain", "--json"])
+                .expect("ap gain parses")
+                .cmd,
+            TopCmd::Stats { json: true, .. }
+        ));
+        assert!(matches!(
+            TopCli::try_parse_from(["ap", "mine", "--json"])
+                .expect("ap mine parses")
+                .cmd,
+            TopCmd::Mine { .. }
+        ));
+        assert!(matches!(
+            TopCli::try_parse_from(["ap", "mod", "list", "--json"])
+                .expect("ap mod parses")
+                .cmd,
+            TopCmd::Mod { .. }
+        ));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp_s = tmp.path().to_string_lossy().to_string();
+
+        assert_eq!(
+            dispatch_primitive(
+                "relay",
+                &[
+                    "pack".to_string(),
+                    "--dir".to_string(),
+                    tmp_s.clone(),
+                    "--json".to_string(),
+                ],
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            dispatch_primitive(
+                "gain",
+                &["--json".to_string(), "--home".to_string(), tmp_s.clone()]
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            dispatch_primitive(
+                "mine",
+                &["--home".to_string(), tmp_s.clone(), "--json".to_string(),],
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            dispatch_primitive(
+                "mod",
+                &[
+                    "init".to_string(),
+                    "pack".to_string(),
+                    "demo-pack".to_string(),
+                    "--dir".to_string(),
+                    tmp_s.clone(),
+                    "--json".to_string(),
+                ],
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            dispatch_primitive(
+                "mod",
+                &[
+                    "check".to_string(),
+                    "--dir".to_string(),
+                    tmp_s,
+                    "--json".to_string(),
                 ],
             ),
             Some(0)

@@ -1,4 +1,4 @@
-use crate::audit::default_home_dir;
+use crate::audit::{audit_home_ex, default_home_dir};
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -368,7 +368,143 @@ pub fn compute_savings_summary(
     compute_savings_summary_from_events(&events, since_hours)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CrossHarnessGain {
+    pub harnesses_detected: Vec<String>,
+    pub prompt_cache_hit_pct: f64,
+    pub cache_savings_usd: f64,
+    pub total_tokens: u64,
+    pub turns_with_usage: u64,
+    pub kv_cache_cold_drops: u64,
+    pub prevented_derailments: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct GainSummaryJson {
+    #[serde(flatten)]
+    summary: SavingsSummary,
+    cross_harness: CrossHarnessGain,
+}
+
+pub fn compute_cross_harness_gain(
+    home_override: Option<&str>,
+    summary: &SavingsSummary,
+) -> CrossHarnessGain {
+    let explicit_home = home_override.is_some_and(|s| !s.trim().is_empty());
+    let home_dir = home_override
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(default_home_dir);
+    let report = audit_home_ex(&home_dir, 50, false, false, explicit_home);
+    let harnesses_detected: Vec<String> =
+        if let Some(obj) = report["harnesses_detected"].as_object() {
+            obj.keys().cloned().collect()
+        } else if let Some(arr) = report["harnesses_detected"].as_array() {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        } else {
+            Vec::new()
+        };
+    let usage = &report["usage_summary"];
+    CrossHarnessGain {
+        harnesses_detected,
+        prompt_cache_hit_pct: report["prompt_cache_hit_pct"].as_f64().unwrap_or(0.0),
+        cache_savings_usd: usage["cache_savings_usd"].as_f64().unwrap_or(0.0),
+        total_tokens: usage["total_tokens"].as_u64().unwrap_or(0),
+        turns_with_usage: usage["turns_with_usage"].as_u64().unwrap_or(0),
+        kv_cache_cold_drops: usage["kv_cache_cold_drops"].as_u64().unwrap_or(0),
+        prevented_derailments: summary.windows_heals.saturating_add(summary.quality_gates),
+    }
+}
+
+fn fmt_human_count(n: u64) -> String {
+    if n >= 1_000_000_000 {
+        format!("{:.2}B", n as f64 / 1_000_000_000.0)
+    } else if n >= 1_000_000 {
+        format!("{:.2}M", n as f64 / 1_000_000.0)
+    } else if n >= 10_000 {
+        format!("{:.1}K", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+fn fmt_human_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    } else if bytes >= 1024 * 1024 {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    }
+}
+
+fn fmt_human_dur(secs: f64) -> String {
+    if secs >= 3600.0 {
+        format!("{:.1}h", secs / 3600.0)
+    } else if secs >= 60.0 {
+        format!("{:.1}m", secs / 60.0)
+    } else {
+        format!("{:.1}s", secs)
+    }
+}
+
+pub fn render_gain_scorecard(summary: &SavingsSummary, cross: &CrossHarnessGain) -> String {
+    let harnesses = if cross.harnesses_detected.is_empty() {
+        "local".to_string()
+    } else {
+        cross.harnesses_detected.join(", ")
+    };
+    let mut lines = Vec::new();
+    lines.push(
+        "+----------------------------------------------------------------------+".to_string(),
+    );
+    lines.push(
+        "|  ap gain — Unified Process-RSI Scorecard (100% Local, Zero Upload)   |".to_string(),
+    );
+    lines.push(
+        "+----------------------------------------------------------------------+".to_string(),
+    );
+    lines.push(format!("  Harnesses Detected   : {harnesses}"));
+    lines.push(format!(
+        "  Tokens Saved         : ~{} ({} diet + {} retry avoided)",
+        fmt_human_count(summary.estimated_total_tokens_saved),
+        fmt_human_count(summary.direct_tokens_saved),
+        fmt_human_count(summary.retry_tokens_avoided)
+    ));
+    lines.push(format!(
+        "  Est. USD Saved       : Gemini ${:.2} | GPT ${:.2} | Claude ${:.2} (+${:.2} KV cache)",
+        summary.estimated_usd_saved.gemini_usd,
+        summary.estimated_usd_saved.gpt_usd,
+        summary.estimated_usd_saved.claude_usd,
+        cross.cache_savings_usd
+    ));
+    lines.push(format!(
+        "  KV Prompt Cache Hit  : {:.1}% ({} turns, {} cold drops)",
+        cross.prompt_cache_hit_pct,
+        fmt_human_count(cross.turns_with_usage),
+        cross.kv_cache_cold_drops
+    ));
+    lines.push(format!(
+        "  Prevented Derailments: {} total ({} Windows heals, {} quality gates)",
+        cross.prevented_derailments, summary.windows_heals, summary.quality_gates
+    ));
+    lines.push(format!(
+        "  Log Clutter Filtered : {} -> {} (-{:.1}%, ~{} saved)",
+        fmt_human_bytes(summary.raw_bytes),
+        fmt_human_bytes(summary.emitted_bytes),
+        summary.compression_pct,
+        fmt_human_dur(summary.estimated_wall_time_saved_secs)
+    ));
+    lines.push(
+        "+----------------------------------------------------------------------+".to_string(),
+    );
+    lines.join("\n")
+}
+
 pub fn run_cli(args: &[String]) -> i32 {
+    let is_gain = args.first().map(|s| s.as_str()) == Some("gain");
     let cli = match StatsCli::try_parse_from(args) {
         Ok(c) => c,
         Err(e) => {
@@ -389,6 +525,23 @@ pub fn run_cli(args: &[String]) -> i32 {
     }
 
     let summary = compute_savings_summary(cli.home.as_deref(), cli.since_hours);
+
+    if is_gain {
+        let cross = compute_cross_harness_gain(cli.home.as_deref(), &summary);
+        if cli.json {
+            let payload = GainSummaryJson {
+                summary,
+                cross_harness: cross,
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload).unwrap_or_default()
+            );
+        } else {
+            println!("{}", render_gain_scorecard(&summary, &cross));
+        }
+        return 0;
+    }
 
     if cli.json {
         println!(
@@ -645,5 +798,27 @@ mod tests {
         assert_eq!(empty_s.total_calls, 0);
         assert_eq!(empty_s.estimated_wall_time_saved_secs, 0.0);
         assert_eq!(empty_s.estimated_usd_saved.claude_usd, 0.0);
+    }
+
+    #[test]
+    fn gain_json_remains_backward_compatible_with_savings_summary_and_renders_scorecard() {
+        let dir = tempfile::tempdir().unwrap();
+        let home_s = dir.path().to_string_lossy().to_string();
+        let summary = compute_savings_summary(Some(&home_s), None);
+        let cross = compute_cross_harness_gain(Some(&home_s), &summary);
+        let payload = GainSummaryJson {
+            summary: summary.clone(),
+            cross_harness: cross.clone(),
+        };
+        let json_str = serde_json::to_string(&payload).unwrap();
+        let decoded_summary: SavingsSummary = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(decoded_summary, summary);
+        let val: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert!(val.get("cross_harness").is_some());
+
+        let scorecard = render_gain_scorecard(&summary, &cross);
+        assert!(scorecard.contains("ap gain"));
+        assert!(scorecard.contains("KV Prompt Cache Hit"));
+        assert!(scorecard.contains("Prevented Derailments"));
     }
 }

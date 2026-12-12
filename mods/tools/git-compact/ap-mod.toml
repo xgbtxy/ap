@@ -1,0 +1,44 @@
+[mod]
+name = "git-compact"
+version = "0.1.0"
+kind = "tool"
+summary = "Compress noisy git status, build-artifact untracked spam, and lockfile diff bloat while preserving conflict hunks and real source edits."
+license = "MIT"
+tags = ["git", "cli", "diff", "status"]
+
+[tool]
+category = "cli"
+mode = "filter"
+target_commands = [
+  "git status",
+  "git diff",
+  "git show",
+]
+entrypoint = "ap exec"
+mcp_tool = "ap_exec"
+preserve_signals = [
+  "UU src/token_cache.rs",
+  "<<<<<<< HEAD",
+  ">>>>>>> origin/main",
+]
+
+[transform]
+drop_line_regexes = [
+  '^\s*\?\?\s+(?:node_modules|target|dist|\.next|\.cache)/',
+  '^index [0-9a-f]{7,}\.\.[0-9a-f]{7,}',
+  '^(?:\+|-)\s*"(?:integrity|resolved|version|tarball)":\s*"',
+]
+keep_line_regexes = [
+  '(^(?:<<<<<<<|=======|>>>>>>>)|CONFLICT|fatal:|error:)',
+]
+collapse_repeats = true
+max_lines = 60
+
+[verify]
+min_token_reduction_pct = 65.0
+max_p95_ms = 5.0
+min_negative_retention_pct = 90.0
+must_contain = [
+  "UU src/token_cache.rs",
+  "<<<<<<< HEAD",
+]

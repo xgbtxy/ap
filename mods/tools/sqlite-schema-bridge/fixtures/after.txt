@@ -1,0 +1,14 @@
+CREATE TABLE accounts (
+  id TEXT PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE,
+  tier TEXT NOT NULL DEFAULT 'pro'
+);
+CREATE TABLE invoices (
+  id TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL,
+  ext_ref TEXT NOT NULL,
+  amount_cents INTEGER NOT NULL CHECK (amount_cents >= 0),
+  status TEXT NOT NULL,
+  FOREIGN KEY (account_id) REFERENCES accounts(id)
+);
+CREATE UNIQUE INDEX idx_invoices_ext_ref ON invoices(ext_ref);

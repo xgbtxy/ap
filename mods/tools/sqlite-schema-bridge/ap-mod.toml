@@ -1,0 +1,45 @@
+[mod]
+name = "sqlite-schema-bridge"
+version = "0.1.0"
+kind = "tool"
+summary = "Compress verbose SQLite dumps by stripping FTS5 shadow tables, stat tables, migration banners, and bulk seed INSERT rows while keeping schema DDL and SQL errors."
+license = "MIT"
+tags = ["database", "sqlite", "sql", "schema"]
+
+[tool]
+category = "database"
+mode = "sieve"
+target_commands = [
+  "sqlite3 .schema",
+  "sqlite3 .dump",
+  "ap query",
+]
+entrypoint = "ap query"
+mcp_tool = "ap_query"
+preserve_signals = [
+  "CREATE TABLE invoices",
+  "FOREIGN KEY (account_id) REFERENCES accounts(id)",
+  "CREATE UNIQUE INDEX idx_invoices_ext_ref",
+]
+
+[transform]
+drop_line_regexes = [
+  '^--\s+',
+  '^INSERT INTO\s+',
+  '^CREATE TABLE (?:sqlite_sequence|sqlite_stat\d+|fts_\w+_(?:data|idx|content|docsize|config))\b',
+  '^(?:PRAGMA |BEGIN TRANSACTION;|COMMIT;)',
+]
+keep_line_regexes = [
+  '(?i)(^Error:|FOREIGN KEY constraint failed|syntax error)',
+]
+collapse_repeats = true
+max_lines = 60
+
+[verify]
+min_token_reduction_pct = 70.0
+max_p95_ms = 5.0
+min_negative_retention_pct = 90.0
+must_contain = [
+  "CREATE TABLE invoices",
+  "FOREIGN KEY (account_id) REFERENCES accounts(id)",
+]

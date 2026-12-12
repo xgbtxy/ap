@@ -1,0 +1,46 @@
+[mod]
+name = "opencode"
+version = "0.1.0"
+kind = "harness"
+summary = "Starter Process-RSI adapter for OpenCode wiring core MCP stdio tools, AST-first ap atlas navigation, UTF-8 shell healing, and .ap/RELAY.md."
+license = "MIT"
+tags = ["opencode", "mcp", "atlas", "relay"]
+
+[harness]
+target = "opencode"
+upstream_compat = "opencode >=0.1.0"
+cli_bin = "opencode"
+config_paths = [
+  ".config/opencode/AGENTS.md",
+  ".config/opencode/skills",
+  ".agents/skills",
+]
+mcp_wire = "ap mcp --profile core"
+relay_wire = ".ap/RELAY.md"
+capabilities = [
+  "ast-first-atlas-orient",
+  "core-mcp-stdio",
+  "utf8-shell-auto-heal",
+  "relay-capsule-bridge",
+]
+
+[transform]
+drop_line_regexes = [
+  '^\[opencode:indexer\]',
+  '^\[opencode:lsp-warm\]',
+  '^\[opencode:bus-debug\]',
+]
+keep_line_regexes = [
+  '(?i)(^error:|^warn:|^\[atlas\]|RELAY\.md|failed|summary:)',
+]
+collapse_repeats = true
+max_lines = 40
+
+[verify]
+min_token_reduction_pct = 65.0
+max_p95_ms = 5.0
+min_negative_retention_pct = 90.0
+must_contain = [
+  "atlas mapped 38 files",
+  "ERROR: go test ./internal/store failed",
+]

@@ -1,0 +1,3 @@
+{"type":"session.init","model":"deepseek-reasoner","reasoning_preset":"reasoning"}
+{"type":"tool.error","tool":"ap_splice","detail":"json_repair failed on malformed tool_calls JSON"}
+{"choices":[{"delta":{},"finish_reason":"stop","exit_code":1}]}

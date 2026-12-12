@@ -2246,6 +2246,64 @@ fn test_ui_layout_network_auditor_sec_scanner_and_fault_localizer() {
     assert!(deep_out.contains("[sec]") && deep_out.contains("[mutate]"));
 }
 
+fn assert_cdp_host_alive_and_cleanup(
+    root: &Path,
+    ap_home: &Path,
+    port: u16,
+    launcher_was_alive: bool,
+    ext_browser: &mut std::process::Child,
+    prof_dir: &Path,
+) {
+    if launcher_was_alive {
+        assert!(
+            ext_browser.try_wait().unwrap().is_none(),
+            "ap probe cdp must NOT kill the attached host browser process"
+        );
+    }
+    let ls_after = run_ap(
+        root,
+        &[
+            "probe",
+            "cdp",
+            "--port",
+            &port.to_string(),
+            "--list",
+            "--json",
+        ],
+        None,
+        &[("AP_HOME", ap_home)],
+    );
+    assert!(
+        ls_after.status.success(),
+        "ap probe cdp must NOT kill the attached host browser CDP endpoint"
+    );
+    let lj_after: Value = serde_json::from_slice(&ls_after.stdout).unwrap();
+    assert!(
+        lj_after["count"].as_u64().unwrap_or(0) >= 1,
+        "attached browser lost its CDP page after probe: {lj_after}"
+    );
+    let _ = ext_browser.kill();
+    let _ = ext_browser.wait();
+    #[cfg(windows)]
+    {
+        let needle = format!("--remote-debugging-port={port}");
+        let prof_name = prof_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("cdp_prof");
+        let ps = format!(
+            "Get-CimInstance Win32_Process -Filter \"Name='msedge.exe' or Name='chrome.exe'\" | Where-Object {{ $_.CommandLine -like '*{needle}*' -and $_.CommandLine -like '*{prof_name}*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
+        );
+        let _ = Command::new("powershell")
+            .args(["-NoProfile", "-Command", &ps])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    let _ = prof_dir;
+}
+
 #[test]
 fn test_minified_asar_binary_cdp_attach_and_callchain_trace() {
     let tmp = TempDir::new().unwrap();
@@ -2430,9 +2488,9 @@ fn test_minified_asar_binary_cdp_attach_and_callchain_trace() {
 
     // 5. Live Running Browser CDP Attach (`ap probe cdp --port P --list / --eval`) WITHOUT killing host browser
     let browser_opt = [
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
         r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
         r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
         "/usr/bin/google-chrome",
         "/usr/bin/chromium",
@@ -2497,6 +2555,7 @@ fn test_minified_asar_binary_cdp_attach_and_callchain_trace() {
             listed,
             "Expected ap probe cdp --list to discover running browser"
         );
+        let launcher_was_alive = ext_browser.try_wait().unwrap().is_none();
 
         let ev = run_ap(
             root,
@@ -2520,13 +2579,14 @@ fn test_minified_asar_binary_cdp_attach_and_callchain_trace() {
         );
         let ej: Value = serde_json::from_slice(&ev.stdout).unwrap();
         assert_eq!(ej["eval"], "42");
-        // Verify detaching NEVER killed the external host browser process!
-        assert!(
-            ext_browser.try_wait().unwrap().is_none(),
-            "ap probe cdp must NOT kill the attached host browser process"
+        assert_cdp_host_alive_and_cleanup(
+            root,
+            &ap_home,
+            port,
+            launcher_was_alive,
+            &mut ext_browser,
+            &prof,
         );
-        let _ = ext_browser.kill();
-        let _ = ext_browser.wait();
     }
 }
 
@@ -2900,9 +2960,9 @@ fn test_batch_read_search_slow_grep_heal_cdp_watch_and_http_batch() {
 
     // 5. Non-blocking bounded CDP event watcher (`--watch-ms`) captures delayed async console.log without hanging
     let browser_opt = [
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
         r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
         r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
         "/usr/bin/google-chrome",
         "/usr/bin/chromium",
@@ -2954,6 +3014,7 @@ fn test_batch_read_search_slow_grep_heal_cdp_watch_and_http_batch() {
             std::thread::sleep(std::time::Duration::from_millis(120));
         }
         assert!(ready, "Browser CDP failed to come up");
+        let launcher_was_alive = ext_browser.try_wait().unwrap().is_none();
 
         let ev = run_ap(
             root,
@@ -2983,9 +3044,14 @@ fn test_batch_read_search_slow_grep_heal_cdp_watch_and_http_batch() {
             ej["console_logs"].to_string().contains("ASYNC_WATCH_OK_22"),
             "Expected delayed console.log captured during watch_ms: {ej}"
         );
-        assert!(ext_browser.try_wait().unwrap().is_none());
-        let _ = ext_browser.kill();
-        let _ = ext_browser.wait();
+        assert_cdp_host_alive_and_cleanup(
+            root,
+            &ap_home,
+            port,
+            launcher_was_alive,
+            &mut ext_browser,
+            &prof,
+        );
     }
 }
 
@@ -17224,4 +17290,126 @@ fn test_rfc_v155_run_batch_mcp_schema_digest_cache_and_exec_pipe_grace() {
             "{ej}"
         );
     }
+}
+
+#[test]
+fn test_v3_relay_mine_gain_and_mod_cli_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let ap_home = root.join("ap_home");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"v3-smoke\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn relay_probe(n: u32) -> u32 { n + 1 }\n",
+    )
+    .unwrap();
+
+    // 1. Front-door 6+2 help layout + backward-compatible secondary list
+    let help_out = run_ap(root, &["--help"], None, &[("AP_HOME", &ap_home)]);
+    assert!(help_out.status.success());
+    let help_txt = String::from_utf8_lossy(&help_out.stdout);
+    for cmd in [
+        "init", "relay", "gain", "atlas", "undo", "exec", "mine", "mod",
+    ] {
+        assert!(
+            help_txt.contains(cmd),
+            "front-door --help missing '{cmd}': {help_txt}"
+        );
+    }
+    assert!(
+        help_txt.contains("Secondary & Enterprise Commands"),
+        "missing secondary command summary: {help_txt}"
+    );
+
+    // 2. `ap relay pack` -> `show` -> `resume --to codex` (<= 1,500 chars)
+    let dir_s = root.to_string_lossy().to_string();
+    let pack_out = run_ap(
+        root,
+        &["relay", "pack", "--dir", &dir_s, "--json"],
+        None,
+        &[("AP_HOME", &ap_home)],
+    );
+    assert!(
+        pack_out.status.success(),
+        "relay pack failed: {}",
+        String::from_utf8_lossy(&pack_out.stderr)
+    );
+    let pj: Value = serde_json::from_slice(&pack_out.stdout).unwrap();
+    assert_eq!(pj["ok"], true, "{pj}");
+    let md_chars = pj["markdown_chars"].as_u64().unwrap_or(9999);
+    assert!(md_chars <= 1500, "RELAY.md exceeded 1500 chars: {md_chars}");
+    let show_out = run_ap(
+        root,
+        &["relay", "show", "--dir", &dir_s],
+        None,
+        &[("AP_HOME", &ap_home)],
+    );
+    assert!(show_out.status.success());
+    let res_out = run_ap(
+        root,
+        &[
+            "relay", "resume", "--to", "codex", "--dir", &dir_s, "--json",
+        ],
+        None,
+        &[("AP_HOME", &ap_home)],
+    );
+    assert!(res_out.status.success());
+    let rj: Value = serde_json::from_slice(&res_out.stdout).unwrap();
+    assert!(rj["snippet"]
+        .as_str()
+        .unwrap_or("")
+        .contains("<INSTRUCTIONS>"));
+
+    // 3. `ap mine --home` & `ap gain --home` zero-leak isolation
+    let home_s = ap_home.to_string_lossy().to_string();
+    let mine_out = run_ap(
+        root,
+        &["mine", "--home", &home_s, "--json"],
+        None,
+        &[("AP_HOME", &ap_home)],
+    );
+    assert!(mine_out.status.success());
+    let mj: Value = serde_json::from_slice(&mine_out.stdout).unwrap();
+    assert!(mj["privacy_guarantee"].as_str().is_some());
+
+    let gain_out = run_ap(
+        root,
+        &["gain", "--home", &home_s, "--json"],
+        None,
+        &[("AP_HOME", &ap_home)],
+    );
+    assert!(gain_out.status.success());
+    let gj: Value = serde_json::from_slice(&gain_out.stdout).unwrap();
+    assert!(gj.get("cross_harness").is_some());
+    assert!(gj.get("estimated_total_tokens_saved").is_some());
+
+    // 4. `ap mod verify --all --json` against repo `mods/` (13 showcase mods)
+    let mods_dir = repo_root().join("mods");
+    let mod_out = run_ap(
+        root,
+        &[
+            "mod",
+            "verify",
+            "--all",
+            "--dir",
+            mods_dir.to_string_lossy().as_ref(),
+            "--json",
+        ],
+        None,
+        &[("AP_HOME", &ap_home)],
+    );
+    assert!(
+        mod_out.status.success(),
+        "mod verify --all failed: {}",
+        String::from_utf8_lossy(&mod_out.stdout)
+    );
+    let mod_j: Value = serde_json::from_slice(&mod_out.stdout).unwrap();
+    assert_eq!(mod_j["ok"], true, "{mod_j}");
+    assert_eq!(mod_j["passed"], 13, "{mod_j}");
+    assert_eq!(mod_j["failed"], 0, "{mod_j}");
 }

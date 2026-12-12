@@ -1,0 +1,36 @@
+[mod]
+name = "gpt-6-3"
+version = "0.1.0"
+kind = "pack"
+summary = "Model pack for GPT-6.3: 256k context budget, strict JSON schema, core MCP profile, and streaming delta/heartbeat compression."
+license = "MIT"
+tags = ["gpt-6.3", "pack", "json-schema", "streaming"]
+
+[pack]
+model_family = "gpt-6.3"
+context_budget_tokens = 256000
+strict_json_schema = true
+mcp_profile = "core"
+verify_gates = ["schema", "negative-control", "p95-5ms", "empty-cwd-guard"]
+reasoning_preset = "high-effort"
+
+[transform]
+drop_line_regexes = [
+  '^\{"type":"response\.output_text\.delta"',
+  '^\{"type":"response\.reasoning_summary\.delta"',
+  '^\{"type":"stream\.heartbeat"',
+]
+keep_line_regexes = [
+  '(?i)(error|failed|schema_violation|guard|verify|response\.completed)',
+]
+collapse_repeats = true
+max_lines = 40
+
+[verify]
+min_token_reduction_pct = 65.0
+max_p95_ms = 5.0
+min_negative_retention_pct = 90.0
+must_contain = [
+  "schema_violation",
+  "response.completed",
+]

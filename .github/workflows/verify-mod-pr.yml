@@ -1,0 +1,153 @@
+name: Verify Process-RSI Mods
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "mods/**"
+      - "src/mod_cmd.rs"
+      - ".github/workflows/verify-mod-pr.yml"
+  pull_request:
+    paths:
+      - "mods/**"
+      - "src/mod_cmd.rs"
+      - ".github/workflows/verify-mod-pr.yml"
+
+permissions:
+  contents: read
+  pull-requests: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-mods:
+    name: Mod Schema, Privacy, Negative-Control & Latency Judge
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Format check (rustfmt)
+        run: cargo fmt --all -- --check
+
+      - name: Strict Clippy lint gate (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace unit & integration tests
+        run: cargo test --workspace -- --test-threads=2
+
+      - name: Build ap binary & run ap mod verify --all --json
+        id: judge
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --bin ap
+          set +e
+          ./target/release/ap mod verify --all --json > mod-verify-report.json
+          VERIFY_RC=$?
+          set -e
+          cat mod-verify-report.json
+          echo "verify_rc=${VERIFY_RC}" >> "$GITHUB_OUTPUT"
+
+          python3 - <<'PY'
+          import json, os
+
+          with open("mod-verify-report.json", encoding="utf-8") as fh:
+              report = json.load(fh)
+
+          ok = bool(report.get("ok"))
+          total = report.get("total", 0)
+          passed = report.get("passed", 0)
+          failed = report.get("failed", 0)
+          badge = "PASS" if ok else "FAIL"
+
+          lines = [
+              "<!-- ap-mod-verify-scorecard -->",
+              f"## `ap mod verify` PR Judge — **{badge}** (`{passed}/{total}` passed)",
+              "",
+              "| Mod | Kind | Slot / Category | Status | Token Savings | Neg-Control Retention | 40-Iter p95 |",
+              "| :--- | :--- | :--- | :---: | :---: | :---: | :---: |",
+          ]
+
+          for item in report.get("results", []):
+              status = "PASS" if item.get("ok") else "FAIL"
+              raw_tok = item.get("raw_tokens", 0)
+              out_tok = item.get("after_tokens", 0)
+              red = item.get("token_reduction_pct", 0.0)
+              neg = item.get("negative_retention_pct")
+              neg_str = f"{neg:.1f}%" if isinstance(neg, (int, float)) else "n/a"
+              p95 = item.get("p95_ms", 0.0)
+              lines.append(
+                  f"| `{item.get('name')}` | `{item.get('kind')}` | `{item.get('category')}` | **{status}** | `{red:.2f}%` (`{raw_tok}` -> `{out_tok}` tok) | `{neg_str}` | `{p95:.3f} ms` |"
+              )
+              for err in item.get("errors", []):
+                  lines.append(f"| ↳ *error* | | | | `{err}` | | |")
+
+          lines.extend([
+              "",
+              "> Verified gates: zero-dep strict `ap-mod.toml` schema, zero hardcoded user paths/emails/IPs/secrets, deterministic `before -> after` transform, honest negative-control passthrough (`>=80%` retention), and `<5.0 ms` p95 budget.",
+          ])
+
+          md = "\n".join(lines) + "\n"
+          with open("mod-scorecard.md", "w", encoding="utf-8") as out_fh:
+              out_fh.write(md)
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as sum_fh:
+                  sum_fh.write(md)
+          PY
+
+          if [ "${VERIFY_RC}" -ne 0 ]; then
+            exit "${VERIFY_RC}"
+          fi
+
+      - name: Post or update PR scorecard comment
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        with:
+          script: |
+            const fs = require('fs');
+            if (!fs.existsSync('mod-scorecard.md')) {
+              core.info('No mod-scorecard.md generated; skipping PR comment.');
+              return;
+            }
+            const body = fs.readFileSync('mod-scorecard.md', 'utf8');
+            const marker = '<!-- ap-mod-verify-scorecard -->';
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+
+            try {
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner,
+                repo,
+                issue_number,
+                per_page: 100,
+              });
+              const existing = comments.find(
+                (c) => c.user && c.user.type === 'Bot' && c.body && c.body.includes(marker)
+              );
+              if (existing) {
+                await github.rest.issues.updateComment({
+                  owner,
+                  repo,
+                  comment_id: existing.id,
+                  body,
+                });
+                core.info(`Updated scorecard comment #${existing.id}`);
+              } else {
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number,
+                  body,
+                });
+                core.info('Created PR scorecard comment');
+              }
+            } catch (err) {
+              core.info(`Skipping PR comment write (fork read-only token); scorecard is available in Job Summary: ${err.message}`);
+            }

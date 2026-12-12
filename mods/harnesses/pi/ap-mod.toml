@@ -1,0 +1,55 @@
+[mod]
+name = "pi"
+version = "0.1.0"
+kind = "harness"
+summary = "pi-coding-agent external Extension & ap pi status patch-check contract for Windows spill protection, stdin close, child PID safety, and strict JSON Schema."
+license = "MIT"
+tags = ["pi", "windows", "extension", "json-schema", "relay"]
+
+[harness]
+target = "pi"
+upstream_compat = "pi-coding-agent >=1.5.0"
+cli_bin = "pi"
+config_paths = [
+  ".pi/agent/AGENTS.md",
+  ".pi/agent/extensions/ap-accelerator.ts",
+  ".agents/skills",
+]
+extension_wire = ".pi/agent/extensions/ap-accelerator.ts"
+mcp_wire = "ap mcp --profile scoped"
+patch_check = "ap pi status --json"
+relay_wire = ".ap/RELAY.md"
+hook_events = [
+  "before_agent_start",
+  "tool_call",
+  "tool_result",
+]
+capabilities = [
+  "windows-cmd-spill-protection",
+  "zero-hang-stdin-close",
+  "detached-child-pid-tree-reap",
+  "lean-tool-schema-filter",
+  "strict-json-schema-mode",
+  "relay-capsule-bridge",
+]
+
+[transform]
+drop_line_regexes = [
+  '^\[pi:stream-chunk\]',
+  '^\[pi:schema-trace\]',
+  '^\[winjob:poll\]',
+]
+keep_line_regexes = [
+  '(?i)(error|warn|spill|stdin|reaped|relay|summary:)',
+]
+collapse_repeats = true
+max_lines = 40
+
+[verify]
+min_token_reduction_pct = 65.0
+max_p95_ms = 5.0
+min_negative_retention_pct = 90.0
+must_contain = [
+  "stdin closed cleanly",
+  "reaped detached child tree",
+]
