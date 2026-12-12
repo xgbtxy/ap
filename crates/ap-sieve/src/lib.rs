@@ -1976,11 +1976,19 @@ fn try_summarize_test_output(clean: &str) -> Option<String> {
     let mut other_failures = HashSet::new();
     let mut pytest_seen = false;
     let mut terse_failure = false;
+    let mut rust_run = None;
 
     for (idx, &ln) in lines.iter().enumerate() {
         let tr = ln.trim();
         if tr.is_empty() {
             continue;
+        }
+        if let Some(rest) = tr.strip_prefix("running ") {
+            rust_run = rest
+                .strip_suffix(" tests")
+                .or_else(|| rest.strip_suffix(" test"))
+                .and_then(|n| n.parse::<usize>().ok())
+                .map(|total| (total, passed, skipped));
         }
         if let Some(cap) = fail_re.captures(tr) {
             terse_failure |= cap.name("terse").is_some();
@@ -2032,22 +2040,34 @@ fn try_summarize_test_output(clean: &str) -> Option<String> {
                 failure_snippets.push(format!("  - {}", block.join("\n      ")));
             }
         } else if pass_re.is_match(tr) {
-            passed += 1;
+            passed = passed.checked_add(1)?;
         } else if skip_re.is_match(tr) {
-            skipped += 1;
+            skipped = skipped.checked_add(1)?;
         }
         // Quiet libtest prints dots and "i" for passes and skips.
         // Read those two counts from this run's footer, keeping named failures above.
-        if terse_failure && tr.starts_with("test result:") {
-            terse_failure = false;
+        if tr.starts_with("test result:") {
+            let quiet_failure = std::mem::take(&mut terse_failure);
+            let run = rust_run.take();
             static COUNTS: OnceLock<Regex> = OnceLock::new();
             let counts = COUNTS.get_or_init(|| {
-                Regex::new(r"^test result: FAILED\. (\d+) passed; \d+ failed; (\d+) ignored;")
-                    .unwrap()
+                Regex::new(
+                    r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;",
+                )
+                .unwrap()
             });
             if let Some(cap) = counts.captures(tr) {
-                passed = passed.checked_add(cap[1].parse().ok()?)?;
-                skipped = skipped.checked_add(cap[2].parse().ok()?)?;
+                let pass_count = cap[2].parse::<usize>().ok()?;
+                let skip_count = cap[4].parse::<usize>().ok()?;
+                // A successful terse run has no failure marker. Require a matching
+                // suite size and no passes or skips already counted from named rows.
+                let quiet_success = &cap[1] == "ok"
+                    && &cap[3] == "0"
+                    && run == Some((pass_count.checked_add(skip_count)?, passed, skipped));
+                if quiet_success || (quiet_failure && &cap[1] == "FAILED") {
+                    passed = passed.checked_add(pass_count)?;
+                    skipped = skipped.checked_add(skip_count)?;
+                }
             }
         }
         if let Some(cap) = dotnet_summary_re.captures(tr) {
@@ -4675,6 +4695,33 @@ pub fn run_cli_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rust_workspace_counts_quiet_successful_suites_without_double_counting() {
+        let log = concat!(
+            "running 3 tests\n.i.\n",
+            "test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n",
+            "running 1 test\n.\n",
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out\n",
+            "running 2 tests\ntest read ... ok\ntest write ... ignored\n",
+            "test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n",
+        );
+        let digest = try_summarize_test_output(log).unwrap();
+        assert!(digest.contains("passed=4, failed=0, skipped=2"), "{digest}");
+        // Totals must still include runs beyond the four displayed summaries.
+        let combined = try_summarize_test_output(&log.repeat(2)).unwrap();
+        assert!(
+            combined.contains("passed=8, failed=0, skipped=4"),
+            "{combined}"
+        );
+
+        for header in ["", "running 5 tests\n"] {
+            let log =
+                format!("{header}test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured\n");
+            let digest = try_summarize_test_output(&log).unwrap();
+            assert!(digest.contains("passed=0, failed=0, skipped=0"), "{digest}");
+        }
+    }
 
     #[test]
     fn quiet_cargo_failures_keep_their_names_and_panic_reasons() {
