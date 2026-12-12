@@ -3455,7 +3455,7 @@ pub fn cmd_doctor_ex(as_json: bool, bench: bool) -> i32 {
 
     #[cfg(windows)]
     {
-        let has_pwsh7 = crate::exec::probe_pwsh7();
+        let has_pwsh7 = crate::exec::probe_pwsh7().is_some();
         let git_bash = crate::exec::probe_git_bash();
         let py_utf8 = std::env::var("PYTHONUTF8").ok().as_deref() == Some("1");
         println!(
