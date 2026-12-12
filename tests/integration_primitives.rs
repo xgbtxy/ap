@@ -11614,6 +11614,30 @@ const psJsonTip = classifyShellFailureTip(
   "ConvertFrom-Json : Invalid JSON primitive: bad.",
 );
 assert.ok(psJsonTip && psJsonTip.includes("[ap json-tip]"), psJsonTip);
+
+// Missing reads must take precedence over diagnostic words in filenames.
+const missing = "[ap read] path not found: ";
+const pathTip = classifyShellFailureTip("bash", "tail -n 2 missing.txt", "No such file or directory");
+assert.ok(pathTip?.startsWith("[ap enoent-tip]"));
+for (const file of ["missing.txt", "timeout-report.txt", "JSONDecodeError.txt", "缺失-日志.txt"]) {
+  const rewritten = healCommand("tail -n 2 " + file, "bash");
+  assert.ok(rewritten?.includes('" read '), rewritten);
+  const message = missing + file + "\nCommand exited with code 1";
+  for (const cmd of [rewritten, "cd build && " + rewritten, "ap read " + file]) {
+    assert.equal(classifyShellFailureTip("bash", cmd, message), pathTip, cmd);
+  }
+}
+assert.equal(classifyShellFailureTip("bash", "printf example", missing + "example"), undefined);
+assert.equal(classifyShellFailureTip("bash", "ap reader file", missing + "file"), undefined);
+assert.equal(classifyShellFailureTip("bash", "ap read file", "preview: " + missing + "file"), undefined);
+assert.ok(classifyShellFailureTip("bash", "ap read file", "command timed out")?.startsWith("[ap timeout-tip]"));
+
+const sed = "sed -n '1,3p' absent-file.txt";
+assert.ok(healCommand(sed, "bash")?.includes('" read '));
+for (const suffix of ["; exit $?", "; exit ${?}", '; rc=$?; test "$rc" -eq 2']) {
+  const script = sed + suffix;
+  assert.equal(healCommand(script, "bash") ?? script, script);
+}
 "#;
         let run = isolated_node_cmd()
             .args([
