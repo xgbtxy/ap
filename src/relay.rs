@@ -113,6 +113,18 @@ pub struct RelayPayload {
     pub markdown_chars: usize,
 }
 
+fn reject_if_symlink(path: &Path, label: &str) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing symlink in `{label}`: `{}`",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_safe_path(path: &Path, label: &str) -> Result<(), String> {
     if path.as_os_str().is_empty() {
         return Err(format!("empty `{label}` path"));
@@ -125,39 +137,57 @@ pub fn validate_safe_path(path: &Path, label: &str) -> Result<(), String> {
             ));
         }
     }
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "refusing symlink in `{label}`: `{}`",
-                path.display()
-            ));
-        }
-    }
-    let mut prefix = PathBuf::new();
-    for comp in path.components() {
-        prefix.push(comp.as_os_str());
-        if let Ok(meta) = fs::symlink_metadata(&prefix) {
-            if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "refusing symlink traversal in `{label}`: `{}`",
-                    prefix.display()
-                ));
+    reject_if_symlink(path, label)?;
+    // Walk only relative components so OS-level ancestor symlinks above a workspace
+    // root (such as `/var -> private/var` on macOS tempdirs) are not falsely rejected.
+    if path.is_relative() {
+        let mut prefix = PathBuf::new();
+        for comp in path.components() {
+            prefix.push(comp.as_os_str());
+            if let Ok(meta) = fs::symlink_metadata(&prefix) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "refusing symlink traversal in `{label}`: `{}`",
+                        prefix.display()
+                    ));
+                }
             }
         }
     }
     Ok(())
 }
 
+fn validate_subpath_under(root: &Path, rel: &Path, label: &str) -> Result<PathBuf, String> {
+    validate_safe_path(rel, label)?;
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp.as_os_str());
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing symlink traversal in `{label}`: `{}`",
+                    cur.display()
+                ));
+            }
+        }
+    }
+    Ok(cur)
+}
+
 fn resolve_under_dir(dir: &Path, raw_out: &str) -> Result<PathBuf, String> {
     let out_path = Path::new(raw_out);
     validate_safe_path(out_path, "--out")?;
-    let joined = if out_path.is_absolute() {
-        out_path.to_path_buf()
-    } else {
-        dir.join(out_path)
-    };
-    validate_safe_path(&joined, "--out")?;
-    Ok(joined)
+    if !out_path.is_absolute() {
+        return validate_subpath_under(dir, out_path, "--out");
+    }
+    if let Ok(rel) = out_path.strip_prefix(dir) {
+        return validate_subpath_under(dir, rel, "--out");
+    }
+    reject_if_symlink(out_path, "--out")?;
+    if let Some(parent) = out_path.parent() {
+        reject_if_symlink(parent, "--out parent")?;
+    }
+    Ok(out_path.to_path_buf())
 }
 
 fn run_git(dir: &Path, args: &[&str]) -> Option<String> {
@@ -496,12 +526,11 @@ pub fn pack_relay(
         ));
     }
     let out_md_path = resolve_under_dir(dir, out_arg)?;
-    let ap_dir = dir.join(".ap");
-    validate_safe_path(&ap_dir, ".ap")?;
+    let ap_dir = validate_subpath_under(dir, Path::new(".ap"), ".ap")?;
     fs::create_dir_all(&ap_dir)
         .map_err(|e| format!("failed to create `.ap` dir `{}`: {e}", ap_dir.display()))?;
     if let Some(parent) = out_md_path.parent() {
-        validate_safe_path(parent, "--out parent")?;
+        reject_if_symlink(parent, "--out parent")?;
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create output dir `{}`: {e}", parent.display()))?;
     }
@@ -536,8 +565,9 @@ pub fn pack_relay(
     let md = render_relay_markdown(&payload);
     payload.markdown_chars = md.chars().count();
 
-    let json_path = ap_dir.join("relay.json");
-    validate_safe_path(&json_path, "relay.json")?;
+    let json_path =
+        validate_subpath_under(dir, &Path::new(".ap").join("relay.json"), "relay.json")?;
+    reject_if_symlink(&out_md_path, "--out")?;
     fs::write(&out_md_path, md.as_bytes())
         .map_err(|e| format!("failed to write `{}`: {e}", out_md_path.display()))?;
     let json_text = serde_json::to_string_pretty(&payload)
@@ -654,13 +684,18 @@ pub fn run_cli(args: &[String]) -> i32 {
                 eprintln!("[ap relay] error: {e}");
                 return 2;
             }
-            let ap_dir = dir_path.join(".ap");
             if json {
-                let json_path = ap_dir.join("relay.json");
-                if let Err(e) = validate_safe_path(&json_path, "relay.json") {
-                    eprintln!("[ap relay] error: {e}");
-                    return 2;
-                }
+                let json_path = match validate_subpath_under(
+                    dir_path,
+                    &Path::new(".ap").join("relay.json"),
+                    "relay.json",
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("[ap relay] error: {e}");
+                        return 2;
+                    }
+                };
                 match fs::read_to_string(&json_path) {
                     Ok(content) => {
                         println!("{content}");
@@ -675,11 +710,17 @@ pub fn run_cli(args: &[String]) -> i32 {
                     }
                 }
             } else {
-                let md_path = ap_dir.join("RELAY.md");
-                if let Err(e) = validate_safe_path(&md_path, "RELAY.md") {
-                    eprintln!("[ap relay] error: {e}");
-                    return 2;
-                }
+                let md_path = match validate_subpath_under(
+                    dir_path,
+                    &Path::new(".ap").join("RELAY.md"),
+                    "RELAY.md",
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("[ap relay] error: {e}");
+                        return 2;
+                    }
+                };
                 match fs::read_to_string(&md_path) {
                     Ok(content) => {
                         println!("{content}");
@@ -701,11 +742,17 @@ pub fn run_cli(args: &[String]) -> i32 {
                 eprintln!("[ap relay] error: {e}");
                 return 2;
             }
-            let md_path = dir_path.join(".ap").join("RELAY.md");
-            if let Err(e) = validate_safe_path(&md_path, "RELAY.md") {
-                eprintln!("[ap relay] error: {e}");
-                return 2;
-            }
+            let md_path = match validate_subpath_under(
+                dir_path,
+                &Path::new(".ap").join("RELAY.md"),
+                "RELAY.md",
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("[ap relay] error: {e}");
+                    return 2;
+                }
+            };
             let md = match fs::read_to_string(&md_path) {
                 Ok(c) => c,
                 Err(e) => {
@@ -851,5 +898,32 @@ mod tests {
         assert!(render_resume_snippet(RelayTarget::Pi, md).contains("Pi Session Relay"));
         assert!(render_resume_snippet(RelayTarget::Opencode, md).contains("OpenCode"));
         assert_eq!(render_resume_snippet(RelayTarget::Clipboard, md), md);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relay_allows_ancestor_symlink_and_blocks_internal_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real_parent = tmp.path().join("real_parent");
+        let ws = real_parent.join("workspace");
+        fs::create_dir_all(&ws).unwrap();
+        let alias_parent = tmp.path().join("alias_parent");
+        std::os::unix::fs::symlink(&real_parent, &alias_parent).unwrap();
+
+        let alias_ws = alias_parent.join("workspace");
+        let (md_path, json_path, _payload, _md) = pack_relay(&alias_ws, ".ap/RELAY.md").unwrap();
+        assert!(md_path.is_file());
+        assert!(json_path.is_file());
+
+        let sym_ws = tmp.path().join("sym_internal");
+        fs::create_dir_all(&sym_ws).unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, sym_ws.join(".ap")).unwrap();
+        let err = pack_relay(&sym_ws, ".ap/RELAY.md").unwrap_err();
+        assert!(
+            err.contains("symlink"),
+            "expected symlink error, got: {err}"
+        );
     }
 }
