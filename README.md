@@ -1,59 +1,91 @@
-<img src="./assets/logo.svg" width="52" alt="ap">
+# ap · Help coding agents finish in fewer steps
 
-# ap · Improve how coding agents work
+**English** · [简体中文](README.zh-CN.md) · [Download v3.0.0](https://github.com/xgbtxy/ap/releases/tag/v3.0.0) · [Try it with my agent](#try-it-with-my-agent) · [See the measurements](docs/BENCHMARKS.md)
 
-**English** · [简体中文](README.zh-CN.md) · [Download v3.0.0](https://github.com/xgbtxy/ap/releases/tag/v3.0.0) · [Replay guide](docs/REPLAY.md) · [Contribute](CONTRIBUTING.md)
+Give Codex, Pi or OpenCode local tools to find callers before a refactor, read spreadsheets without writing a parser and see failed tests without paging through the entire log. The agent can fetch the original lines when it needs more context.
 
-**Model builders improve the model. We improve the environment it works in and the steps it takes.**
+**Across 15 historical Windows task comparisons, the median reduction in elapsed time was 15.8%.** In one of those tasks, Codex built an app from an empty directory with 14 fewer tool calls and passed the same six checks 100.7 seconds sooner.
 
-Two tests failed, one in Rust and one in Python. The summary our agent saw only mentioned Rust. How would a better model find an assertion it never received?
+[![Historical Codex app build. Time fell from 345.3 to 244.6 seconds and tool calls from 23 to 9. Both runs passed 6/6 checks.](assets/codex-task.svg)](docs/BENCHMARKS.md)
 
-We turned that miss into the first check you can run with ap. Download one executable, go offline and see whether both failures survive.
+## How much time could my agent save?
 
-ap is a local Rust CLI and MCP server. We call this approach **process RSI (recursive self-improvement)**. Turn rework into a replayable example, compare two rules on the same input and reuse the one you can verify. The next counterexample improves both the rule and its tests. You choose which changes to keep. Model weights stay untouched.
+| Agent and task | Without → with ap | Time saved | Checks passed |
+|---|---:|---:|---:|
+| Codex · Refactor across 14 files | 151.6 → 96.6 s | **55 s** | 7/7 → 7/7 |
+| Codex · Read Word, Excel and a GBK CSV | 70.5 → 46.5 s | **24 s** | 5/5 → 5/5 |
+| Codex · Upgrade a full-stack app | 333.6 → 294.3 s | **39.3 s** | 8/8 → 8/8 |
+| Pi · Upgrade a full-stack app | 483 → 271.5 s | **211.5 s** | 8/8 → 8/8 |
+| OpenCode · Build from a one-sentence brief | 430.2 → 182.4 s | **247.8 s** | 7/8 → 8/8 |
 
-## See what reaches the agent
+- **Do fewer calls save as much time?** On the Codex full-stack upgrade, calls dropped from 24 to 11 while elapsed time fell by 11.8%.
+- **What about tokens?** The 14-file refactor recorded 296k → 126k tokens. The table gives no breakdown by input, output or cache, so you cannot infer a bill reduction from that ratio.
+
+The [project's earlier Windows 11 records](docs/BENCHMARKS.md) include both times for 15 of 17 tasks. Reductions ranged from 5.8% to 57.6%. These individual examples span different tasks, models and versions. Your own results will depend on your workload. Here's what you can check with v3.0.0 today.
+
+## Try it with my agent
+
+ap is a Rust CLI and MCP server. Unpack the archive for your platform. The offline demo needs no Rust install, agent configuration or API key.
 
 [Windows x64](https://github.com/xgbtxy/ap/releases/download/v3.0.0/ap-x86_64-pc-windows-msvc.zip) · Linux [x64](https://github.com/xgbtxy/ap/releases/download/v3.0.0/ap-x86_64-unknown-linux-musl.tar.gz) / [ARM64](https://github.com/xgbtxy/ap/releases/download/v3.0.0/ap-aarch64-unknown-linux-gnu.tar.gz) · macOS [Apple Silicon](https://github.com/xgbtxy/ap/releases/download/v3.0.0/ap-aarch64-apple-darwin.tar.gz) / [Intel](https://github.com/xgbtxy/ap/releases/download/v3.0.0/ap-x86_64-apple-darwin.tar.gz) · [SHA256SUMS](https://github.com/xgbtxy/ap/releases/download/v3.0.0/SHA256SUMS)
 
-Unpack the archive and run this in its directory. No Rust install, agent configuration or API key required.
+In the unpacked directory run this in PowerShell. On Linux or macOS use `./ap demo`.
 
 ```powershell
 .\ap.exe demo
 ```
 
-On Linux or macOS use `./ap demo`. Below, `ap` stands for that executable. From source, run `cargo run --locked --bin ap -- demo`.
+The [67-line fixture](mods/tools/cargo-pytest-sieve/fixtures/before.txt) contains a Rust failure and a Python failure. The original is 2,641 bytes. The standard digest is 762 bytes. The Cargo / pytest rule returns **655 bytes, 75.2% less than the original**. Both digests retain both test names, the source location and the assertion. Both archives match the original byte for byte. Output size alone cannot predict cost or task time.
 
-| One [67-line synthetic log](mods/tools/cargo-pytest-sieve/fixtures/before.txt) | Bytes | Both test names, location and assertion | Archive |
-|---|---:|---|---|
-| Input | 2,641 | 4 checks | Original |
-| Standard digest | 762 | 4/4 | Byte-for-byte match |
-| Cargo / pytest rule | 655 | 4/4 | Byte-for-byte match |
+**Pick a task you already plan to do.** Make `ap` available to your agent's shell or substitute the executable's full path. Replace the sample names with your own files or symbol.
 
-The rule saved another **107 bytes** over the standard digest, including the archive footer. The demo checks evidence such as `src/retry.rs:64:9` and `503 == 200` and exits nonzero if a check fails. It removes temporary archives and records no usage. These numbers describe this fixture only. Model costs and task success are unmeasured.
+| My task | Ask the agent to run | What the agent gets |
+|---|---|---|
+| Change a function signature | `ap atlas impact calculate_total` | Definitions, potential callers and tests to review |
+| Reconcile documents and tabular data | `ap read brief.docx sales.xlsx orders.csv` | Content from three files in one call, without a parsing script |
+| Diagnose a test failure | `ap sieve run --compare builtin:cargo-pytest-sieve -- cargo test` | A failure digest, the original exit code and an archive ID |
 
-For a side-by-side report, run `cmd.exe /d /c ".\ap.exe demo --html > report.html"` in Windows PowerShell or `./ap demo --html > report.html` on Linux and macOS. Open the saved file. With Python installed, `ap demo --python` also reproduces a text encoding failure.
+For a Rust project, give this instruction to an agent with terminal access.
 
-## Try a rule on a real command
-
-```sh
-ap sieve run --compare builtin:cargo-pytest-sieve -- cargo test
-ap sieve run --compare builtin:cargo-pytest-sieve -- python -m pytest -v
-ap gain --observed --since-hours 24
+```text
+Run ap sieve run --compare builtin:cargo-pytest-sieve -- cargo test once.
+Report the failed test names, source locations, errors and exit code.
+If details are missing, use ap sieve peek with the returned ID before rerunning tests.
 ```
 
-Pick a test command you already intend to run. `run` executes it once and preserves its exit code. A candidate must be shorter, fit the budget and pass diagnostic checks. Use the ID in the footer with `ap sieve peek ID --lines 40:70` to recover details. The command keeps its normal side effects. Raw output goes to disk, so point `SIEVE_HOME` outside version control for private work.
+Real commands retain their normal side effects, including file writes and network access. `sieve` stores original output locally. Set `SIEVE_HOME` outside version control for private projects. The built-in demo cleans up its temporary archives and records no usage.
 
-You can also make a rule fail on purpose. Require the assertion first, then a progress line the rule would drop.
+## Measure the difference on your project
+
+- **Task outcome.** Start with two clean copies of the same project. Keep the model, prompt and acceptance checks fixed. Compare checks first, then total time, tool calls and reruns. Repeat in alternating order to reduce cache and run-order effects.
+- **Log output.** `ap gain --observed --since-hours 24` shows how often the shorter candidate was selected in recorded comparisons and how many bytes it saved over the standard digest. Get whole-task time and total tool calls from your agent's own records.
+
+<details>
+<summary>See a rule succeed and then fall back</summary>
+
+`--compare` runs the target once. The candidate must be shorter, fit the budget and pass diagnostic checks. Require the assertion first, then a progress line the rule would drop.
 
 ```sh
 ap demo --sample | ap sieve pipe --compare builtin:cargo-pytest-sieve --keep "503 == 200"
 ap demo --sample | ap sieve pipe --compare builtin:cargo-pytest-sieve --keep "Compiling"
 ```
 
-Expect `selected` first, then `missing_signal` with the standard digest. `--keep` constrains the candidate. The standard digest may omit the line as well, so inspect the original when needed. `pipe` writes a local archive and usage event and cannot infer the upstream exit code. See [replay and piping](docs/REPLAY.md) for UTF-8 on Windows.
+Expect `selected` first, then `missing_signal` with the standard digest. `--keep` constrains the candidate. The standard digest can also omit a line. Use `ap sieve peek ID --lines 40:70` to inspect the original. `pipe` writes a local archive and usage event and cannot infer the upstream exit code. Windows PowerShell 5.1 can change pipe bytes. See the [replay guide](docs/REPLAY.md).
 
-## Choose where to improve the process
+</details>
+
+<details>
+<summary>Generate a local report, replay an encoding error or run from source</summary>
+
+Run `cmd.exe /d /c ".\ap.exe demo --html > report.html"` in Windows PowerShell or `./ap demo --html > report.html` on Linux and macOS. Open the saved file. With Python installed, `ap demo --python` reproduces an encoding failure. From source, run `cargo run --locked --bin ap -- demo`.
+
+</details>
+
+## Make the improvement reusable
+
+**Model builders improve the model. We improve the environment it works in and the steps it takes.**
+
+We call this approach **process RSI (recursive self-improvement)**. Turn rework into a replayable example, compare two rules on the same input and reuse the one you can verify. The next counterexample improves both the rule and its tests. You choose which changes to keep. Model weights stay untouched.
 
 | Layer | Where to start | How to check it |
 |---|---|---|
