@@ -1,5 +1,13 @@
 # Changelog
 
+## v3.0.0
+
+- First stable release of the process RSI workflow. Run `ap demo` offline, inspect the HTML report or pipe the built-in fixture from `ap demo --sample` to your own checks.
+- Compare a local tool rule with the standard digest on one command or stream using `ap sieve run|pipe --compare NAME`. Require literal evidence with repeatable `--keep TEXT`. Unchanged, larger or rejected candidates leave the default digest intact.
+- Measure comparisons, selections and additional bytes avoided by harness and model family in `ap gain --observed`. Existing statistics remain readable. No new runtime dependencies.
+- Includes Windows PowerShell UTF-8 file reads, installation and PATH diagnostics, pytest totals, source-line detail deduplication and Rust panic context fixes since the Windows preview.
+- Keep existing CLI usage. Try the [replay guide](docs/REPLAY.md) before changing any host configuration.
+
 ## v3.0.0-rc.1
 - feat(v3,process-rsi): introduce the 3-layer Open Process-RSI Kernel (`ap init`, `ap relay`, `ap gain`, `ap atlas`, `ap undo`, `ap exec`, `ap mine`, `ap mod`) while preserving all specialist and compatibility commands.
 - feat(relay): add `ap relay pack|show|resume` emitting deterministic `<=1,500`-char `.ap/RELAY.md` + `.ap/relay.json` handoff capsules and harness-native boot snippets across `antigravity`, `codex`, `pi`, `claude`, `opencode`, and `clipboard`, with strict `--dir` relative subpath & symlink-traversal validation (`--dir` safe on macOS `/var -> /private/var` tempdirs).

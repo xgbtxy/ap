@@ -366,6 +366,166 @@ fn fallback_is_visible_and_not_counted_as_a_match() {
     assert_eq!(report["rows"][0]["mod_applied"], 0);
 }
 
+const FILTER: &str = "builtin:cargo-pytest-sieve";
+
+#[test]
+fn compare_uses_one_input_preserves_required_text_and_accounts_for_both_decisions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let standard = pipe(dir, &[], LOG);
+    let live = pipe(
+        dir,
+        &[
+            "--compare",
+            FILTER,
+            "--keep",
+            "503 == 200",
+            "--keep",
+            "backoff 8200ms",
+        ],
+        LOG,
+    );
+    assert_eq!(live["id"], standard["id"]);
+    let pair = &live["comparison"];
+    assert_eq!(pair["decision"], "selected");
+    assert_eq!(pair["baseline_bytes"], standard["digest_bytes"]);
+    assert_eq!(pair["candidate_bytes"], live["digest_bytes"]);
+    assert_eq!(pair["required"], 2);
+    assert!(live["rendered"].as_str().unwrap().contains("503 == 200"));
+    let lost = pipe(dir, &["--compare", FILTER, "--keep", "Compiling"], LOG);
+    assert_eq!(lost["comparison"]["decision"], "missing_signal");
+    assert_eq!(lost["rendered"], standard["rendered"]);
+    let absent = pipe(
+        dir,
+        &["--compare", FILTER, "--keep", "absent-check-value"],
+        LOG,
+    );
+    assert_eq!(absent["comparison"]["decision"], "missing_input");
+    assert_eq!(absent["rendered"], standard["rendered"]);
+    let same = pipe(dir, &["--compare", FILTER], b"already compact\n");
+    assert_eq!(same["comparison"]["decision"], "unchanged");
+    assert!(same["comparison"]["candidate_bytes"].is_null());
+    assert!(standard.get("comparison").is_none());
+    let report = json(
+        command(dir)
+            .args(["gain", "--observed", "--json"])
+            .output()
+            .unwrap(),
+    );
+    let row = &report["rows"][0];
+    assert_eq!(row["calls"], 5);
+    assert_eq!(row["harness"], "pi");
+    assert_eq!(row["model_family"], "gpt");
+    assert_eq!(row["compared"], 4);
+    assert_eq!(row["selected"], 1);
+    assert_eq!(
+        row["bytes_avoided"],
+        standard["digest_bytes"].as_u64().unwrap() - live["digest_bytes"].as_u64().unwrap()
+    );
+    let stats = std::fs::read_to_string(dir.join("stats/stats.jsonl")).unwrap();
+    assert!(!stats.contains("absent-check-value") && !stats.contains("503 == 200"));
+}
+
+#[test]
+fn compare_requires_a_gain_against_standard_and_a_real_archive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let mut log = LOG.to_vec();
+    for n in 0..10 {
+        writeln!(log, "note: item {n} that can be skipped in compiler output").unwrap();
+    }
+    let base = pipe(d, &[], &log);
+    let result = pipe(d, &["--compare", FILTER], &log);
+    let pair = &result["comparison"];
+    assert_eq!(pair["decision"], "no_gain");
+    assert!(pair["candidate_bytes"].as_u64().unwrap() > base["digest_bytes"].as_u64().unwrap());
+    assert_eq!(result["rendered"], base["rendered"]);
+    let short = pipe(d, &["--compare", FILTER, "--inline-budget", "420"], LOG);
+    assert_eq!(short["comparison"]["decision"], "budget");
+    assert!(short["digest_bytes"].as_u64().unwrap() <= 420);
+    let broken = d.join("broken");
+    std::fs::create_dir(&broken).unwrap();
+    std::fs::write(broken.join("sieve"), b"not a directory").unwrap();
+    let result = pipe(&broken, &["--compare", FILTER], LOG);
+    assert_eq!(result["mode"], "unarchived");
+    assert!(result.get("comparison").is_none());
+}
+
+#[test]
+fn compare_runs_child_once_and_rejects_conflicting_options_before_startup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    std::fs::write(d.join("input.txt"), LOG).unwrap();
+    #[cfg(windows)]
+    let child = &[
+        "cmd.exe",
+        "/d",
+        "/c",
+        "type input.txt & echo run>>runs & exit /b 9",
+    ];
+    #[cfg(not(windows))]
+    let child = &["sh", "-c", "cat input.txt; echo run >> runs; exit 9"];
+    for args in [
+        &["--compare", FILTER, "--mod", FILTER][..],
+        &["--compare", FILTER, "--keep", " "],
+        &["--compare", "missing-mod"],
+        &["--keep", "503"],
+    ] {
+        let r = command(d)
+            .args(["sieve", "run"])
+            .args(args)
+            .arg("--")
+            .args(child)
+            .output()
+            .unwrap();
+        assert_eq!(r.status.code(), Some(2), "{args:?}");
+        assert!(!d.join("runs").exists());
+    }
+    let r = command(d)
+        .args(["sieve", "run", "--compare", FILTER, "--json", "--"])
+        .args(child)
+        .output()
+        .unwrap();
+    assert_eq!(r.status.code(), Some(9), "{r:?}");
+    let data: Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert_eq!(data["exit_code"], 9);
+    assert_eq!(data["comparison"]["decision"], "selected");
+    assert_eq!(
+        std::fs::read_to_string(d.join("runs"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    assert_eq!(
+        std::fs::read(
+            d.join("sieve")
+                .join(format!("{}.raw", data["id"].as_str().unwrap()))
+        )
+        .unwrap(),
+        LOG
+    );
+}
+
+#[test]
+fn demo_sample_can_be_piped_to_a_real_comparison() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let sample = command(d).args(["demo", "--sample"]).output().unwrap();
+    assert!(sample.status.success());
+    assert_eq!(
+        String::from_utf8(sample.stdout.clone()).unwrap(),
+        String::from_utf8_lossy(LOG).replace("\r\n", "\n")
+    );
+    assert!(!d.join("stats").exists() && !d.join("sieve").exists());
+    let result = pipe(
+        d,
+        &["--compare", FILTER, "--keep", "503 == 200"],
+        &sample.stdout,
+    );
+    assert_eq!(result["comparison"]["decision"], "selected");
+}
+
 #[test]
 fn pytest_parametrized_failures_count_once_and_unrelated_prose_stays_generic() {
     let tmp = tempfile::tempdir().unwrap();

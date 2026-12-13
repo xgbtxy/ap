@@ -6,6 +6,20 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 const SAMPLE: &str = include_str!("../mods/tools/cargo-pytest-sieve/fixtures/before.txt");
+
+pub fn print_sample() -> i32 {
+    match std::io::stdout()
+        .lock()
+        .write_all(SAMPLE.replace("\r\n", "\n").as_bytes())
+    {
+        Ok(()) => 0,
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => 0,
+        Err(e) => {
+            eprintln!("[ap demo] {e}");
+            1
+        }
+    }
+}
 const SIGNALS: [&str; 4] = [
     "retry::tests::backoff_caps_at_deadline",
     "test_gateway.py::test_upstream_retry",
@@ -130,7 +144,7 @@ fn measure(python: bool) -> Result<Replay, String> {
         && standard.text.contains("failed=2,")
         && filtered.passed()
         && filtered.mode == format!("mod:{BUILTIN}")
-        && filtered.bytes < input.len()
+        && filtered.bytes < standard.bytes
         && standard.bytes < input.len()
         && encoding.as_ref().map_or(true, |e| {
             e.direct_exit != 0 && e.unicode_error && e.ap_exit == 0 && e.utf8_output
@@ -198,7 +212,25 @@ fn render(r: &Replay, html: bool, zh: bool) -> String {
         (pick("Standard digest", "默认摘要"), &r.standard),
         (pick("Explicit tool Mod", "指定工具 Mod"), &r.filtered),
     ];
-    let next = "ap sieve run -- cargo test";
+    let next = "ap sieve run --compare builtin:cargo-pytest-sieve -- cargo test";
+    let difference = if r.filtered.bytes < r.standard.bytes {
+        format!(
+            "{} {} B{}",
+            pick("The rule returns", "与默认摘要相比，工具规则少返回"),
+            r.standard.bytes - r.filtered.bytes,
+            pick(" less than the standard digest.", "。")
+        )
+    } else {
+        pick(
+            "The rule did not shorten the digest.",
+            "工具规则没有缩短摘要。",
+        )
+        .to_owned()
+    };
+    let policy = pick(
+        "Use --compare on your own command to try both on one run. Protect a literal with --keep.",
+        "用 --compare 在同一次运行里比较两份摘要，用 --keep 指定必须保留的文字。",
+    );
     if !html {
         let mut out = format!("ap {}   /   {verdict}\n{title}\n{source}\n", r.version);
         for (name, sample) in rows {
@@ -212,7 +244,7 @@ fn render(r: &Replay, html: bool, zh: bool) -> String {
             ));
         }
         out.push_str(&format!(
-            "\n{}\n\n{python}\n{note}\n\n{}   {next}",
+            "\n{}\n\n{difference} {policy}\n{python}\n{note}\n\n{}   {next}",
             r.standard.text,
             pick("Try in a Rust project", "在 Rust 项目中试用")
         ));
@@ -244,8 +276,8 @@ fn render(r: &Replay, html: bool, zh: bool) -> String {
     format!(
         r#"<!doctype html><html lang="{lang}"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>ap · {title}</title><style>{style}</style><main>
 <header><strong>ap<span>_</span></strong><small>LOCAL REPLAY / v{}</small><b class="{status}">{verdict}</b></header>
-<h1>{title}</h1><p>{source}</p><section>{cards}</section><aside>{python}</aside>
-<footer>{note}</footer><p>{}　<code>{next}</code></p></main></html>"#,
+<h1>{title}</h1><p>{source}</p><section>{cards}</section><aside>{difference} {policy}</aside>
+<footer>{note}<br>{python}</footer><p>{}　<code>{next}</code></p></main></html>"#,
         r.version,
         pick("Try in a Rust project", "在 Rust 项目中试用")
     )

@@ -15,7 +15,7 @@ members = [
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "3.0.0-rc.1"
+version = "3.0.0"
 edition = "2021"
 rust-version = "1.80"
 license = "MIT"
@@ -54,7 +54,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Windows-first coding agent tools for shell execution, test log replay and local diagnostics"
+description = "Local CLI and MCP server for coding agents. Run tools, inspect failures and compare workflows on the same input."
 default-run = "ap"
 
 [[bin]]

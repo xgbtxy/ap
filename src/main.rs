@@ -37,7 +37,7 @@ use clap::{Parser, Subcommand};
 #[command(
     name = "ap",
     version,
-    about = "Windows-first tools for coding agents. Replay a failure, keep test diagnostics, and inspect local results."
+    about = "Improve how coding agents work. Run a command once, compare its output, and keep the evidence."
 )]
 struct TopCli {
     #[command(subcommand)]
@@ -48,6 +48,9 @@ struct TopCli {
 enum TopCmd {
     /// Replay a mixed test log offline without configuring an agent
     Demo {
+        /// Print only the built-in UTF-8 log for a local pipeline, without archiving it
+        #[arg(long, conflicts_with_all = ["json","html","python","zh"])]
+        sample: bool,
         /// Print the measurements as JSON
         #[arg(long, conflicts_with = "html")]
         json: bool,
@@ -95,7 +98,7 @@ enum TopCmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Inspect output sizes with --observed or see estimated savings
+    /// Inspect same-run comparisons by harness and model with --observed
     #[command(name = "gain", visible_alias = "stats")]
     Stats {
         #[arg(long)]
@@ -384,17 +387,7 @@ fn dispatch_primitive(name: &str, tail_args: &[String]) -> Option<i32> {
             let code = ap_sieve::run_cli_with(&sub_argv, runtime_filter::load, |result| {
                 measured = true;
                 if !from_mcp && !cfg!(test) {
-                    stats::record_event_ex(
-                        "sieve",
-                        result.raw_bytes as u64,
-                        result.digest_bytes as u64,
-                        0,
-                        0,
-                        &result.mode,
-                        result.exit_code == 0,
-                        t0.elapsed().as_millis() as u64,
-                        None,
-                    );
+                    stats::record_sieve(result, t0.elapsed().as_millis() as u64);
                 }
             });
             if measured {
@@ -562,7 +555,9 @@ fn main() {
     };
 
     let code = match cli.cmd {
+        TopCmd::Demo { sample: true, .. } => replay::print_sample(),
         TopCmd::Demo {
+            sample: false,
             json,
             html,
             python,

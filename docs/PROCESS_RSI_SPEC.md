@@ -1,4 +1,4 @@
-# Process-RSI Technical Specification (`ap` v3.0.0-rc1)
+# Process-RSI Technical Specification (`ap` v3.0.0)
 
 [Replay and live filter selection](REPLAY.md)
 
@@ -52,6 +52,12 @@ ap gain [--json] [--reset] [--since-hours <N>] [--home <DIR>]
 Combines local `stats.jsonl` savings (tail-bounded at `32 MiB` / `250,000` events) with `compute_cross_harness_gain` (`harnesses_detected`, `prompt_cache_hit_pct`, `cache_savings_usd`, `total_tokens`, `turns_with_usage`, `kv_cache_cold_drops`, `prevented_derailments`, plus per-event `64 KiB`-capped `context_tokens_saved`, `context_usd_saved`, and `context_raw_bytes` so disk scans never inflate USD estimates). Runs 100% locally with zero network calls.
 
 ---
+
+### 2.1 Same-input comparisons
+
+`ap sieve run|pipe --compare NAME [--keep TEXT]...` records one sieve event per call. A successful archive adds optional `baseline_bytes` for the standard digest on this input. The candidate is returned as `mod:NAME` only if the body passes checks and the complete result including the footer is strictly shorter. Ordinary and historical records need no such field. Comparison metrics contain neither raw text nor match literals.
+
+`ap gain --observed --json` groups by caller-supplied harness, model family and command. `compared` counts sieve events with a baseline, `selected` counts accepted candidates within them and `bytes_avoided` sums the decrease from each corresponding standard digest. These metrics do not estimate billing. See [decisions and rollback](REPLAY.md#compare-two-digests-on-a-single-run).
 
 ## 3. Local Process-RSI Friction Miner (`ap mine`)
 

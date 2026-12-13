@@ -1,4 +1,4 @@
-# `ap` v3.0.0-rc1 System Architecture
+# `ap` v3.0.0 System Architecture
 
 [English](./ARCHITECTURE.md) · [简体中文](./ARCHITECTURE.zh-CN.md) · [Process-RSI Spec](./PROCESS_RSI_SPEC.md) · [Design Thesis](./DESIGN.md) · [R&D Handbook](./HANDBOOK.md) · [Benchmarks](./BENCHMARKS.md)
 
