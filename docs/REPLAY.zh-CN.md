@@ -5,18 +5,27 @@
 ## 先确认正在运行哪个版本
 
 ```powershell
-Get-Command ap
+Get-Command ap -All
 ap --version
 ap demo --help
 ```
 
 开发预览与其他构建可能共用版本号。若找不到 demo，在本分支根目录用 `cargo build --locked --release --bin ap` 构建，再直接运行 `.\target\release\ap.exe demo --zh`。如果设置了 CARGO_TARGET_DIR，请使用该目录中的 release 二进制。无需替换全局安装。
 
-要对照预览版和 `ap init` 安装的副本，在预览版源码根目录运行 `cargo run --locked --bin ap -- doctor --json`。检查对象是 `~/.local/bin/ap`（Windows 下为 `ap.exe`），终端可能会选中其他副本。`global_bin_demo_help_ok` 表示 `demo --help` 是否正常退出，无法检查时为 `null`。`global_bin_up_to_date` 只有在版本号一致且帮助命令成功时才为真。可按 `global_bin_hint` 的提示处理。检查不会运行回放或更改安装。副本缺失或过旧不影响核心健康检查结果。
+在这份源码根目录运行 `cargo run --locked --release --bin ap -- doctor --json`，对比当前构建与 `ap init` 安装在 `~/.local/bin` 的副本。可下载的 Windows 预览版早于文件和 PATH 检查，旧报告缺少字段时表示未做对应检查。
+
+| 字段 | 含义 |
+|---|---|
+| `global_bin_demo_help_ok` | 安装的副本能否正常执行 `demo --help`。 |
+| `global_bin_matches_running` | 两条路径是否指向同一程序，或文件内容是否逐字节一致。即使源码相同，调试构建与发布构建也可能不同。 |
+| `global_bin_first_on_path` | PATH 中找到的首个 ap 文件是否指向安装位置。独立副本即使内容相同，优先顺序仍可能不同。别名、函数或自定义扩展名顺序请在当前 Shell 中核对。 |
+| `global_bin_up_to_date` | 版本号、帮助命令和文件对比是否都通过。只与本地运行的构建比较，不联网查版本。 |
+
+前三项无法核对时返回 `null`。可按 `global_bin_hint` 提示处理，或直接用完整路径运行目标程序。诊断不更改安装，也不影响核心健康状态。下次全局运行 `ap init` 时，若安装位置在 PATH 中未排第一，生成的规则和技能会写入安装路径。Windows 规则按 PowerShell 语法调用带引号的路径，Bash 示例保留 Bash 引号语法。
 
 ## pytest
 
-**一个可以从测试入手的 PR**。在 Windows x64 预览版 3.0.0-rc.1 上，pytest 连续打印两条失败时，第二条有时既被当作上一条的上下文，又被单独显示。
+Windows x64 预览包 3.0.0-rc.1 有时会把相邻两条断言中的第二条打印两次。主干已在 [PR #29](https://github.com/xgbtxy/ap/pull/29) 修复。可用同一示例核对手头的构建。
 
 在有 pytest 的独立空目录放入预览版 `ap.exe`，把下面的代码保存为 `test_sums.py`。本例用 pytest 9.2.0，关闭第三方插件自动加载。请在新的 PowerShell 窗口中先运行 `$env:PYTEST_DISABLE_PLUGIN_AUTOLOAD = "1"`。
 
@@ -43,7 +52,7 @@ $LASTEXITCODE
 
 两次都应返回 1，包含 100 个通过和 2 个失败。看摘要的 `Failure Details` 区域，找带 `assert 3 == 4` 的那条原始行号。我们看到了同一个行号两次。行号随环境变化。
 
-回归测试可以从 [ap-sieve](../crates/ap-sieve/src/lib.rs) 开始。验收时，同一原始行号在详情里只出现一次，两条失败名称和断言都保留。如果同一段文字出现在两个不同的原始行号上，两行都应保留。不要提交本机日志。
+[修复后的摘要](../crates/ap-sieve/src/lib.rs)应让同一原始行号在详情里只出现一次，两条失败名称和断言都保留。如果同一段文字出现在两个不同的原始行号上，两行都应保留。
 
 ## 两个能重放的例子
 

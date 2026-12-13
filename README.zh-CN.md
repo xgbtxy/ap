@@ -54,7 +54,7 @@ ap gain --observed --since-hours 24
 
 ## 接入你使用的 Agent
 
-先运行 `ap doctor --json`，再决定是否更改配置。直接用命令行无需初始化。`ap init` 可以写入规则和技能，Hook 和 MCP 有独立开关。先看 `ap init --help`，按需选择。
+先运行 `ap doctor --json`。有多个副本时，先[确认正在运行哪个版本](docs/REPLAY.zh-CN.md#先确认正在运行哪个版本)，再决定是否更改配置。直接用命令行无需初始化。`ap init` 可以写入规则和技能，Hook 和 MCP 有独立开关。先看 `ap init --help`，按需选择。
 
 | 宿主 | 第一项检查 |
 |---|---|
@@ -68,7 +68,7 @@ ap gain --observed --since-hours 24
 
 你最想让 ap 先解决哪个问题？欢迎[说说你卡住的那一步](https://github.com/xgbtxy/ap/issues/new?template=windows-feedback.yml)，也欢迎直接提 PR。一个能复现问题的小测试就很有用。
 
-- **pytest 相邻报错**。[复现一行断言被打印两次](docs/REPLAY.zh-CN.md#pytest)。欢迎先提一个回归测试，再一起改摘要。
+- **pytest 相邻报错**。用同一组断言[对比预览包和主干的修复结果](docs/REPLAY.zh-CN.md#pytest)。
 - **中文管道**。用中文测试名给 Windows PowerShell 5.1 和 PowerShell 7 加回放测试，检查传入的原文和归档是否逐字节一致。
 - **Pester 5**。给[工具 Mod](mods/tools/) 加一组虚构的测试输出，试着滤掉重复的成功行，保留失败名称、期望值、实际值和行号。
 

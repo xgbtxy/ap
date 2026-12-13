@@ -166,20 +166,83 @@ fn posix(p: &Path) -> String {
         .replace('\\', "/")
 }
 
-fn which_exists(bin: &str) -> bool {
-    let path_var = std::env::var_os("PATH").unwrap_or_default();
+fn first_bin_on_path(bin: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
-        if dir.join(bin).is_file() {
-            return true;
+        if dir.as_os_str().is_empty() {
+            continue;
         }
+        // PowerShell can select a script alongside the native executable.
         #[cfg(windows)]
-        for ext in ["exe", "cmd", "bat", "ps1"] {
-            if dir.join(format!("{bin}.{ext}")).is_file() {
-                return true;
+        for ext in ["ps1", "com", "exe", "bat", "cmd"] {
+            let file = dir.join(format!("{bin}.{ext}"));
+            if file.is_file() {
+                return Some(file);
             }
         }
+        let file = dir.join(bin);
+        if file.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if !file
+                    .metadata()
+                    .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+                {
+                    continue;
+                }
+            }
+            return Some(file);
+        }
     }
-    false
+    None
+}
+
+// A separate copy can diverge on the next upgrade even if its bytes match today.
+fn installed_first_on_path(installed: &Path) -> Option<bool> {
+    let first = first_bin_on_path("ap")?;
+    Some(first.canonicalize().ok()? == installed.canonicalize().ok()?)
+}
+
+// The global routing block targets the host shell. Embedded skill examples use Bash.
+fn installed_command(path: &str, powershell: bool) -> String {
+    if path
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "/-._:".contains(c))
+    {
+        return path.to_owned();
+    }
+    if powershell {
+        format!("& '{}'", path.replace('\'', "''"))
+    } else {
+        format!("'{}'", path.replace('\'', r"'\''"))
+    }
+}
+
+fn matching_executables(running: &Path, installed: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    if running.canonicalize()? == installed.canonicalize()? {
+        return Ok(true);
+    }
+    let mut left = fs::File::open(running)?;
+    let mut right = fs::File::open(installed)?;
+    let mut remaining = left.metadata()?.len();
+    if remaining != right.metadata()?.len() {
+        return Ok(false);
+    }
+    // Avoid buffering two entire binaries or treating matching sizes as identity.
+    let mut a = [0; 32 * 1024];
+    let mut b = [0; 32 * 1024];
+    while remaining > 0 {
+        let n = remaining.min(a.len() as u64) as usize;
+        left.read_exact(&mut a[..n])?;
+        right.read_exact(&mut b[..n])?;
+        if a[..n] != b[..n] {
+            return Ok(false);
+        }
+        remaining -= n as u64;
+    }
+    Ok(true)
 }
 
 fn normalize_harness_alias(raw: &str) -> Option<&'static str> {
@@ -219,7 +282,7 @@ fn resolve_requested_harnesses(
         let mut found = Vec::new();
         for sp in HARNESS_SPECS {
             let has_path = sp.probe_paths.iter().any(|p| home.join(p).exists());
-            let has_bin = check_path_bins && which_exists(sp.cli_bin);
+            let has_bin = check_path_bins && first_bin_on_path(sp.cli_bin).is_some();
             if has_path || has_bin {
                 found.push(sp.id);
             }
@@ -288,7 +351,7 @@ fn upsert_fenced_block(md_path: &Path, block: &str) -> &'static str {
         ))
         .unwrap();
         if pat.is_match(&orig) {
-            let updated = pat.replacen(&orig, 1, block).to_string();
+            let updated = pat.replacen(&orig, 1, regex::NoExpand(block)).to_string();
             let _ = fs::write(md_path, updated);
             return "updated";
         }
@@ -2068,19 +2131,8 @@ pub fn cmd_init_with_out(
     }
 
     let global_bin_posix = posix(&global_bin);
-    let ap_on_path = which_exists("ap");
-    let ap_cmd_str = if ap_on_path {
-        "ap".to_string()
-    } else if global_bin_posix.contains(' ') {
-        format!("\"{global_bin_posix}\"")
-    } else {
-        global_bin_posix.clone()
-    };
-    let skill_cmd_rewrite = if ap_on_path {
-        None
-    } else {
-        Some(ap_cmd_str.as_str())
-    };
+    let pin_path = installed_first_on_path(&global_bin) != Some(true);
+    let skill_command = pin_path.then(|| installed_command(&global_bin_posix, false));
 
     let mut skill_targets: Vec<PathBuf> = vec![home.join(".agents").join("skills")];
     let mut rule_targets: Vec<PathBuf> = Vec::new();
@@ -2103,7 +2155,7 @@ pub fn cmd_init_with_out(
     }
 
     for st in &skill_targets {
-        if let Err(e) = write_skill_folders(st, &selected, skill_cmd_rewrite) {
+        if let Err(e) = write_skill_folders(st, &selected, skill_command.as_deref()) {
             eprintln!("[ap init] {e}");
             return 1;
         }
@@ -2111,7 +2163,8 @@ pub fn cmd_init_with_out(
 
     let mut wired_rules = Vec::new();
     if !no_rules {
-        let block = render_fenced_agents_block(&ap_cmd_str, &selected);
+        let rule_command = pin_path.then(|| installed_command(&global_bin_posix, cfg!(windows)));
+        let block = render_fenced_agents_block(rule_command.as_deref().unwrap_or("ap"), &selected);
         if rule_targets.is_empty() {
             rule_targets.push(home.join(".agents").join("AGENTS.md"));
         }
@@ -3321,8 +3374,18 @@ pub fn cmd_doctor_ex(as_json: bool, bench: bool) -> i32 {
     });
     let version_matches =
         global_bin_version.as_deref() == Some(concat!("ap ", env!("CARGO_PKG_VERSION")));
-    let global_bin_up_to_date = version_matches && global_bin_demo_help_ok == Some(true);
-    let global_bin_hint = match global_bin_demo_help_ok {
+    let global_bin_matches_running = if installed {
+        std::env::current_exe()
+            .and_then(|exe| matching_executables(&exe, &global_bin))
+            .ok()
+    } else {
+        None
+    };
+    let global_bin_first_on_path = installed_first_on_path(&global_bin);
+    let global_bin_up_to_date = version_matches
+        && global_bin_demo_help_ok == Some(true)
+        && global_bin_matches_running == Some(true);
+    let build_hint = match global_bin_demo_help_ok {
         Some(false) => Some(
             "The installed copy failed `demo --help`. From the preview source root, run \
              `cargo run --locked --bin ap -- demo`.",
@@ -3330,10 +3393,25 @@ pub fn cmd_doctor_ex(as_json: bool, bench: bool) -> i32 {
         Some(true) if !version_matches => {
             Some("The installed version differs from this build. Check which copy your shell runs.")
         }
+        Some(true) if global_bin_matches_running == Some(false) => Some(
+            "Same version, different executable files. Run the intended build by its full path.",
+        ),
+        Some(true) if global_bin_matches_running.is_none() => {
+            Some("Could not compare the installed and running executable files.")
+        }
         None if installed => Some(
             "Could not verify the installed copy. Check `--version` and `demo --help` directly.",
         ),
         _ => None,
+    };
+    let path_hint = (global_bin_first_on_path == Some(false)).then_some(if cfg!(windows) {
+        "Another ap comes first on PATH. Check PowerShell with `Get-Command ap -All`."
+    } else {
+        "Another ap comes first on PATH. Check your shell with `command -v ap`."
+    });
+    let global_bin_hint = match (build_hint, path_hint) {
+        (Some(a), Some(b)) => Some(format!("{a} {b}")),
+        (a, b) => a.or(b).map(str::to_owned),
     };
 
     let mcp_candidates = [
@@ -3415,6 +3493,8 @@ pub fn cmd_doctor_ex(as_json: bool, bench: bool) -> i32 {
             "detected_agents": detected,
             "global_bin_version": global_bin_version,
             "global_bin_demo_help_ok": global_bin_demo_help_ok,
+            "global_bin_matches_running": global_bin_matches_running,
+            "global_bin_first_on_path": global_bin_first_on_path,
             "global_bin_hint": global_bin_hint,
             "global_bin_up_to_date": global_bin_up_to_date,
             "wired_mcp_count": wired_mcp_count,
@@ -3641,6 +3721,31 @@ pub fn cmd_status(dir_opt: Option<&str>, home_opt: Option<&str>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_commands_retain_literal_path_characters() {
+        let path = "a user's $tools/ap";
+        assert_eq!(installed_command(path, true), "& 'a user''s $tools/ap'");
+        assert_eq!(installed_command(path, false), r"'a user'\''s $tools/ap'");
+        assert_eq!(installed_command("bin/ap", true), "bin/ap");
+    }
+
+    #[test]
+    fn build_comparison_checks_equal_length_files_to_the_end() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("running");
+        let b = tmp.path().join("installed");
+        let mut bytes = vec![0; 65537];
+        fs::write(&a, &bytes).unwrap();
+        assert!(matching_executables(&a, &b).is_err());
+        fs::write(&b, &bytes).unwrap();
+        assert!(matching_executables(&a, &b).unwrap());
+        *bytes.last_mut().unwrap() = 1;
+        fs::write(&b, &bytes).unwrap();
+        assert!(!matching_executables(&a, &b).unwrap());
+        fs::write(&b, &bytes[..65536]).unwrap();
+        assert!(!matching_executables(&a, &b).unwrap());
+    }
 
     #[test]
     fn toml_mcp_upsert_and_remove_preserves_existing_tables() {
