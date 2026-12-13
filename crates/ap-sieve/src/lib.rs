@@ -73,6 +73,14 @@ pub struct DigestCacheEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Comparison {
+    pub decision: String,
+    pub baseline_bytes: usize,
+    pub candidate_bytes: Option<usize>,
+    pub required: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SieveResult {
     pub id: String,
     pub mode: String,
@@ -84,6 +92,8 @@ pub struct SieveResult {
     pub raw_tokens_est: usize,
     pub digest_tokens_est: usize,
     pub rendered: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<Comparison>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,6 +120,12 @@ enum SubCmd {
         /// Apply a named local tool filter (ap only). Omit to use the standard digest.
         #[arg(long = "mod", value_name = "NAME")]
         tool_mod: Option<String>,
+        /// Compare a tool Mod with the standard digest on one run. Pick it only if shorter.
+        #[arg(long, value_name = "NAME", conflicts_with = "tool_mod")]
+        compare: Option<String>,
+        /// Require this literal in both input and candidate. Repeat for more checks.
+        #[arg(long, value_name = "TEXT", requires = "compare")]
+        keep: Vec<String>,
         #[arg(long)]
         json: bool,
         /// Maximum inline digest byte budget (UTF-8 safe, default: 8800 bytes / <8.8 KB)
@@ -123,6 +139,12 @@ enum SubCmd {
         /// Apply a named local tool filter (ap only). Omit to use the standard digest.
         #[arg(long = "mod", value_name = "NAME", conflicts_with_all = ["lines", "section", "query"])]
         tool_mod: Option<String>,
+        /// Compare a tool Mod with the standard digest on the same input.
+        #[arg(long, value_name = "NAME", conflicts_with_all = ["tool_mod", "lines", "section", "query"])]
+        compare: Option<String>,
+        /// Require this literal in both input and candidate. Repeat for more checks.
+        #[arg(long, value_name = "TEXT", requires = "compare")]
+        keep: Vec<String>,
         #[arg(long, default_value = "stdin")]
         label: String,
         /// Maximum inline digest byte budget (UTF-8 safe, default: 8800 bytes / <8.8 KB)
@@ -3838,6 +3860,7 @@ pub fn compress_with_filter(
             return SieveResult {
                 id: String::new(),
                 mode: "unarchived".into(),
+                comparison: None,
                 exit_code,
                 raw_bytes,
                 digest_bytes: rendered.len(),
@@ -3849,44 +3872,12 @@ pub fn compress_with_filter(
         }
     };
 
-    // Always archive the original, never the transformed result. Do not present a
-    // verified fixture as a live match unless the current input really changed.
     let mut filter_status = String::new();
     if let Some(f) = filter {
-        let cleaned = strip_ansi(raw_text);
-        let body = (f.apply)(&cleaned);
-        let footer = format!(
-            "[sieve id={item_id} | mod={} | exit={exit_code} | peek: ap sieve peek {item_id}]",
-            f.name
-        );
-        let kept = f
-            .preserve
-            .iter()
-            .all(|signal| !cleaned.contains(signal) || body.contains(signal));
-        let status = if body.trim().is_empty() || !kept {
-            "rejected"
-        } else if body.trim_end() == cleaned.trim_end() {
-            "unchanged"
-        } else if body.len().saturating_add(1 + footer.len()) > budget.min(raw_bytes) {
-            "budget"
-        } else if !kept_diagnostics(&cleaned, &body) {
-            "diagnostic"
-        } else {
-            let rendered = format!("{body}\n{footer}");
-            let digest_bytes = rendered.len();
-            return SieveResult {
-                id: item_id,
-                mode: format!("mod:{}", f.name),
-                exit_code,
-                raw_bytes,
-                digest_bytes,
-                saved_pct: ((1.0 - digest_bytes as f64 / raw_bytes as f64) * 1000.0).round() / 10.0,
-                raw_tokens_est: est_tokens(raw_text),
-                digest_tokens_est: est_tokens(&rendered),
-                rendered,
-            };
-        };
-        filter_status = format!(" | mod={} fallback={status}", f.name);
+        match try_filter(&item_id, raw_text, exit_code, budget, f, &[]) {
+            Ok(result) => return result,
+            Err(status) => filter_status = format!(" | mod={} fallback={status}", f.name),
+        }
     }
 
     if raw_bytes <= PASSTHROUGH_BYTES && raw_bytes.saturating_add(96) <= budget {
@@ -3898,6 +3889,7 @@ pub fn compress_with_filter(
         return SieveResult {
             id: item_id,
             mode: "passthrough".to_string(),
+            comparison: None,
             exit_code,
             raw_bytes,
             digest_bytes,
@@ -3954,6 +3946,7 @@ pub fn compress_with_filter(
     SieveResult {
         id: item_id,
         mode: kind,
+        comparison: None,
         exit_code,
         raw_bytes,
         digest_bytes: dig_bytes,
@@ -3962,6 +3955,61 @@ pub fn compress_with_filter(
         digest_tokens_est: dig_tok,
         rendered,
     }
+}
+
+// The two renderers share the one existing archive. Never re-run the child,
+// re-index the log or count an unsuccessful filter as a measured candidate.
+fn try_filter(
+    id: &str,
+    raw: &str,
+    exit_code: i32,
+    budget: usize,
+    f: &ToolFilter,
+    keep: &[String],
+) -> Result<SieveResult, &'static str> {
+    let cleaned = strip_ansi(raw);
+    if keep.iter().any(|s| !cleaned.contains(s)) {
+        return Err("missing_input");
+    }
+    let body = (f.apply)(&cleaned);
+    // Test the body before adding metadata. A match in a footer proves nothing.
+    if keep.iter().any(|s| !body.contains(s)) {
+        return Err("missing_signal");
+    }
+    if body.trim().is_empty()
+        || f.preserve
+            .iter()
+            .any(|s| cleaned.contains(s) && !body.contains(s))
+    {
+        return Err("rejected");
+    }
+    if body.trim_end() == cleaned.trim_end() {
+        return Err("unchanged");
+    }
+    let footer = format!(
+        "[sieve id={id} | mod={} | exit={exit_code} | peek: ap sieve peek {id}]",
+        f.name
+    );
+    if body.len().saturating_add(1 + footer.len()) > budget.min(raw.len()) {
+        return Err("budget");
+    }
+    if !kept_diagnostics(&cleaned, &body) {
+        return Err("diagnostic");
+    }
+    let rendered = format!("{body}\n{footer}");
+    let digest_bytes = rendered.len();
+    Ok(SieveResult {
+        id: id.to_owned(),
+        mode: format!("mod:{}", f.name),
+        exit_code,
+        raw_bytes: raw.len(),
+        digest_bytes,
+        saved_pct: ((1.0 - digest_bytes as f64 / raw.len() as f64) * 1000.0).round() / 10.0,
+        raw_tokens_est: est_tokens(raw),
+        digest_tokens_est: est_tokens(&rendered),
+        rendered,
+        comparison: None,
+    })
 }
 
 fn resolve_json_path<'a>(mut cur: &'a Value, path: &str) -> Option<&'a Value> {
@@ -4227,6 +4275,103 @@ pub fn run_cli(args: &[String]) -> i32 {
     run_cli_with(args, |_| Err("Use ap sieve for tool Mods".into()), |_| {})
 }
 
+struct FilterPlan {
+    filter: Option<ToolFilter>,
+    compare: bool,
+    keep: Vec<String>,
+}
+
+impl FilterPlan {
+    fn resolve(cmd: &SubCmd, load: fn(&str) -> Result<ToolFilter, String>) -> Result<Self, String> {
+        let (name, compare, keep) = match cmd {
+            SubCmd::Run {
+                tool_mod,
+                compare,
+                keep,
+                ..
+            }
+            | SubCmd::Pipe {
+                tool_mod,
+                compare,
+                keep,
+                ..
+            } => (
+                tool_mod.as_ref().or(compare.as_ref()),
+                compare.is_some(),
+                keep.clone(),
+            ),
+            _ => (None, false, vec![]),
+        };
+        if keep.len() > 32 || keep.iter().any(|s| s.trim().is_empty() || s.len() > 512) {
+            return Err(
+                "Use at most 32 nonblank --keep values of up to 512 UTF-8 bytes each".into(),
+            );
+        }
+        Ok(Self {
+            filter: name.map(|s| load(s)).transpose()?,
+            compare,
+            keep,
+        })
+    }
+
+    fn digest(
+        &self,
+        store: &Path,
+        raw: &str,
+        label: &str,
+        code: i32,
+        ms: f64,
+        budget: usize,
+    ) -> SieveResult {
+        let Some(filter) = self.filter.as_ref().filter(|_| self.compare) else {
+            return compress_with_filter(store, raw, label, code, ms, budget, self.filter.as_ref());
+        };
+        let mut result = compress_stream_with_budget(store, raw, label, code, ms, budget);
+        if result.id.is_empty() {
+            return result;
+        }
+        let baseline_bytes = result.digest_bytes;
+        let limit = if budget == 0 {
+            DEFAULT_INLINE_BUDGET_BYTES
+        } else {
+            budget
+        };
+        let (decision, candidate_bytes) =
+            match try_filter(&result.id, raw, code, limit, filter, &self.keep) {
+                Ok(candidate) if candidate.digest_bytes < baseline_bytes => {
+                    result = candidate;
+                    ("selected", Some(result.digest_bytes))
+                }
+                Ok(candidate) => ("no_gain", Some(candidate.digest_bytes)),
+                Err(reason) => (reason, None),
+            };
+        result.comparison = Some(Comparison {
+            decision: decision.into(),
+            baseline_bytes,
+            candidate_bytes,
+            required: self.keep.len(),
+        });
+        result
+    }
+}
+
+fn print_digest(result: &SieveResult, as_json: bool) {
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(result).expect("serializable sieve digest")
+        );
+    } else {
+        if let Some(c) = &result.comparison {
+            eprintln!(
+                "[sieve compare] {} | standard={} B | returned={} B | required={}",
+                c.decision, c.baseline_bytes, result.digest_bytes, c.required
+            );
+        }
+        println!("{}", result.rendered);
+    }
+}
+
 pub fn run_cli_with(
     args: &[String],
     load: fn(&str) -> Result<ToolFilter, String>,
@@ -4244,11 +4389,7 @@ pub fn run_cli_with(
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
     // Resolve before running the user's command or consuming its stdin.
-    let requested = match &cli.subcmd {
-        SubCmd::Run { tool_mod, .. } | SubCmd::Pipe { tool_mod, .. } => tool_mod.as_deref(),
-        _ => None,
-    };
-    let filter = match requested.map(load).transpose() {
+    let plan = match FilterPlan::resolve(&cli.subcmd, load) {
         Ok(filter) => filter,
         Err(e) => {
             eprintln!("[sieve] {e}");
@@ -4257,10 +4398,10 @@ pub fn run_cli_with(
     };
     match cli.subcmd {
         SubCmd::Run {
-            tool_mod: _,
             json: as_json,
             inline_budget,
             cmd,
+            ..
         } => {
             let store = store_dir(&cwd);
             let clean_cmd: Vec<String> = if cmd.first().map(|s| s.as_str()) == Some("--") {
@@ -4324,31 +4465,19 @@ pub fn run_cli_with(
                 .cloned()
                 .collect::<Vec<_>>()
                 .join(" ");
-            let res = compress_with_filter(
-                &store,
-                &combined,
-                &label,
-                code,
-                elapsed_ms,
-                inline_budget,
-                filter.as_ref(),
-            );
+            let res = plan.digest(&store, &combined, &label, code, elapsed_ms, inline_budget);
             observe(&res);
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
-            } else {
-                println!("{}", res.rendered);
-            }
+            print_digest(&res, as_json);
             code
         }
         SubCmd::Pipe {
-            tool_mod: _,
             label,
             inline_budget,
             lines,
             section,
             query,
             json: as_json,
+            ..
         } => {
             let store = store_dir(&cwd);
             let mut raw = String::new();
@@ -4386,6 +4515,7 @@ pub fn run_cli_with(
                         if as_json {
                             let res = SieveResult {
                                 id: entry.meta.key[..10].to_string(),
+                                comparison: None,
                                 mode,
                                 exit_code: 0,
                                 raw_bytes: raw.len(),
@@ -4411,14 +4541,9 @@ pub fn run_cli_with(
                     }
                 }
             }
-            let res =
-                compress_with_filter(&store, &raw, &label, 0, 0.0, inline_budget, filter.as_ref());
+            let res = plan.digest(&store, &raw, &label, 0, 0.0, inline_budget);
             observe(&res);
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
-            } else {
-                println!("{}", res.rendered);
-            }
+            print_digest(&res, as_json);
             0
         }
         SubCmd::Peek {

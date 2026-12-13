@@ -1575,6 +1575,7 @@ mod tests {
             .unwrap()
             .as_secs();
         let ev = StatEvent {
+            baseline_bytes: None,
             harness: None,
             model_family: None,
             ts: now,

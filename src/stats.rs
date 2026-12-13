@@ -42,6 +42,9 @@ impl Drop for ApHomeTestGuard {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatEvent {
+    /// Standard digest size from the same input, only for explicit comparisons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -110,7 +113,7 @@ pub fn record_event(
     note: &str,
 ) {
     record_event_inner(
-        kind, raw_bytes, out_bytes, win_heals, guards, note, None, None, None,
+        kind, raw_bytes, out_bytes, win_heals, guards, note, None, None, None, None,
     );
 }
 
@@ -140,6 +143,25 @@ pub fn record_event_ex(
         Some(ok),
         Some(ms),
         clipped_err,
+        None,
+    );
+}
+
+pub fn record_sieve(result: &ap_sieve::SieveResult, ms: u64) {
+    record_event_inner(
+        "sieve",
+        result.raw_bytes as u64,
+        result.digest_bytes as u64,
+        0,
+        0,
+        &result.mode,
+        Some(result.exit_code == 0),
+        Some(ms),
+        None,
+        result
+            .comparison
+            .as_ref()
+            .map(|pair| pair.baseline_bytes as u64),
     );
 }
 
@@ -154,6 +176,7 @@ fn record_event_inner(
     ok: Option<bool>,
     ms: Option<u64>,
     err: Option<String>,
+    baseline_bytes: Option<u64>,
 ) {
     let path = stats_file_path(None);
     if let Some(parent) = path.parent() {
@@ -164,6 +187,7 @@ fn record_event_inner(
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let ev = StatEvent {
+        baseline_bytes,
         harness: label(std::env::var("AP_HARNESS").ok().as_deref(), HARNESSES).map(str::to_owned),
         model_family: label(std::env::var("AP_MODEL_FAMILY").ok().as_deref(), FAMILIES)
             .map(str::to_owned),
@@ -599,6 +623,9 @@ struct Observed {
     input_bytes: u64,
     returned_bytes: u64,
     mod_applied: u64,
+    compared: u64,
+    selected: u64,
+    bytes_avoided: u64,
 }
 
 fn observed_report(events: &[StatEvent]) -> Vec<Observed> {
@@ -625,6 +652,13 @@ fn observed_report(events: &[StatEvent]) -> Vec<Observed> {
         row.input_bytes = row.input_bytes.saturating_add(ev.raw_bytes);
         row.returned_bytes = row.returned_bytes.saturating_add(ev.out_bytes);
         row.mod_applied += u64::from(command == "sieve" && ev.note.starts_with("mod:"));
+        if let Some(baseline) = ev.baseline_bytes.filter(|_| command == "sieve") {
+            row.compared += 1;
+            if ev.note.starts_with("mod:") && baseline > ev.out_bytes {
+                row.selected += 1;
+                row.bytes_avoided = row.bytes_avoided.saturating_add(baseline - ev.out_bytes);
+            }
+        }
     }
     groups.into_values().collect()
 }
@@ -660,6 +694,12 @@ fn print_observed(cli: &StatsCli) {
             r.returned_bytes,
             r.mod_applied
         );
+        if r.compared > 0 {
+            println!(
+                "  same input: {}/{} selected, {} B less than standard digests",
+                r.selected, r.compared, r.bytes_avoided
+            );
+        }
     }
     println!("A call is not a completed task. Nonzero can mean a test failed. See AP_HARNESS and AP_MODEL_FAMILY.");
 }
@@ -854,6 +894,7 @@ mod tests {
 
         let lines = [
             serde_json::to_string(&StatEvent {
+                baseline_bytes: None,
                 harness: None,
                 model_family: None,
                 ts: now,
@@ -870,6 +911,7 @@ mod tests {
             })
             .unwrap(),
             serde_json::to_string(&StatEvent {
+                baseline_bytes: None,
                 harness: None,
                 model_family: None,
                 ts: now,
@@ -885,6 +927,7 @@ mod tests {
             })
             .unwrap(),
             serde_json::to_string(&StatEvent {
+                baseline_bytes: None,
                 harness: None,
                 model_family: None,
                 ts: now,
@@ -901,6 +944,7 @@ mod tests {
             .unwrap(),
             // Stale event (>48h old): included when since_hours=None, excluded when since_hours=Some(24)
             serde_json::to_string(&StatEvent {
+                baseline_bytes: None,
                 harness: None,
                 model_family: None,
                 ts: old_ts,
@@ -987,6 +1031,7 @@ mod tests {
             .unwrap()
             .as_secs();
         let giant_scan = StatEvent {
+            baseline_bytes: None,
             harness: None,
             model_family: None,
             ts: now,

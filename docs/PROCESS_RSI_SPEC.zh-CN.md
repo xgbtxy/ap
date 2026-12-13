@@ -1,4 +1,4 @@
-# Process-RSI 技术规范（`ap` v3.0.0-rc1）
+# Process-RSI 技术规范（`ap` v3.0.0）
 
 [回放与运行时过滤器选择](REPLAY.zh-CN.md)
 
@@ -52,6 +52,12 @@ ap gain [--json] [--reset] [--since-hours <N>] [--home <DIR>]
 将本地 `stats.jsonl` 节省统计（尾部截断 `32 MiB` / `250,000` 条事件）与 `compute_cross_harness_gain`（`harnesses_detected`、`prompt_cache_hit_pct`、`cache_savings_usd`、`total_tokens`、`turns_with_usage`、`kv_cache_cold_drops`、`prevented_derailments` 以及单事件上限 `64 KiB` 的 `context_tokens_saved`/`context_usd_saved`/`context_raw_bytes`，防止全盘扫描虚高金额）合并输出。全程 100% 本地运行，零云端请求。
 
 ---
+
+### 2.1 同输入对照
+
+`ap sieve run|pipe --compare NAME [--keep TEXT]...` 将一次调用记为一条 sieve 事件。归档成功时附加可选的 `baseline_bytes`，表示同一次输入的默认摘要字节数。只有候选正文满足检查且含提示的完整结果严格更短时，才以 `mod:NAME` 返回它。普通调用及旧记录不需要此字段。原文和匹配条件不会复制到对照统计字段中。
+
+`ap gain --observed --json` 按调用方标注的宿主、模型家族、命令聚合。`compared` 是有默认字节数的 sieve 事件数，`selected` 是其中采纳候选的次数，`bytes_avoided` 是采纳时相对默认摘要少返回的总字节数。它们不参与费用推算。完整判断和回滚见[同一次命令，比较两种摘要](REPLAY.zh-CN.md#同一次命令比较两种摘要)。
 
 ## 3. 本地零遥测摩擦挖掘器（`ap mine`）
 

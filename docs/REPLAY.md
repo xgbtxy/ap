@@ -10,7 +10,7 @@ ap --version
 ap demo --help
 ```
 
-Preview builds can share a version number. If demo is missing, run `cargo build --locked --release --bin ap` from this branch, then `.\target\release\ap.exe demo`. With CARGO_TARGET_DIR set, use the release binary there instead. You can keep your global installation.
+Preview builds can share a version number. If demo is missing, run `cargo build --locked --release --bin ap` from a source checkout, then `.\target\release\ap.exe demo`. With CARGO_TARGET_DIR set, use the release binary there instead. You can keep your global installation.
 
 Run `cargo run --locked --release --bin ap -- doctor --json` from this checkout to compare that build with the copy installed by `ap init` in `~/.local/bin`. The downloadable Windows preview predates the file and PATH checks. Missing fields in an older report mean the checks were unavailable.
 
@@ -37,7 +37,7 @@ On Windows, `--lang powershell`, `pwsh` and `ps1` use Windows PowerShell 5.1 for
 
 The Windows x64 3.0.0-rc.1 download can show the second assertion twice. [PR #29](https://github.com/xgbtxy/ap/pull/29) fixed this on main. Use the same example to check which behavior your copy has.
 
-Put the preview `ap.exe` in an empty folder and save the code below as `test_sums.py`. We used pytest 9.2.0 with automatic third-party plugin loading disabled. In a fresh PowerShell window, first run `$env:PYTEST_DISABLE_PLUGIN_AUTOLOAD = "1"`.
+Put the selected `ap.exe` in an empty folder and save the code below as `test_sums.py`. We used pytest 9.2.0 with automatic third-party plugin loading disabled. In a fresh PowerShell window, first run `$env:PYTEST_DISABLE_PLUGIN_AUTOLOAD = "1"`.
 
 ```python
 import pytest
@@ -60,7 +60,7 @@ $LASTEXITCODE
 $LASTEXITCODE
 ```
 
-Both commands should return 1 and report 100 passes and 2 failures. In the digest's `Failure Details` section, look for the source line containing `assert 3 == 4`. We saw the same line number twice. The number varies with the environment.
+Both commands should return 1 and report 100 passes and 2 failures. In the digest's `Failure Details` section, look for the source line containing `assert 3 == 4`. The old preview printed the same line number twice. The number varies with the environment.
 
 In the [fixed digest](../crates/ap-sieve/src/lib.rs), each source line number appears once in the details, with both failed names and assertions preserved. Identical text on two distinct source lines stays visible twice.
 
@@ -72,6 +72,33 @@ For a completed pytest run, the default test digest uses the runner's totals. Co
 - `ap demo --python` additionally invokes Python from PATH, using python on Windows and python3 elsewhere. The same fixed script prints Chinese text in child processes with a forced cp1252 environment. The direct call should produce UnicodeEncodeError. The ap exec call should return the original text and exit successfully. The setup deliberately reproduces an encoding mismatch and does not measure how often it occurs.
 
 The demo leaves personal statistics and harness configuration untouched. Real commands write local records and archives. The underlying process still has its ordinary side effects, including file writes and network access. Run only commands you intend to execute.
+
+## Compare two digests on a single run
+
+```sh
+ap demo --sample | ap sieve pipe --compare builtin:cargo-pytest-sieve --keep "503 == 200" --json
+ap demo --sample | ap sieve pipe --compare builtin:cargo-pytest-sieve --keep "Compiling" --json
+ap sieve run --compare builtin:cargo-pytest-sieve -- cargo test
+ap gain --observed --json
+```
+
+`demo --sample` alone prints the built-in UTF-8 fixture with LF endings without reading a project or archiving it. The receiving `sieve pipe` writes local history and an archive. To pipe arbitrary UTF-8 files from Windows PowerShell 5.1, use `cmd.exe /d /c "ap sieve pipe --compare builtin:cargo-pytest-sieve < build.log"` to avoid pipeline re-encoding. `pipe` cannot infer the upstream exit code. Use `run` when the exit code matters.
+
+Each invocation starts the target program once. ap validates options and resolves the rule first, then compares results using the same captured text, archive ID and byte budget. Omit `--compare` to revert. The mutually exclusive `--mod` applies a filter without comparing against the standard digest. Comparisons cannot be combined with line, section or query modes in `pipe`.
+
+`--keep` requires a case-sensitive literal in the ANSI-stripped input and candidate body. The archive footer cannot satisfy a match. Supply up to 32 nonblank checks of at most 512 UTF-8 bytes each. The standard digest may omit that text. Literal matches cannot establish semantic equivalence. Inspect the original using the returned ID with `ap sieve peek ID --lines 40:70`.
+
+| `comparison.decision` | Result |
+|---|---|
+| `selected` | The candidate passed checks and was strictly shorter including the archive footer. |
+| `no_gain` | The candidate passed but was no shorter. Return the standard digest. |
+| `missing_input` / `missing_signal` | A required literal is missing in the input or candidate body. Return the standard digest. |
+| `unchanged` / `budget` | No change, over budget or larger than input. Return the standard digest. |
+| `rejected` / `diagnostic` | Empty output, missing manifest signals or missing common diagnostic lines. Return the standard digest. |
+
+The first two commands should yield `selected` and `missing_signal` respectively. Text mode sends the decision to stderr and only the chosen digest to stdout. JSON includes `baseline_bytes`, `candidate_bytes` for a candidate passing checks (`null` otherwise) and `required` for the number of literal checks. With `mode=unarchived` there is no `comparison` and the call does not count as a comparison.
+
+`ap gain --observed` counts completed comparisons in `compared`, accepted candidates in `selected` and the total difference from their corresponding standard digests in `bytes_avoided`. Plain `--mod` calls do not contribute to these three fields. Each comparison records one event without the literal values. The archive still holds original text. Keep sensitive values out of arguments and public logs.
 
 ## Apply a tool rule to a live command
 
@@ -102,7 +129,7 @@ Fallback reasons appear in the footer. Very small budgets can clip it. Marker ch
 | AP_HARNESS | codex, pi, antigravity, claude-code, opencode, terminal |
 | AP_MODEL_FAMILY | gpt, gemini, claude, deepseek, local |
 
-Set these in the appropriate launcher's child environment. Unknown or missing values are unattributed. The caller supplies these labels. They establish neither harness connectivity nor model quality. Only recorded exec and sieve events contribute. Legacy zero-byte sieve placeholders are excluded. The nonzero field counts recorded unsuccessful calls, which can include failing tests. mod_applied counts calls that returned a transformed result. Output bytes cover the digest and archive footer, excluding JSON wrapping. To roll back, omit --mod and the labels. Installed rule files remain inactive without selection.
+Set these in the appropriate launcher's child environment. Unknown or missing values are unattributed. The caller supplies these labels. They establish neither harness connectivity nor model quality. Only recorded exec and sieve events contribute. Legacy zero-byte sieve placeholders are excluded. The nonzero field counts recorded unsuccessful calls, which can include failing tests. mod_applied counts calls that returned a transformed result. Output bytes cover the digest and archive footer, excluding JSON wrapping. To roll back, omit --mod, --compare, --keep and the labels. Installed rule files remain inactive without selection.
 
 ## Maintainer checks
 
@@ -112,3 +139,11 @@ cargo test --bin ap pi_accelerator_adversarial_metamorphic_and_live_ap_cli_suite
 ```
 
 The second check needs Node.js. Use a hyphenated temporary directory to exercise the Pi adapter on cat, head, tail and sed paths. Existing Pi extensions keep their previous template until you update them.
+
+## Other installation options
+
+To verify v3.0.0, start with the [published downloads and checksums](https://github.com/xgbtxy/ap/releases/tag/v3.0.0). Package managers may lag. Confirm with `ap --version`.
+
+- Windows Scoop users can run `scoop bucket add xgbtxy-ap https://github.com/xgbtxy/ap` followed by `scoop install xgbtxy-ap/ap`.
+- With Homebrew on macOS or Linux, run `brew tap xgbtxy/ap` followed by `brew install ap`.
+- For Antigravity, review configuration changes in the [PowerShell installer](../plugin/install.ps1) or [shell installer](../plugin/install.sh) before running it.

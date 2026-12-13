@@ -606,7 +606,7 @@ pub(crate) fn mcp_tools_schema() -> Value {
         }),
         json!({
             "name": "ap_sieve",
-            "description": "Inspect or FTS5-search lossless `ap sieve` archives (`peek`, `search`, `prune`).",
+            "description": "Read original output from ap sieve run or pipe, including CLI --compare runs. Use peek with the returned id, search, or prune. This tool does not run commands.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

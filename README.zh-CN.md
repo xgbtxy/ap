@@ -1,116 +1,84 @@
 <img src="./assets/logo.svg" width="52" alt="ap">
 
-# ap · 让编程 Agent 在 Windows 上少重跑一次
+# ap · 让 Agent 干活的方式也能升级
 
-[English](README.md) · **简体中文** · [版本下载](https://github.com/xgbtxy/ap/releases) · [参与共建](CONTRIBUTING.zh-CN.md)
+[English](README.md) · **简体中文** · [下载 v3.0.0](https://github.com/xgbtxy/ap/releases/tag/v3.0.0) · [回放手册](docs/REPLAY.zh-CN.md) · [参与共建](CONTRIBUTING.zh-CN.md)
 
-在 Windows 上用 Codex、Pi 或 Antigravity 写代码，遇到过中文输出报错、测试日志太长，Agent 漏看一条失败又跑一遍吗？ap 是个本地命令行工具，帮你处理编码问题，把失败用例和出错位置从长日志里挑出来。
+**厂商迭代模型，我们迭代模型工作的环境和过程。**
 
-我们就漏过一条。Rust 和 Python 各有一个测试失败，摘要里却只看得到 Rust。现在你可以用同一份样本检查两条报错还在不在。
+有次测试挂了两处，Rust 一处，Python 一处。Agent 看到的摘要里只剩 Rust。换个更强的模型，它能看见那条消失的断言吗？
 
-## 先跑一次，无需配置 Agent
+我们把这次漏报做成了 ap 的第一道测试。你可以下载一个程序，断开网络，亲手检查它有没有把两处失败都留下来。
 
-[下载 Windows x64 便携预览版 3.0.0-rc.1](https://github.com/xgbtxy/ap/releases/download/windows-preview-3.0.0-rc.1/ap-x86_64-pc-windows-msvc.zip) · [校验和与源码](https://github.com/xgbtxy/ap/releases/tag/windows-preview-3.0.0-rc.1)
+ap 是一个本地运行的 Rust 命令行工具和 MCP 服务。我们把这种做法叫 **过程 RSI（递归自改进）**。把一次返工变成能重放的样本，让新旧规则处理同一份输入，验证有效再复用。下一次遇到反例，就用它改进规则和验收标准。规则由你决定，模型权重保持不变。
 
-解压到空目录，在该目录打开 PowerShell，执行下面这行。无需安装 Rust、配置 PATH 或运行 `ap init`。
+## 一条命令，看看 Agent 能看到什么
+
+[Windows x64](https://github.com/xgbtxy/ap/releases/download/v3.0.0/ap-x86_64-pc-windows-msvc.zip) · Linux [x64](https://github.com/xgbtxy/ap/releases/download/v3.0.0/ap-x86_64-unknown-linux-musl.tar.gz) / [ARM64](https://github.com/xgbtxy/ap/releases/download/v3.0.0/ap-aarch64-unknown-linux-gnu.tar.gz) · macOS [Apple 芯片](https://github.com/xgbtxy/ap/releases/download/v3.0.0/ap-aarch64-apple-darwin.tar.gz) / [Intel](https://github.com/xgbtxy/ap/releases/download/v3.0.0/ap-x86_64-apple-darwin.tar.gz) · [SHA256SUMS](https://github.com/xgbtxy/ap/releases/download/v3.0.0/SHA256SUMS)
+
+解压后在所在目录运行。无需安装 Rust、配置 Agent 或提供 API Key。
 
 ```powershell
 .\ap.exe demo --zh
 ```
 
-稳定版安装器仍可能装到没有 `demo` 的版本。下文的 `ap` 在解压目录里请写成 `.\ap.exe`。从源码体验可在仓库根目录执行 `cargo run --locked --bin ap -- demo --zh`。
+Linux 或 macOS 用 `./ap demo --zh`。下文把可执行文件简写为 `ap`。从源码体验可运行 `cargo run --locked --bin ap -- demo --zh`。
 
-从同一份 [67 行合成日志](mods/tools/cargo-pytest-sieve/fixtures/before.txt) 出发，程序在本地生成两份结果。一次 Windows 实测如下。
+| 同一份 [67 行合成日志](mods/tools/cargo-pytest-sieve/fixtures/before.txt) | 字节数 | 两个失败名、源码位置、断言 | 归档原文 |
+|---|---:|---|---|
+| 输入 | 2,641 | 4 项 | 原文 |
+| 默认摘要 | 762 | 4/4 | 逐字节一致 |
+| Cargo / pytest 规则 | 655 | 4/4 | 逐字节一致 |
 
-| 结果 | 输出字节 | 失败用例名 | 源码位置和断言 | 归档原文 |
-|---|---:|---:|---|---|
-| 原始日志 | 2,641 | 2 | 齐全 | 输入 |
-| 默认摘要 | 762 | 2 | 齐全 | 逐字节一致 |
-| 指定工具 Mod | 655 | 2 | 齐全 | 逐字节一致 |
+这条规则在默认摘要的基础上又省下 **107 字节**。字节数包括归档提示。演示会核对 `src/retry.rs:64:9` 和 `503 == 200` 等证据，失败时返回非零状态。它会清理临时归档，不记录使用统计。这组数字只描述这份样本，无法推算模型费用或任务成功率。
 
-字节数包括归档提示。回放要求两处失败、源码位置和断言都能找回，还会校验默认摘要的失败计数。任何一项不符合预期，命令退出码为 1。演示结束后清理临时目录，不安装 Hook，不读取聊天记录，不调用模型。没有测量真实模型重试次数或账单。
+想看两份结果并排显示？在 Windows PowerShell 中运行 `cmd.exe /d /c ".\ap.exe demo --zh --html > report.html"`，再打开文件。Linux 和 macOS 用 `./ap demo --zh --html > report.html`。装了 Python 还可以用 `ap demo --python --zh` 重放一次中文编码错误。
 
-```powershell
-cmd.exe /d /c ".\ap.exe demo --zh --html > local-report.html"
-.\ap.exe demo --python --zh
-.\ap.exe demo --json
-```
+## 换成自己的命令，试试规则何时该退让
 
-第二条额外调用 PATH 上的 Python，给子进程设置 cp1252，比较直接运行与经 `ap exec` 运行同一个中文输出脚本。系统编码保持不变。
-
-只想看看效果？直接打开压缩包里的 `report.zh-CN.html`。它记录了构建时的回放结果，在你机器上运行的结果请看 `local-report.html`。
-
-## 用在自己的任务里
-
-```powershell
-ap sieve run -- cargo test
-ap sieve run --mod builtin:cargo-pytest-sieve -- python -m pytest -v
+```sh
+ap sieve run --compare builtin:cargo-pytest-sieve -- cargo test
+ap sieve run --compare builtin:cargo-pytest-sieve -- python -m pytest -v
 ap gain --observed --since-hours 24
 ```
 
-- `run` 只执行一次目标命令，并保留退出码。摘要末尾给出原文 ID，执行 `ap sieve peek ID --lines 40:70` 查看指定行。把 ID 换成实际值。
-- 已有 UTF-8 日志可用 `cmd.exe /d /c "ap sieve pipe < build.log"`，避免 Windows PowerShell 5.1 在管道中把中文转换成问号。管道只能看到传入的内容，无法得知上游测试退出码。
-- 原文会保存在本地归档中。处理私有项目时设置独立的 `SIEVE_HOME`，避免把日志放入版本控制。请勿把敏感日志用于公开复现。
+选一条你本来就要跑的测试。`run` 只执行一次，保留退出码。只有候选摘要更短、符合预算且通过诊断检查，ap 才会采用它。原文 ID 在末尾，`ap sieve peek ID --lines 40:70` 可以找回细节。命令仍可能修改文件或访问网络。原文会落盘，私有项目请把 `SIEVE_HOME` 指向仓库外的专用目录。
 
-## 接入你使用的 Agent
+不用自己的项目也能故意让规则失败。先要求保留断言，再试着保留一条会被过滤的编译进度。
 
-先运行 `ap doctor --json`。有多个副本时，先[确认正在运行哪个版本](docs/REPLAY.zh-CN.md#先确认正在运行哪个版本)，再决定是否更改配置。直接用命令行无需初始化。`ap init` 可以写入规则和技能，Hook 和 MCP 有独立开关。先看 `ap init --help`，按需选择。
-
-| 宿主 | 第一项检查 |
-|---|---|
-| [Pi](docs/PI_RUNTIME.zh-CN.md) | 查看扩展版本，用带连字符的路径验证命令改写 |
-| [Codex](mods/harnesses/codex/) | 区分 MCP 可用和命令实际经过 ap |
-| [Antigravity](mods/harnesses/antigravity/) | 确认正在运行的是哪个 Hook，避免把其他插件的效果算给 ap |
-
-配置存在、调用发生、任务完成是三个不同的状态。要按来源统计，请由启动器给 ap 子进程设置 `AP_HARNESS` 和 `AP_MODEL_FAMILY`。没有标签的历史记录归入 `unattributed`。详情见[使用和回滚说明](docs/REPLAY.zh-CN.md)。
-
-## 把你的失败样本变成可复用的改进
-
-你最想让 ap 先解决哪个问题？欢迎[说说你卡住的那一步](https://github.com/xgbtxy/ap/issues/new?template=windows-feedback.yml)，也欢迎直接提 PR。一个能复现问题的小测试就很有用。
-
-- **pytest 相邻报错**。用同一组断言[对比预览包和主干的修复结果](docs/REPLAY.zh-CN.md#pytest)。
-- **中文管道**。用中文测试名给 Windows PowerShell 5.1 和 PowerShell 7 加回放测试，检查传入的原文和归档是否逐字节一致。
-- **Pester 5**。给[工具 Mod](mods/tools/) 加一组虚构的测试输出，试着滤掉重复的成功行，保留失败名称、期望值、实际值和行号。
-
-社区友链 · [LINUX DO](https://linux.do/)
-
-在仓库根目录运行以下命令。安装只会校验和复制文件。通过 `--mod` 指定后，这一次调用才会使用该过滤器。下次省略参数就恢复默认行为。
-
-```powershell
-ap mod install mods/tools/cargo-pytest-sieve
-Get-Content -Raw mods/tools/cargo-pytest-sieve/fixtures/before.txt | ap sieve pipe --mod cargo-pytest-sieve --json
+```sh
+ap demo --sample | ap sieve pipe --compare builtin:cargo-pytest-sieve --keep "503 == 200"
+ap demo --sample | ap sieve pipe --compare builtin:cargo-pytest-sieve --keep "Compiling"
 ```
 
-输出里查找 `"mode": "mod:cargo-pytest-sieve"`。如果没有改善、超出预算或丢失受保护的信息，会回到标准处理路径。查看 `rendered` 的回退原因。
+第一条应显示 `selected`，第二条应显示 `missing_signal` 并返回默认摘要。`--keep` 约束候选规则，默认摘要也可能省略这行，需要时查原文。`pipe` 会写入本地归档和统计，无法获知上游退出码。处理含中文的文件请看[原文回放与管道说明](docs/REPLAY.zh-CN.md)。
 
-**最小贡献只需三样东西**。一段手写合成输入、必须保留的内容、一个不应触发改写的反例。不要提交真实会话、客户文件或机器信息。参见[贡献指南](CONTRIBUTING.zh-CN.md)。
+## 从哪一层开始改进，由你决定
 
-<details>
-<summary><strong>更多安装方式（Scoop、Homebrew、Docker、官方 MCP Registry、Antigravity 插件）</strong></summary>
+| 层次 | 可以动手的地方 | 如何确认有用 |
+|---|---|---|
+| 执行基础 | `ap exec` 运行命令，`ap atlas` 看代码结构，`ap undo` 恢复有快照的编辑 | [让 Windows PowerShell 读中文文件](docs/REPLAY.zh-CN.md#在-windows-powershell-里读取-utf-8-文件)，对照原字和退出码 |
+| 宿主（Harness）× 模型 | 选择 [Codex](mods/harnesses/codex/)、[Pi](docs/PI_RUNTIME.zh-CN.md)、[Antigravity](mods/harnesses/antigravity/) 等[宿主接法](mods/harnesses/)和[模型配置模板](mods/packs/)，从 `ap mcp --profile core` 开始 | 在启动器里标记 `AP_HARNESS` 和 `AP_MODEL_FAMILY`，用 `ap gain --observed` 查看真正经过 ap 的调用。标签由调用方提供 |
+| 日常工具二开 | 为 Git、构建或团队 CLI 写[工具规则](mods/tools/)，用 `ap mod verify` 跑正反样本 | 用 `--compare` 看它在你的工作里被选中了几次，多省了多少字节。下次省略参数即可停用 |
 
-- **Scoop（Windows）：** `scoop bucket add xgbtxy-ap https://github.com/xgbtxy/ap && scoop install xgbtxy-ap/ap`
-- **Homebrew（macOS/Linux）：** `brew tap xgbtxy/ap https://github.com/xgbtxy/ap && brew install ap`
-- **Docker / GHCR MCP（`linux/amd64` + `linux/arm64`）：** `docker run -i --rm ghcr.io/xgbtxy/ap:latest`
-- **官方 MCP Registry：** `io.github.xgbtxy/ap`（[Glama 页面](https://glama.ai/mcp/servers/xgbtxy/ap)）
-- **Antigravity 插件：** 运行 [`plugin/plugin.json`](./plugin/plugin.json) 同目录下的 [`plugin/install.ps1`](./plugin/install.ps1) 或 [`plugin/install.sh`](./plugin/install.sh)
+**想贡献一个改进？** 先给出一段合成输入、必须留下的证据和一个不该改写的反例。可以从 [Git 规则](mods/tools/git-compact/) 入手，在源码目录运行以下命令。安装会在当前目录的 `.ap` 下写入文件，不自动接管 Git。
 
-</details>
+```sh
+ap mod verify --all
+ap mod install mods/tools/git-compact
+ap sieve run --compare git-compact -- git status --short --untracked-files=all
+```
 
-## 工程规范与深度文档
+运行时只加载显式指定的 filter 和 sieve 类型工具规则。宿主与模型模板供适配和验证，不会自动启动 Agent 或训练模型。欢迎带上[可复现的反馈](https://github.com/xgbtxy/ap/issues/new/choose)。请勿上传真实会话、私有日志或本机信息。
 
-| 文档 | 适用对象与内容 |
-| :--- | :--- |
-| [**`docs/PROCESS_RSI_SPEC.zh-CN.md`**](./docs/PROCESS_RSI_SPEC.zh-CN.md) · [EN](./docs/PROCESS_RSI_SPEC.md) | `ap relay`、`ap gain`、`ap mine`、完整 `ap-mod.toml` v1 规范、验收门禁与 PR Judge |
-| [**`docs/ARCHITECTURE.zh-CN.md`**](./docs/ARCHITECTURE.zh-CN.md) · [EN](./docs/ARCHITECTURE.md) | 三层内核、7 个隔离 `crates/ap-*` + `ap-winjob`/`ap-hook`、39 个 MCP 工具与 `ap scan` |
-| [**`docs/BENCHMARKS.md`**](./docs/BENCHMARKS.md) | 17 项 Windows 11 端到端真机 A/B 实测表 + `ap mod verify --all` 展示门禁 |
-| [**`AGENTS.md`**](./AGENTS.md) | 面向编码智能体的仓库操作契约与必跑 CI 门禁 |
-| [**`docs/PLAYBOOK.zh-CN.md`**](./docs/PLAYBOOK.zh-CN.md) · [EN](./docs/PLAYBOOK.md) | 覆盖 15+ 编程工具的日常 CLI 与 MCP 实战手册 |
-| [**`docs/SECURITY_SCANNER.md`**](./docs/SECURITY_SCANNER.md) | 零 Token 静态安全扫描、PQC CBOM、EU CRA 证据包与 Pro Rulepack（`--rulepack`） |
-| [**`CONTRIBUTING.zh-CN.md`**](./CONTRIBUTING.zh-CN.md) · [EN](./CONTRIBUTING.md) | 四源递归共建指南与审阅友好型 PR 流程 |
+## 接入与文档
 
----
+命令行无需初始化。先运行 `ap doctor --json`，[确认本机用的是哪个副本](docs/REPLAY.zh-CN.md#先确认正在运行哪个版本)。`ap init` 可以写入规则和技能，Hook 与 MCP 有独立开关。请先查看 `ap init --help`。
 
-## 隐私边界与开源协议
+- [回放、统计与回滚](docs/REPLAY.zh-CN.md) · [CLI 与 MCP 手册](docs/PLAYBOOK.zh-CN.md) · [历史实测](docs/BENCHMARKS.md)
+- [过程 RSI 与 Mod 规范](docs/PROCESS_RSI_SPEC.zh-CN.md) · [架构](docs/ARCHITECTURE.zh-CN.md) · [维护要求](AGENTS.md) · [更新记录](CHANGELOG.md)
+- MCP Registry `io.github.xgbtxy/ap` · [容器](https://github.com/xgbtxy/ap/pkgs/container/ap) `docker run -i --rm ghcr.io/xgbtxy/ap:3.0.0` · [其他安装方式](docs/REPLAY.zh-CN.md#更多安装方式)
 
-- **100% 本地离线、零云端上传**：`ap gain`、`ap mine`、`ap scan` 与 `ap mod verify` 全程在本机离线运行，绝不上传提示词、源码、本机路径或密钥。
-- **开源协议**：[MIT](./LICENSE)。上面的回放和命令行工具可从本仓库构建。文档中另列的商业 Pro Rulepack 是外部可选数据包，未随预览版分发，运行演示无需购买。
+[MIT 开源](LICENSE)。上述功能无需付费。文档另列的商业 Pro Rulepack 为独立可选数据包，不随本版分发。
+
+社区友链 · [LINUX DO](https://linux.do/)
