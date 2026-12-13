@@ -1191,6 +1191,36 @@ fn test_aider_indentation_patch_fallback_and_rtk_pretooluse_rewrite() {
 
 #[cfg(windows)]
 #[test]
+fn windows_powershell_redirected_progress_keeps_the_final_status() {
+    let tmp = TempDir::new().unwrap();
+    let run = |script: &str, expected: i32| {
+        let args = ["exec", "--run-stdin", "--lang", "powershell", "--json"];
+        let out = run_ap(tmp.path(), &args, Some(script), &[]);
+        assert_eq!(out.status.code(), Some(expected), "{script}");
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(result["exit_code"], expected);
+        result["output"].as_str().unwrap().to_owned()
+    };
+    let progress = "cmd.exe /d /c 'echo progress 1>&2 & exit 0' 2>&1";
+    let pipeline = format!("{progress} | Select-Object -Last 1");
+    assert!(run(progress, 0).contains("progress"));
+    assert!(run(&pipeline, 0).contains("progress"));
+    run(&pipeline.replace("exit 0", "exit 7"), 1);
+    run(&format!("{progress}; Write-Error failed"), 1);
+    run(&format!("{progress} | Get-Item -ErrorAction Ignore"), 1);
+    // Ignore leaves the previous native error record in place.
+    run(
+        &format!("{progress}; Write-Error failed -ErrorAction Ignore"),
+        1,
+    );
+    run("cmd.exe /d /c exit 7 2>&1; Write-Output ok", 0);
+    run(&format!("{progress}; exit 7"), 7);
+    let broken = format!("Write-Output unexpected; {pipeline} |");
+    assert!(!run(&broken, 1).lines().any(|s| s.trim() == "unexpected"));
+}
+
+#[cfg(windows)]
+#[test]
 fn windows_stdin_keeps_long_powershell_blocks_off_the_command_line() {
     let tmp = TempDir::new().unwrap();
     let script = format!(
