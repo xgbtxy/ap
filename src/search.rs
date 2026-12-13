@@ -341,19 +341,55 @@ fn glob_match_ci(pat: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+// Relative path globs match one component at a time. Only a whole ** can
+// consume separators. Preserve the existing shorthand for unqualified names.
+fn matches_search_glob(pattern: &str, rel: &str) -> bool {
+    let pattern = pattern
+        .strip_prefix("./")
+        .or_else(|| pattern.strip_prefix(".\\"))
+        .unwrap_or(pattern);
+    if !pattern.contains(['/', '\\']) {
+        return glob_match_ci(pattern, rel)
+            || glob_match_ci(pattern, rel.rsplit('/').next().unwrap_or(rel));
+    }
+    let mut parts = pattern.split(['/', '\\']);
+    let mut path = rel.split('/');
+    let mut recursive = None;
+    loop {
+        match parts.next() {
+            Some("**") => {
+                // Try zero directories first. Keep a cursor for retrying the
+                // suffix one level deeper without recursion or allocating a path.
+                recursive = Some((parts.clone(), path.clone()));
+                continue;
+            }
+            Some(part) if path.next().is_some_and(|name| glob_match_ci(part, name)) => continue,
+            None if path.next().is_none() => return true,
+            _ => {}
+        }
+        let Some((suffix, remaining)) = &mut recursive else {
+            return false;
+        };
+        if remaining.next().is_none() {
+            return false;
+        }
+        parts = suffix.clone();
+        path = remaining.clone();
+    }
+}
+
 fn matches_include_paths(rel: &str, includes: &[String]) -> bool {
     if includes.is_empty() {
         return true;
     }
     let rel_norm = rel.replace('\\', "/");
-    let fname = rel_norm.rsplit('/').next().unwrap_or(rel_norm.as_str());
     for raw in includes {
         let p = raw.trim().trim_start_matches("./");
         if p.is_empty() {
             continue;
         }
         if p.contains('*') || p.contains('?') {
-            if glob_match_ci(p, &rel_norm) || (!p.contains('/') && glob_match_ci(p, fname)) {
+            if matches_search_glob(p, &rel_norm) {
                 return true;
             }
         } else if rel_norm
@@ -2309,8 +2345,7 @@ fn mcp_run_one(q: &serde_json::Value, default_path: &str) -> (bool, String) {
             let mut out = Vec::new();
             for f in files {
                 let rel = rel_to(&rel_base, &f);
-                let name = rel.rsplit('/').next().unwrap_or("");
-                if (glob_match_ci(g, &rel) || glob_match_ci(g, name)) && ext_ok(&f, ext) {
+                if matches_search_glob(g, &rel) && ext_ok(&f, ext) {
                     out.push(rel);
                     if out.len() >= max_hits {
                         break;
@@ -2363,10 +2398,7 @@ fn mcp_run_one(q: &serde_json::Value, default_path: &str) -> (bool, String) {
                     continue;
                 }
                 let rel = rel_to(&rel_base, &f);
-                if !glob.is_empty()
-                    && !(glob_match_ci(glob, &rel)
-                        || glob_match_ci(glob, rel.rsplit('/').next().unwrap_or("")))
-                {
+                if !glob.is_empty() && !matches_search_glob(glob, &rel) {
                     continue;
                 }
                 let Ok(bytes) = crate::workspace_cache::read_cached_bytes(&f) else {
@@ -2511,6 +2543,54 @@ pub fn run_search_mcp_in_process(args: &serde_json::Value) -> (bool, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_search_globs_match_path_components() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for file in [
+            "src/main.ts",
+            "src/sub/inner.ts",
+            "src/sub/next/deep.ts",
+            "src/other.tsx",
+            "outside/src/near.ts",
+        ] {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "needle\n").unwrap();
+        }
+        for (pattern, count) in [
+            (r"src\**\*.ts", 3),
+            ("src/**/*.ts", 3),
+            (r".\src\*.ts", 1),
+            ("src/*.ts", 1),
+            ("*.ts", 4),
+        ] {
+            let (ok, result) = run_search_mcp_in_process(&serde_json::json!({
+                "path": root,
+                "queries": [
+                    {"mode": "glob", "glob": pattern},
+                    {"mode": "search", "pattern": "needle", "glob": pattern}
+                ]
+            }));
+            assert!(
+                ok && result.contains(&format!("{count} file(s)")),
+                "{result}"
+            );
+            assert!(
+                result.contains(&format!("{count} hit(s) in {count} file(s)")),
+                "{result}"
+            );
+            assert_eq!(result.matches("src/main.ts").count(), 2, "{result}");
+        }
+
+        let matches = |glob: &str, path: &str| matches_include_paths(path, &[glob.into()]);
+        assert!(matches(r"src\**\*.ts", "src/main.ts"));
+        assert!(matches("src/**/lib/**/file?.ts", "src/lib/x/lib/file1.ts"));
+        assert!(matches("src/**/lib/file?.ts", "src/lib/x/lib/file1.ts"));
+        assert!(!matches("src/*.ts", "src/sub/inner.ts"));
+        assert!(!matches(r"src\**\*.ts", "outside/src/main.ts"));
+    }
 
     #[test]
     fn glob_segment_and_path_expansion_work_deterministically() {
