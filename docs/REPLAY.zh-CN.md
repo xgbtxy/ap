@@ -14,6 +14,37 @@ ap demo --help
 
 要对照预览版和 `ap init` 安装的副本，在预览版源码根目录运行 `cargo run --locked --bin ap -- doctor --json`。检查对象是 `~/.local/bin/ap`（Windows 下为 `ap.exe`），终端可能会选中其他副本。`global_bin_demo_help_ok` 表示 `demo --help` 是否正常退出，无法检查时为 `null`。`global_bin_up_to_date` 只有在版本号一致且帮助命令成功时才为真。可按 `global_bin_hint` 的提示处理。检查不会运行回放或更改安装。副本缺失或过旧不影响核心健康检查结果。
 
+## pytest
+
+**一个可以从测试入手的 PR**。在 Windows x64 预览版 3.0.0-rc.1 上，pytest 连续打印两条失败时，第二条有时既被当作上一条的上下文，又被单独显示。
+
+在有 pytest 的独立空目录放入预览版 `ap.exe`，把下面的代码保存为 `test_sums.py`。本例用 pytest 9.2.0，关闭第三方插件自动加载。请在新的 PowerShell 窗口中先运行 `$env:PYTEST_DISABLE_PLUGIN_AUTOLOAD = "1"`。
+
+```python
+import pytest
+
+@pytest.mark.parametrize("i", range(100))
+def test_count(i):
+    assert i >= 0
+
+def test_first():
+    assert 1 == 2
+
+def test_second():
+    assert 3 == 4
+```
+
+```powershell
+python -m pytest -v --color=no -p no:cacheprovider test_sums.py
+$LASTEXITCODE
+.\ap.exe sieve run -- python -m pytest -v --color=no -p no:cacheprovider test_sums.py
+$LASTEXITCODE
+```
+
+两次都应返回 1，包含 100 个通过和 2 个失败。看摘要的 `Failure Details` 区域，找带 `assert 3 == 4` 的那条原始行号。我们看到了同一个行号两次。行号随环境变化。
+
+回归测试可以从 [ap-sieve](../crates/ap-sieve/src/lib.rs) 开始。验收时，同一原始行号在详情里只出现一次，两条失败名称和断言都保留。如果同一段文字出现在两个不同的原始行号上，两行都应保留。不要提交本机日志。
+
 ## 两个能重放的例子
 
 - `ap demo --zh` 从二进制内置的合成日志读取样本，分别调用标准摘要和内置的 Cargo/pytest 过滤器。两者使用不同的临时归档目录。测试检查两个失败名称、源码行、断言、归档逐字节相等、摘要比输入短、默认识别两个失败以及过滤器真正被选用。用 `--json` 生成结构化结果，或用 `--html` 输出无脚本、无远程资源的 HTML。两个参数互斥。子进程模拟失败状态不会影响成功通过的演示退出码。
