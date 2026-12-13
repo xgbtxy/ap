@@ -2446,6 +2446,11 @@ const POWERSHELL_UTF8: &str = "[Console]::InputEncoding = [Console]::OutputEncod
     $OutputEncoding = [System.Text.UTF8Encoding]::new($false); ";
 #[cfg(windows)]
 const POWERSHELL_FILE_DEFAULTS: &str = "$PSDefaultParameterValues['*:Encoding'] = 'utf8'; ";
+// Explicit --lang scripts use Windows PowerShell 5.1. Console encoding does
+// not affect BOM-less reads. Leave write cmdlets and explicit encodings alone.
+#[cfg(windows)]
+const POWERSHELL_READ_DEFAULT: &str =
+    "$PSDefaultParameterValues['Get-Content:Encoding'] = 'utf8'; ";
 
 #[cfg(windows)]
 fn powershell_status(program: &Path, script: &str) -> &'static str {
@@ -2480,14 +2485,9 @@ if (!$?) {
 }
 
 #[cfg(windows)]
-fn powershell_stdin(program: &Path, file_defaults: bool, script: &str) -> Command {
+fn powershell_stdin(program: &Path, defaults: &'static str, script: &str) -> Command {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let defaults = if file_defaults {
-        POWERSHELL_FILE_DEFAULTS
-    } else {
-        ""
-    };
     // Read the entire script as UTF-8. The interactive "-Command -" parser can
     // drop a final multiline block, and putting the script on argv hits the
     // Windows command-line limit. Keep the caller's console encoding intact.
@@ -2539,7 +2539,7 @@ fn build_shell_command(
                 };
                 if _use_stdin {
                     return (
-                        powershell_stdin(exe, true, &healed),
+                        powershell_stdin(exe, POWERSHELL_FILE_DEFAULTS, &healed),
                         heals,
                         Some(healed.into_bytes()),
                     );
@@ -2822,7 +2822,7 @@ pub fn run_cli(args: &[String]) -> i32 {
             "pwsh" | "ps1" | "powershell" => {
                 #[cfg(windows)]
                 {
-                    powershell_stdin(Path::new("powershell.exe"), false, code)
+                    powershell_stdin(Path::new("powershell.exe"), POWERSHELL_READ_DEFAULT, code)
                 }
                 #[cfg(not(windows))]
                 {

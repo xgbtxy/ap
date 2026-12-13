@@ -23,6 +23,16 @@ ap demo --help
 
 前三项无法核对时返回 `null`。可按 `global_bin_hint` 提示处理，或直接用完整路径运行目标程序。诊断不更改安装，也不影响核心健康状态。下次全局运行 `ap init` 时，若安装位置在 PATH 中未排第一，生成的规则和技能会写入安装路径。Windows 规则按 PowerShell 语法调用带引号的路径，Bash 示例保留 Bash 引号语法。
 
+## 在 Windows PowerShell 里读取 UTF-8 文件
+
+完成 release 构建后，在仓库根目录运行下列命令。管道传入的脚本只有 ASCII 字符。请对照 UTF-8 文件的前三行，确认中文标题完整一致。如果设置了 `CARGO_TARGET_DIR`，请调整程序路径。
+
+```powershell
+'Get-Content -LiteralPath README.zh-CN.md -TotalCount 3' | .\target\release\ap.exe exec --lang powershell --run-stdin
+```
+
+在 Windows 上，`--lang powershell`、`pwsh` 和 `ps1` 用 Windows PowerShell 5.1 运行通过标准输入或 base64 传入的脚本。旧构建可能返回成功却读出乱码。现在这类脚本里的 `Get-Content` 默认按 UTF-8 读取没有字节顺序标记的文件。读取使用系统代码页的旧文本时，请加 `-Encoding Default`。显式指定的编码优先，写入命令的默认值保持原样。设置只在这个子进程中生效。
+
 ## pytest
 
 Windows x64 预览包 3.0.0-rc.1 有时会把相邻两条断言中的第二条打印两次。主干已在 [PR #29](https://github.com/xgbtxy/ap/pull/29) 修复。可用同一示例核对手头的构建。

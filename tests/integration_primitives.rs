@@ -1281,6 +1281,41 @@ fn direct_exec_explains_a_missing_cmd_extension_without_running_the_shim() {
 
 #[cfg(windows)]
 #[test]
+fn windows_powershell_reads_utf8_without_changing_writes_or_explicit_encodings() {
+    use base64::Engine;
+
+    let tmp = TempDir::new().unwrap();
+    let text = "早安 · İstanbul";
+    fs::write(tmp.path().join("note.md"), text).unwrap();
+    fs::write(tmp.path().join("wide.txt"), b"o\0k\0").unwrap();
+    let script = r#"
+Get-Content -LiteralPath note.md -Raw
+Get-Content wide.txt -Raw -Encoding Unicode
+Set-Content -LiteralPath written.txt -Value 'plain' -NoNewline
+"#;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(script);
+    for (args, input) in [
+        (
+            vec!["exec", "--lang", "powershell", "--run-stdin", "--json"],
+            Some(script),
+        ),
+        (
+            vec!["exec", "--lang", "ps1", "--base64", &encoded, "--json"],
+            None,
+        ),
+    ] {
+        let out = run_ap(tmp.path(), &args, input, &[]);
+        assert!(out.status.success());
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let output = result["output"].as_str().unwrap();
+        assert_eq!(output.lines().collect::<Vec<_>>(), [text, "ok"]);
+        // A blanket *:Encoding default would prepend a BOM in PowerShell 5.1.
+        assert_eq!(fs::read(tmp.path().join("written.txt")).unwrap(), b"plain");
+    }
+}
+
+#[cfg(windows)]
+#[test]
 fn powershell_native_pipe_receives_utf8_without_a_bom() {
     use base64::Engine;
 

@@ -23,6 +23,16 @@ Run `cargo run --locked --release --bin ap -- doctor --json` from this checkout 
 
 The first three checks return `null` when unavailable. Follow `global_bin_hint` or invoke the intended executable by its full path. Doctor leaves the installation and core health status unchanged. On the next global `ap init`, generated rules and skills use the installed path unless it comes first on PATH. Windows rules use PowerShell syntax for quoted paths. Bash examples keep Bash quoting.
 
+## Read a UTF-8 file in Windows PowerShell
+
+After a release build, run this in the repository root. The script sent over the pipe is ASCII. Compare the first three lines with the UTF-8 file, including its Chinese heading. Adjust the executable path if you set `CARGO_TARGET_DIR`.
+
+```powershell
+'Get-Content -LiteralPath README.zh-CN.md -TotalCount 3' | .\target\release\ap.exe exec --lang powershell --run-stdin
+```
+
+On Windows, `--lang powershell`, `pwsh` and `ps1` use Windows PowerShell 5.1 for both stdin and base64 scripts. Older builds could return success with unreadable text. These scripts now default `Get-Content` to UTF-8 for files without a byte order mark. For legacy text in the system code page, use `-Encoding Default`. An explicit encoding takes precedence. Write commands retain their original defaults. The setting only lasts for that child process.
+
 ## pytest
 
 The Windows x64 3.0.0-rc.1 download can show the second assertion twice. [PR #29](https://github.com/xgbtxy/ap/pull/29) fixed this on main. Use the same example to check which behavior your copy has.
