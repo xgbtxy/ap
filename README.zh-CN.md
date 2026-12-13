@@ -1,59 +1,91 @@
-<img src="./assets/logo.svg" width="52" alt="ap">
+# ap · 让编程 Agent 用更少的步骤完成任务
 
-# ap · 让 Agent 干活的方式也能升级
+[English](README.md) · **简体中文** · [下载 v3.0.0](https://github.com/xgbtxy/ap/releases/tag/v3.0.0) · [让我的 Agent 试一次](#让我的-agent-试一次) · [查看对照数据](docs/BENCHMARKS.md)
 
-[English](README.md) · **简体中文** · [下载 v3.0.0](https://github.com/xgbtxy/ap/releases/tag/v3.0.0) · [回放手册](docs/REPLAY.zh-CN.md) · [参与共建](CONTRIBUTING.zh-CN.md)
+给 Codex、Pi、OpenCode 一组本地工具。改函数前，直接查谁在调用它。读表格时，省掉临时解析脚本。测试挂了，先看失败用例和断言，缺哪几行再取哪几行。
 
-**厂商迭代模型，我们迭代模型工作的环境和过程。**
+**15 组 Windows 历史任务中，耗时降幅的中位数是 15.8%。** 其中一次，Codex 从空目录做出一个应用，少调了 14 次工具，提前 100.7 秒通过同样的 6 项验收。
 
-有次测试挂了两处，Rust 一处，Python 一处。Agent 看到的摘要里只剩 Rust。换个更强的模型，它能看见那条消失的断言吗？
+[![Codex 新建应用的历史对照。耗时从 345.3 秒降到 244.6 秒，工具调用从 23 次降到 9 次，两次验收均为 6/6。](assets/codex-task.zh-CN.svg)](docs/BENCHMARKS.md)
 
-我们把这次漏报做成了 ap 的第一道测试。你可以下载一个程序，断开网络，亲手检查它有没有把两处失败都留下来。
+## 我的 Agent 能省多少时间？
 
-ap 是一个本地运行的 Rust 命令行工具和 MCP 服务。我们把这种做法叫 **过程 RSI（递归自改进）**。把一次返工变成能重放的样本，让新旧规则处理同一份输入，验证有效再复用。下一次遇到反例，就用它改进规则和验收标准。规则由你决定，模型权重保持不变。
+| Agent 和任务 | 未用 ap → 用 ap | 少等多久 | 验收 |
+|---|---:|---:|---:|
+| Codex · 跨 14 个文件重构 | 151.6 → 96.6 秒 | **55 秒** | 7/7 → 7/7 |
+| Codex · 读 Word、Excel 和 GBK CSV | 70.5 → 46.5 秒 | **24 秒** | 5/5 → 5/5 |
+| Codex · 升级全栈项目 | 333.6 → 294.3 秒 | **39.3 秒** | 8/8 → 8/8 |
+| Pi · 升级全栈项目 | 483 → 271.5 秒 | **211.5 秒** | 8/8 → 8/8 |
+| OpenCode · 按一句话需求开发 | 430.2 → 182.4 秒 | **247.8 秒** | 7/8 → 8/8 |
 
-## 一条命令，看看 Agent 能看到什么
+- **少调几次工具，能快多少？** Codex 升级全栈项目时，调用从 24 次降到 11 次，耗时缩短了 11.8%。
+- **能省多少 Token？** 14 个文件的重构记录中，Token 从 296k 降到 126k。原表没有拆分输入、输出和缓存，不能按这个比例推算账单。
+
+以上取自[项目早期的 Windows 11 对照记录](docs/BENCHMARKS.md)。17 项中有 15 项同时记录了两次耗时，降幅从 5.8% 到 57.6%。任务、模型和版本各不相同。表中是单次案例，不能预测你的项目会快多少。下面可以用 v3.0.0 自己验证。
+
+## 让我的 Agent 试一次
+
+ap 是一个 Rust 命令行程序，也能作为 MCP 服务。先下载对应平台的压缩包。解压后就能离线演示，无需安装 Rust、配置 Agent 或提供 API Key。
 
 [Windows x64](https://github.com/xgbtxy/ap/releases/download/v3.0.0/ap-x86_64-pc-windows-msvc.zip) · Linux [x64](https://github.com/xgbtxy/ap/releases/download/v3.0.0/ap-x86_64-unknown-linux-musl.tar.gz) / [ARM64](https://github.com/xgbtxy/ap/releases/download/v3.0.0/ap-aarch64-unknown-linux-gnu.tar.gz) · macOS [Apple 芯片](https://github.com/xgbtxy/ap/releases/download/v3.0.0/ap-aarch64-apple-darwin.tar.gz) / [Intel](https://github.com/xgbtxy/ap/releases/download/v3.0.0/ap-x86_64-apple-darwin.tar.gz) · [SHA256SUMS](https://github.com/xgbtxy/ap/releases/download/v3.0.0/SHA256SUMS)
 
-解压后在所在目录运行。无需安装 Rust、配置 Agent 或提供 API Key。
+在解压目录打开 PowerShell，运行下面这行。Linux 或 macOS 用 `./ap demo --zh`。
 
 ```powershell
 .\ap.exe demo --zh
 ```
 
-Linux 或 macOS 用 `./ap demo --zh`。下文把可执行文件简写为 `ap`。从源码体验可运行 `cargo run --locked --bin ap -- demo --zh`。
+[内置的 67 行测试日志](mods/tools/cargo-pytest-sieve/fixtures/before.txt)里，Rust 和 Python 各失败一次。原文 2,641 字节，默认摘要 762 字节，选用 Cargo / pytest 规则后 **655 字节，较原文少 75.2%**。两个失败名、源码位置和断言都保留，两个归档都与原文逐字节一致。这里测的是输出大小，不能据此换算模型费用或任务耗时。
 
-| 同一份 [67 行合成日志](mods/tools/cargo-pytest-sieve/fixtures/before.txt) | 字节数 | 两个失败名、源码位置、断言 | 归档原文 |
-|---|---:|---|---|
-| 输入 | 2,641 | 4 项 | 原文 |
-| 默认摘要 | 762 | 4/4 | 逐字节一致 |
-| Cargo / pytest 规则 | 655 | 4/4 | 逐字节一致 |
+**接着挑一件你本来就要做的事。** 让 Agent 能在终端里找到 `ap`，或把命令中的 `ap` 换成程序完整路径。把下面的文件名或函数名换成你项目里的实际名称。
 
-这条规则在默认摘要的基础上又省下 **107 字节**。字节数包括归档提示。演示会核对 `src/retry.rs:64:9` 和 `503 == 200` 等证据，失败时返回非零状态。它会清理临时归档，不记录使用统计。这组数字只描述这份样本，无法推算模型费用或任务成功率。
+| 我想做的事 | 让 Agent 先运行 | Agent 拿到什么 |
+|---|---|---|
+| 改一个函数的参数 | `ap atlas impact calculate_total` | 定义、可能受影响的调用方和测试，方便逐个核对 |
+| 核对文档和表格 | `ap read brief.docx sales.xlsx orders.csv` | 一次读取三份文件的内容，无需先写解析脚本 |
+| 找到测试失败的原因 | `ap sieve run --compare builtin:cargo-pytest-sieve -- cargo test` | 失败摘要、原始退出码和可回读的日志 ID |
 
-想看两份结果并排显示？在 Windows PowerShell 中运行 `cmd.exe /d /c ".\ap.exe demo --zh --html > report.html"`，再打开文件。Linux 和 macOS 用 `./ap demo --zh --html > report.html`。装了 Python 还可以用 `ap demo --python --zh` 重放一次中文编码错误。
+在 Rust 项目里，可以直接把这段话交给有终端权限的 Agent。
 
-## 换成自己的命令，试试规则何时该退让
-
-```sh
-ap sieve run --compare builtin:cargo-pytest-sieve -- cargo test
-ap sieve run --compare builtin:cargo-pytest-sieve -- python -m pytest -v
-ap gain --observed --since-hours 24
+```text
+用 ap sieve run --compare builtin:cargo-pytest-sieve -- cargo test 跑一次测试。
+列出失败用例、源码位置和实际报错，保留退出码。
+如果摘要不够，先用 ap sieve peek 和返回的 ID 查原文，不要为了找报错再跑一遍。
 ```
 
-选一条你本来就要跑的测试。`run` 只执行一次，保留退出码。只有候选摘要更短、符合预算且通过诊断检查，ap 才会采用它。原文 ID 在末尾，`ap sieve peek ID --lines 40:70` 可以找回细节。命令仍可能修改文件或访问网络。原文会落盘，私有项目请把 `SIEVE_HOME` 指向仓库外的专用目录。
+真实命令仍可能修改文件或访问网络。`sieve` 会把原文保存在本地，私有项目请把 `SIEVE_HOME` 指向仓库外的专用目录。只做内置演示时，ap 会清理临时归档，不记录使用统计。
 
-不用自己的项目也能故意让规则失败。先要求保留断言，再试着保留一条会被过滤的编译进度。
+## 怎么判断对我有没有用？
+
+- **看任务。** 在同一份项目的两份干净副本里，用相同模型、提示和验收条件各跑一次。先对比验收结果，再看总耗时、工具调用和重跑次数。重复几轮并交换先后顺序，减少缓存和偶然性的影响。
+- **看日志。** `ap gain --observed --since-hours 24` 可以查看最近记录的调用里，多少次采用了更短的摘要、相比默认摘要少返回多少字节。任务耗时和全部工具调用请看宿主记录。
+
+<details>
+<summary>亲手试一次规则生效，再让它回退</summary>
+
+`--compare` 只执行一次目标命令。候选摘要必须更短、符合预算且通过诊断检查。试着分别要求保留断言和一条本来会被过滤的编译进度。
 
 ```sh
 ap demo --sample | ap sieve pipe --compare builtin:cargo-pytest-sieve --keep "503 == 200"
 ap demo --sample | ap sieve pipe --compare builtin:cargo-pytest-sieve --keep "Compiling"
 ```
 
-第一条应显示 `selected`，第二条应显示 `missing_signal` 并返回默认摘要。`--keep` 约束候选规则，默认摘要也可能省略这行，需要时查原文。`pipe` 会写入本地归档和统计，无法获知上游退出码。处理含中文的文件请看[原文回放与管道说明](docs/REPLAY.zh-CN.md)。
+第一条应显示 `selected`，第二条应显示 `missing_signal` 并返回默认摘要。`--keep` 约束候选规则，默认摘要也可能省略这行。用 `ap sieve peek ID --lines 40:70` 查原文。`pipe` 会写入本地归档和统计，无法获知上游退出码。Windows PowerShell 5.1 可能改变管道字节，参见[回放手册](docs/REPLAY.zh-CN.md)。
 
-## 从哪一层开始改进，由你决定
+</details>
+
+<details>
+<summary>生成离线报告、测试中文编码或从源码运行</summary>
+
+在 Windows PowerShell 中运行 `cmd.exe /d /c ".\ap.exe demo --zh --html > report.html"`，再打开文件。Linux 和 macOS 用 `./ap demo --zh --html > report.html`。装了 Python 可以用 `ap demo --python --zh` 重放一次中文编码错误。从源码体验可运行 `cargo run --locked --bin ap -- demo --zh`。
+
+</details>
+
+## 让下一次任务也受益
+
+**厂商迭代模型，我们迭代模型工作的环境和过程。**
+
+我们把这种做法叫 **过程 RSI（递归自改进）**。把一次返工变成能重放的样本，让新旧规则处理同一份输入，验证有效再复用。下一次遇到反例，就用它改进规则和验收标准。规则由你决定，模型权重保持不变。
 
 | 层次 | 可以动手的地方 | 如何确认有用 |
 |---|---|---|
