@@ -1913,6 +1913,87 @@ fn rust_panic_reason<'a>(header: &str, next: &'a str) -> Option<&'a str> {
         .then_some(next)
 }
 
+#[derive(Default)]
+struct PytestCounts {
+    passed: usize,
+    failed: usize,
+    skipped: usize,
+    errors: usize,
+}
+
+#[derive(Default)]
+struct PytestRun<'a> {
+    active: bool,
+    passed: usize,
+    skipped: usize,
+    failed: HashSet<&'a str>,
+    errors: HashSet<&'a str>,
+}
+
+impl PytestRun<'_> {
+    fn finish(&mut self, line: &str) -> Option<PytestCounts> {
+        if !self.active || !line.contains(" in ") {
+            return None;
+        }
+        let counts = pytest_footer(line)?;
+        // A node can appear in both the progress list and short report (-rA).
+        // An unrelated footer must never erase a recorded outcome.
+        if counts.failed < self.failed.len()
+            || counts.errors < self.errors.len()
+            || (self.passed > 0 && counts.passed == 0)
+            || (self.skipped > 0 && counts.skipped == 0)
+        {
+            return None;
+        }
+        *self = Self::default();
+        Some(counts)
+    }
+}
+
+// A parameter ID may itself contain the separator before the failure reason.
+fn pytest_short_node(row: &str) -> &str {
+    let Some((first, _)) = row.split_once(" - ") else {
+        return row;
+    };
+    if first.contains('[') && !first.ends_with(']') {
+        return row.find("] - ").map_or(row, |end| &row[..=end]);
+    }
+    first
+}
+
+// Match a complete pytest terminal summary, including optional long-run duration.
+// A log message mentioning a pass count must not replace the observed test rows.
+fn pytest_footer(line: &str) -> Option<PytestCounts> {
+    let (items, elapsed) = line.trim_matches('=').trim().rsplit_once(" in ")?;
+    static DURATION: OnceLock<Regex> = OnceLock::new();
+    if !DURATION
+        .get_or_init(|| Regex::new(r"^[0-9]+\.[0-9]+s(?: \([0-9]+:[0-9]{2}:[0-9]{2}\))?$").unwrap())
+        .is_match(elapsed)
+    {
+        return None;
+    }
+    let mut counts = PytestCounts::default();
+    for item in items.split(", ") {
+        let (n, kind) = item.split_once(' ')?;
+        let n = n.parse::<usize>().ok()?;
+        let slot = match kind {
+            "passed" => &mut counts.passed,
+            "failed" => &mut counts.failed,
+            "skipped" => &mut counts.skipped,
+            "error" | "errors" => &mut counts.errors,
+            "warning" | "warnings" | "deselected" | "xfailed" | "xpassed" | "rerun" | "reruns" => {
+                continue
+            }
+            _ => return None,
+        };
+        if n == 0 || *slot != 0 {
+            return None;
+        }
+        *slot = n;
+    }
+    Some(counts)
+}
+
 fn try_summarize_test_output(clean: &str) -> Option<String> {
     static TEST_RES: OnceLock<(Regex, Regex, Regex, Regex, Regex, Regex)> = OnceLock::new();
     let (pass_re, fail_re, skip_re, summary_re, assert_re, dotnet_summary_re) =
@@ -1974,8 +2055,14 @@ fn try_summarize_test_output(clean: &str) -> Option<String> {
     // Each complete VSTest summary represents one run, including retries.
     // Detailed lines can be missing or repeated, so never add them to these totals.
     let mut dotnet_counts = None;
+    let mut dotnet_failures = HashSet::new();
     let mut other_failures = HashSet::new();
     let mut pytest_seen = false;
+    let mut pytest = PytestRun::default();
+    let mut pytest_failed = 0usize;
+    let mut pytest_errors = 0usize;
+    let mut pytest_progress = Vec::new();
+    let mut error_heading = None;
     let mut terse_failure = false;
     let mut rust_run = None;
 
@@ -1991,6 +2078,46 @@ fn try_summarize_test_output(clean: &str) -> Option<String> {
                 .and_then(|n| n.parse::<usize>().ok())
                 .map(|total| (total, passed, skipped));
         }
+        // Quiet pytest reports progress in dots, verbose runs list each node.
+        // Use one source of counts per completed run and keep incomplete rows.
+        let pytest_node = tr.contains(".py::");
+        pytest.active |= pytest_node
+            || (tr.starts_with("platform ") && tr.contains("pytest-"))
+            || (tr.ends_with("%]")
+                && tr
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|s| s.bytes().all(|c| b".FEsxXR".contains(&c))));
+        if let Some(counts) = pytest.finish(tr) {
+            passed = passed.checked_add(counts.passed)?;
+            skipped = skipped.checked_add(counts.skipped)?;
+            pytest_failed = pytest_failed.checked_add(counts.failed)?;
+            pytest_errors = pytest_errors.checked_add(counts.errors)?;
+            if summary_lines.len() < 4 {
+                summary_lines.push(format!("  {}", trunc_chars(tr, 140)));
+            }
+            continue;
+        }
+        // Collection and fixture errors can have a bare node in the short
+        // report. Keep the first exception from the corresponding traceback.
+        if tr.starts_with("___") {
+            let heading = tr.trim_start_matches('_').trim_start();
+            error_heading = (heading.starts_with("ERROR collecting ")
+                || heading.starts_with("ERROR at setup of ")
+                || heading.starts_with("ERROR at teardown of "))
+            .then_some(idx);
+        } else if tr.starts_with("===") || tr.starts_with("---") {
+            error_heading = None;
+        } else if tr.starts_with("E ") && failure_snippets.len() < 8 {
+            if let Some(header) = error_heading.take() {
+                if let Some(reason) = detail(idx) {
+                    let title = detail(header)
+                        .map(|s| format!("{s}\n      "))
+                        .unwrap_or_default();
+                    failure_snippets.push(format!("  - {title}{reason}"));
+                }
+            }
+        }
         if let Some(cap) = fail_re.captures(tr) {
             terse_failure |= cap.name("terse").is_some();
             let name = cap
@@ -2002,21 +2129,37 @@ fn try_summarize_test_output(clean: &str) -> Option<String> {
                 .unwrap_or(tr);
             // Pytest can list the same node in verbose output and the final summary.
             // Keep the full node for identity, including parameter IDs containing spaces.
-            let node = name.split_once(".py::").is_some();
-            let name = if node && tr.starts_with("FAILED ") {
-                tr[7..].split(" - ").next().unwrap_or(name).trim()
-            } else {
-                name
-            };
+            let node =
+                name.contains(".py::") || (tr.starts_with("ERROR ") && name.ends_with(".py"));
+            let name = tr
+                .strip_prefix("FAILED ")
+                .or_else(|| tr.strip_prefix("ERROR "))
+                .filter(|_| node)
+                .map(pytest_short_node)
+                .unwrap_or(name);
             pytest_seen |= node;
-            if cap.get(6).is_none() {
+            if node {
+                pytest.active = true;
+                if tr.starts_with("ERROR ")
+                    || tr
+                        .strip_prefix(name)
+                        .is_some_and(|rest| rest.trim_start().starts_with("ERROR"))
+                {
+                    pytest.errors.insert(name);
+                } else {
+                    pytest.failed.insert(name);
+                }
+            } else if cap.get(6).is_some() {
+                dotnet_failures.insert(name);
+            } else {
                 other_failures.insert(name);
             }
             let nm = trunc_chars(name, 100);
             if failed_seen.insert(name) {
                 failed_names.push(nm);
             }
-            if failure_snippets.len() < 8 {
+            let progress_row = cap.get(7).is_some();
+            if failure_snippets.len() < 8 && (!progress_row || pytest_progress.len() < 8) {
                 // A pytest heading may already be visible as an assertion in the
                 // previous window. Still look ahead for diagnostics unique to this one.
                 let mut block: Vec<_> = detail(idx).into_iter().collect();
@@ -2027,7 +2170,10 @@ fn try_summarize_test_output(clean: &str) -> Option<String> {
                     .skip(idx + 1)
                 {
                     let nxt = raw_nxt.trim();
-                    if nxt.is_empty() || pass_re.is_match(nxt) {
+                    if nxt.is_empty()
+                        || pass_re.is_match(nxt)
+                        || (node && ["===", "___", "---"].iter().any(|p| nxt.starts_with(p)))
+                    {
                         break;
                     }
                     if assert_re.is_match(nxt)
@@ -2040,14 +2186,25 @@ fn try_summarize_test_output(clean: &str) -> Option<String> {
                         }
                     }
                 }
-                if !block.is_empty() {
+                if progress_row && block.len() == 1 {
+                    // Bare status rows must not crowd actual errors out of the eight slots.
+                    pytest_progress.push(format!("  - {}", block[0]));
+                } else if !block.is_empty() {
                     failure_snippets.push(format!("  - {}", block.join("\n      ")));
                 }
             }
         } else if pass_re.is_match(tr) {
-            passed = passed.checked_add(1)?;
+            if pytest_node {
+                pytest.passed += 1;
+            } else {
+                passed = passed.checked_add(1)?;
+            }
         } else if skip_re.is_match(tr) {
-            skipped = skipped.checked_add(1)?;
+            if pytest_node || (pytest.active && tr.starts_with("SKIPPED [")) {
+                pytest.skipped += 1;
+            } else {
+                skipped = skipped.checked_add(1)?;
+            }
         }
         // Quiet libtest prints dots and "i" for passes and skips.
         // Read those two counts from this run's footer, keeping named failures above.
@@ -2113,6 +2270,10 @@ fn try_summarize_test_output(clean: &str) -> Option<String> {
         }
     }
 
+    failure_snippets.extend(pytest_progress.into_iter().take(8 - failure_snippets.len()));
+    passed = passed.checked_add(pytest.passed)?;
+    skipped = skipped.checked_add(pytest.skipped)?;
+    pytest_errors = pytest_errors.checked_add(pytest.errors.len())?;
     let has_runner_signal = pytest_seen
         || !summary_lines.is_empty()
         || passed >= 3
@@ -2121,24 +2282,31 @@ fn try_summarize_test_output(clean: &str) -> Option<String> {
         return None;
     }
 
-    let (failed_count, passed, skipped) = if let Some((f, p, s)) = dotnet_counts {
-        (
-            f.checked_add(other_failures.len())?,
-            p.checked_add(passed)?,
-            s.checked_add(skipped)?,
-        )
+    let (f, p, s) = dotnet_counts.unwrap_or((dotnet_failures.len(), 0, 0));
+    let passed = p.checked_add(passed)?;
+    let skipped = s.checked_add(skipped)?;
+    let failed_count = f
+        .checked_add(other_failures.len())?
+        .checked_add(pytest_failed)?
+        .checked_add(pytest.failed.len())?;
+    let errors = if pytest_errors > 0 {
+        format!(", errors={pytest_errors}")
     } else {
-        (failed_names.len(), passed, skipped)
+        String::new()
     };
-
     let mut out = vec![format!(
-        "Test Runner Digest (passed={passed}, failed={}, skipped={skipped} across {} lines):",
+        "Test Runner Digest (passed={passed}, failed={}, skipped={skipped}{errors} across {} lines):",
         failed_count,
         lines.len()
     )];
     if !failed_names.is_empty() {
+        let label = if pytest_errors > 0 {
+            "Affected Tests"
+        } else {
+            "Failed Tests"
+        };
         out.push(format!(
-            "Failed Tests ({}): {}",
+            "{label} ({}): {}",
             failed_names.len(),
             failed_names
                 .iter()
@@ -4703,6 +4871,127 @@ pub fn run_cli_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pytest_footer_counts_errors_separately_in_quiet_and_verbose_runs() {
+        let summary = concat!(
+            "FAILED test_rate.py::test_backoff - assert 8 < 5\n",
+            "ERROR test_rate.py::test_cache[slow path] - RuntimeError: cache unavailable\n",
+            "1 failed, 92 passed, 2 skipped, 1 warning, 1 error in 0.42s\n"
+        );
+        let verbose = concat!(
+            "test_rate.py::test_ready PASSED [  1%]\n",
+            "test_rate.py::test_old SKIPPED [  2%]\n",
+            "test_rate.py::test_backoff FAILED [ 99%]\n",
+            "test_rate.py::test_cache[slow path] ERROR [100%]\n"
+        );
+        for run in [
+            format!(".sFE [100%]\n{summary}"),
+            format!("{verbose}{summary}"),
+        ] {
+            let digest = try_summarize_test_output(&run).unwrap();
+            assert!(
+                digest.starts_with("Test Runner Digest (passed=92, failed=1, skipped=2, errors=1 "),
+                "{digest}"
+            );
+            assert!(digest.contains("Affected Tests (2): test_rate.py::test_backoff, test_rate.py::test_cache[slow path]"), "{digest}");
+            assert!(
+                digest.contains("assert 8 < 5") && digest.contains("cache unavailable"),
+                "{digest}"
+            );
+        }
+    }
+
+    #[test]
+    fn pytest_totals_do_not_erase_other_runners_or_duplicate_rows() {
+        let py = concat!(
+            "unit.py::test_ok PASSED [ 50%]\n",
+            "unit.py::test_limit[near - far] FAILED [100%]\n",
+            "FAILED unit.py::test_limit[near - far] - assert 3 < 2\n",
+            "==== 1 failed, 1 passed, 3 deselected, 2 xfailed in 60.00s (0:01:00) ====\n",
+        );
+        let log = format!(
+            "test rust_success ... ok\ntest rust_failure ... FAILED\n{py}{py}\
+             Failed! - Failed: 1, Passed: 3, Skipped: 1, Total: 5\n"
+        );
+        let digest = try_summarize_test_output(&log).unwrap();
+        assert!(digest.contains("passed=6, failed=4, skipped=1"), "{digest}");
+        assert!(
+            digest.contains("Failed Tests (2): rust_failure, unit.py::test_limit[near - far]\n")
+        );
+        assert_eq!(
+            pytest_short_node("test.py::case[low - high]"),
+            "test.py::case[low - high]"
+        );
+        let teardown = "case.py::test_case PASSED [100%]\nERROR case.py::test_case - cleanup\n=== 1 passed, 1 error in 0.01s ===\n";
+        let digest = try_summarize_test_output(teardown).unwrap();
+        assert!(
+            digest.contains("passed=1, failed=0, skipped=0, errors=1"),
+            "{digest}"
+        );
+    }
+
+    #[test]
+    fn pytest_counts_require_evidence_and_a_complete_footer() {
+        for tail in [
+            "99 passed in 0.01s",
+            "99 passed, 1 error in 0.01s",
+            "1 failed, 9 passed in ...",
+            "1 failed, 4 passed, 5 passed in 0.50s",
+            "1 failed, 99999999999999999999999 passed in 0.1s",
+            "log 1 failed, 8 passed in 0.50s",
+        ] {
+            let log = format!("FAILED test_a.py::test_a - assert 1 == 0\n{tail}\n");
+            let digest = try_summarize_test_output(&log).unwrap();
+            assert!(digest.contains("passed=0, failed=1, skipped=0"), "{digest}");
+        }
+        let other = "test sample ... ok\ntest limit ... FAILED\n88 passed in 0.5s\n";
+        assert!(try_summarize_test_output(other)
+            .unwrap()
+            .contains("passed=1, failed=1, skipped=0"));
+    }
+
+    #[test]
+    fn pytest_errors_retain_the_exception_under_progress_and_output_pressure() {
+        let mut log = String::new();
+        for i in 0..8 {
+            log.push_str(&format!(
+                "test_db.py::test_close[{i}] PASSED\ntest_db.py::test_close[{i}] ERROR\n"
+            ));
+        }
+        log.push_str(concat!(
+            "================ ERRORS ================\n",
+            "_____ ERROR at teardown of test_close[0] _____\n",
+            "E   RuntimeError: release failed\n",
+            "----- Captured stdout teardown -----\n",
+            "E   unrelated output\n",
+            "===== 8 passed, 8 errors in 0.19s =====\n",
+        ));
+        let digest = try_summarize_test_output(&log).unwrap();
+        assert!(
+            digest.contains("passed=8, failed=0, skipped=0, errors=8"),
+            "{digest}"
+        );
+        assert_eq!(
+            digest
+                .matches("L19: E   RuntimeError: release failed")
+                .count(),
+            1
+        );
+        assert!(!digest.contains("unrelated output"));
+        assert_eq!(digest.matches("  - L").count(), 8);
+
+        let collection = concat!(
+            "_____ ERROR collecting test_math.py _____\n",
+            "E   ModuleNotFoundError: missing arithmetic module\n",
+            "===== short test summary info =====\n",
+            "ERROR test_math.py\n",
+            "===== 1 error in 0.01s =====\n",
+        );
+        let digest = try_summarize_test_output(collection).unwrap();
+        assert!(digest.contains("failed=0, skipped=0, errors=1"), "{digest}");
+        assert!(digest.contains("L2: E   ModuleNotFoundError: missing arithmetic module"));
+    }
 
     #[test]
     fn failure_details_keep_each_source_line_once() {
