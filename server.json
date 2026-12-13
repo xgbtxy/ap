@@ -8,56 +8,56 @@
     "source": "github"
   },
   "websiteUrl": "https://github.com/xgbtxy/ap",
-  "version": "2.117.0",
+  "version": "3.0.0",
   "packages": [
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/xgbtxy/ap/releases/download/v2.117.0/ap-mcp-windows-x64.mcpb",
-      "version": "2.117.0",
-      "fileSha256": "6620f764fe1d3debedd907b0e02d01929e70272d1a1308fa3f170a0aea7ca52e",
+      "identifier": "https://github.com/xgbtxy/ap/releases/download/v3.0.0/ap-mcp-windows-x64.mcpb",
+      "version": "3.0.0",
+      "fileSha256": "208ea2867fab1677ca40a92e5e330cb489a960ebae3c5d527b5169c24e970728",
       "transport": {
         "type": "stdio"
       }
     },
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/xgbtxy/ap/releases/download/v2.117.0/ap-mcp-darwin-arm64.mcpb",
-      "version": "2.117.0",
-      "fileSha256": "22e0aba41bf63d6fbdefa26c064653376210608cf4ff575d0f90bff0d68f56e9",
+      "identifier": "https://github.com/xgbtxy/ap/releases/download/v3.0.0/ap-mcp-darwin-arm64.mcpb",
+      "version": "3.0.0",
+      "fileSha256": "494444d9d6bfb4d8eb82d50788d8abbc92d3b915d9789b8890466e6eb3a94600",
       "transport": {
         "type": "stdio"
       }
     },
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/xgbtxy/ap/releases/download/v2.117.0/ap-mcp-darwin-x64.mcpb",
-      "version": "2.117.0",
-      "fileSha256": "c0f415961f79944358c3b09f4612c46407ba3fd62e26598377ebd77e4dcf1d92",
+      "identifier": "https://github.com/xgbtxy/ap/releases/download/v3.0.0/ap-mcp-darwin-x64.mcpb",
+      "version": "3.0.0",
+      "fileSha256": "13390df3e96533348c6eda9c5370259bf593e0d569a38ca3c346e99921a4b8d1",
       "transport": {
         "type": "stdio"
       }
     },
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/xgbtxy/ap/releases/download/v2.117.0/ap-mcp-linux-x64.mcpb",
-      "version": "2.117.0",
-      "fileSha256": "877e2d158f43e96467c4eb018ee9a3ac0404169b44c8a5d4556b07a3763e3dd3",
+      "identifier": "https://github.com/xgbtxy/ap/releases/download/v3.0.0/ap-mcp-linux-x64.mcpb",
+      "version": "3.0.0",
+      "fileSha256": "f9117d89f5eb8f286d9dbc8febf5324fb5bc0217387b8dffa4c0e5a1af456b6d",
       "transport": {
         "type": "stdio"
       }
     },
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/xgbtxy/ap/releases/download/v2.117.0/ap-mcp-linux-arm64.mcpb",
-      "version": "2.117.0",
-      "fileSha256": "4d133f645d8a6ca242568dcc12e5353ba26a1d34d5fa131e842bdd1982cdb743",
+      "identifier": "https://github.com/xgbtxy/ap/releases/download/v3.0.0/ap-mcp-linux-arm64.mcpb",
+      "version": "3.0.0",
+      "fileSha256": "8cb263fbc0dbe187105b8b5315e14ee55590b29d0168f38169eda4c6659f13c0",
       "transport": {
         "type": "stdio"
       }
     },
     {
       "registryType": "oci",
-      "identifier": "ghcr.io/xgbtxy/ap:2.117.0",
+      "identifier": "ghcr.io/xgbtxy/ap:3.0.0",
       "transport": {
         "type": "stdio"
       }

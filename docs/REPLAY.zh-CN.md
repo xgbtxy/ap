@@ -100,6 +100,22 @@ ap gain --observed --json
 
 `ap gain --observed` 的 `compared` 统计有效对照，`selected` 统计采纳，`bytes_avoided` 只累加当次默认摘要与采纳结果的字节差。单用 `--mod` 不计入这三项。每次对照只记一个事件，条件内容不进入该事件。原文仍在本地，避免把敏感内容放进命令行或公开日志。
 
+### 在 Windows 上复现相同的字节数
+
+在同一台机器上解压 v3.0.0 的 Windows 正式包，实测结果如下。要求保留 `503 == 200` 时会选择更短的候选。改为要求保留 `Compiling` 时，两版 PowerShell 都会返回默认摘要。
+
+| 运行方式 | 输入 | 默认摘要 | 候选摘要 |
+|---|---:|---:|---:|
+| 内置演示、cmd.exe 或 PowerShell 7.6.9 原生管道 | 2,641 B | 762 B | 655 B |
+| 本次 Windows PowerShell 5.1 原生管道 | 2,711 B | 762 B | 658 B |
+
+5.1 的管道增加了 3 字节的 UTF-8 BOM，并把 67 个换行改成了 CRLF。归档记录的是程序实际收到的文本。具体行为受 Shell 编码设置影响。如需保留内置样本的原始字节，两版 PowerShell 均可在解压目录运行下列命令。
+
+```powershell
+.\ap.exe demo --zh
+cmd.exe /d /c ".\ap.exe demo --sample | .\ap.exe sieve pipe --compare builtin:cargo-pytest-sieve"
+```
+
 ## 让工具规则真正参与执行
 
 ```powershell

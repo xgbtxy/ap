@@ -100,6 +100,22 @@ The first two commands should yield `selected` and `missing_signal` respectively
 
 `ap gain --observed` counts completed comparisons in `compared`, accepted candidates in `selected` and the total difference from their corresponding standard digests in `bytes_avoided`. Plain `--mod` calls do not contribute to these three fields. Each comparison records one event without the literal values. The archive still holds original text. Keep sensitive values out of arguments and public logs.
 
+### Reproduce the exact bytes on Windows
+
+The v3.0.0 Windows download produced the following results on the same machine. The filter selected the shorter candidate when asked to keep `503 == 200`. Requiring `Compiling` returned the standard digest on both shells.
+
+| Path | Input | Standard | Candidate |
+|---|---:|---:|---:|
+| Built-in demo, cmd.exe or PowerShell 7.6.9 native pipe | 2,641 B | 762 B | 655 B |
+| Windows PowerShell 5.1 native pipe in this test | 2,711 B | 762 B | 658 B |
+
+The 5.1 pipe added a three-byte UTF-8 BOM and converted 67 line endings to CRLF. The received text is what gets archived. Exact behavior can depend on shell encoding settings. To preserve the original sample, run the following from the unpacked directory in either PowerShell version.
+
+```powershell
+.\ap.exe demo
+cmd.exe /d /c ".\ap.exe demo --sample | .\ap.exe sieve pipe --compare builtin:cargo-pytest-sieve"
+```
+
 ## Apply a tool rule to a live command
 
 ```powershell
