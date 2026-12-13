@@ -66,6 +66,7 @@ fn doctor_distinguishes_a_missing_install_from_a_replay_capable_one() {
             command(d)
                 .env("HOME", d)
                 .env("USERPROFILE", d)
+                .env("PATH", d.join(".local/bin"))
                 .args(["doctor", "--json"])
                 .output()
                 .unwrap(),
@@ -75,6 +76,10 @@ fn doctor_distinguishes_a_missing_install_from_a_replay_capable_one() {
     assert_eq!(missing["ok"], true);
     assert_eq!(missing["global_bin_up_to_date"], false);
     assert_eq!(missing.get("global_bin_demo_help_ok"), Some(&Value::Null));
+    assert_eq!(
+        missing.get("global_bin_matches_running"),
+        Some(&Value::Null)
+    );
 
     let bin = d.join(".local/bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -85,8 +90,108 @@ fn doctor_distinguishes_a_missing_install_from_a_replay_capable_one() {
     }
     let installed = doctor();
     assert_eq!(installed["global_bin_demo_help_ok"], true);
+    assert_eq!(installed["global_bin_matches_running"], true);
+    assert_eq!(installed["global_bin_first_on_path"], true);
     assert_eq!(installed["global_bin_up_to_date"], true);
     assert!(installed["global_bin_hint"].is_null());
+
+    #[cfg(windows)]
+    {
+        std::fs::write(bin.join("ap.ps1"), "# local launcher").unwrap();
+        let shadowed = doctor();
+        assert_eq!(shadowed["global_bin_first_on_path"], false);
+        assert_eq!(shadowed["global_bin_up_to_date"], true);
+        assert!(shadowed["global_bin_hint"]
+            .as_str()
+            .unwrap()
+            .contains("Get-Command"));
+    }
+}
+
+#[test]
+fn init_and_doctor_agree_when_another_ap_precedes_the_install() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("agent home $tools");
+    let bin = home.join(".local/bin");
+    let other = home.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let name = format!("ap{}", std::env::consts::EXE_SUFFIX);
+    // Even an identical copy can diverge after the next upgrade.
+    std::fs::copy(env!("CARGO_BIN_EXE_ap"), other.join(&name)).unwrap();
+    for (dirs, first) in [
+        (vec![&other, &bin], Some(false)),
+        (vec![&bin, &other], Some(true)),
+        (vec![&other], Some(false)),
+        (vec![], None),
+    ] {
+        let run = |args: &[&str]| {
+            command(&home)
+                .env("HOME", &home)
+                .env("USERPROFILE", &home)
+                .env("PATH", std::env::join_paths(&dirs).unwrap())
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        assert!(run(&["init", "--agent", "codex", "--only", "sieve"])
+            .status
+            .success());
+        let rules = std::fs::read_to_string(home.join(".codex/AGENTS.md")).unwrap();
+        let skill = std::fs::read_to_string(home.join(".codex/skills/sieve/SKILL.md")).unwrap();
+        if cfg!(windows) && first != Some(true) {
+            assert!(rules.contains("& '"));
+            assert!(!skill.contains("& '"));
+        }
+        for text in [rules, skill] {
+            assert_eq!(text.contains("agent home $tools"), first != Some(true));
+            assert_eq!(
+                text.contains(&format!("/.local/bin/{name}")),
+                first != Some(true)
+            );
+        }
+        let report = json(run(&["doctor", "--json"]));
+        assert_eq!(report["global_bin_up_to_date"], true);
+        assert_eq!(report["global_bin_first_on_path"], serde_json::json!(first));
+        assert_eq!(report["global_bin_hint"].is_string(), first == Some(false));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_does_not_confuse_matching_help_and_version_with_matching_builds() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let bin = d.join(".local/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let exe = bin.join("ap");
+    std::fs::write(
+        &exe,
+        concat!(
+            "#!/bin/sh\n",
+            "if [ \"$1\" = --version ]; then echo 'ap ",
+            env!("CARGO_PKG_VERSION"),
+            "'; fi\n",
+            "exit 0\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let report = json(
+        command(d)
+            .env("HOME", d)
+            .args(["doctor", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["global_bin_demo_help_ok"], true);
+    assert_eq!(report["global_bin_matches_running"], false);
+    assert_eq!(report["global_bin_up_to_date"], false);
+    assert!(report["global_bin_hint"]
+        .as_str()
+        .unwrap()
+        .contains("different"));
 }
 
 #[cfg(unix)]

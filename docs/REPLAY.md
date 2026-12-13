@@ -5,18 +5,27 @@
 ## Check the active build
 
 ```powershell
-Get-Command ap
+Get-Command ap -All
 ap --version
 ap demo --help
 ```
 
 Preview builds can share a version number. If demo is missing, run `cargo build --locked --release --bin ap` from this branch, then `.\target\release\ap.exe demo`. With CARGO_TARGET_DIR set, use the release binary there instead. You can keep your global installation.
 
-To compare the preview with the copy installed by `ap init`, run `cargo run --locked --bin ap -- doctor --json` from the preview checkout. The check targets `~/.local/bin/ap` (`ap.exe` on Windows). Your shell may resolve another copy. `global_bin_demo_help_ok` reports whether `demo --help` exited successfully, or `null` if the check was unavailable. `global_bin_up_to_date` requires both a matching version and a successful help check. Look at `global_bin_hint` for recovery steps. The check never runs the replay or changes the installation. A missing or stale copy leaves the core health result unchanged.
+Run `cargo run --locked --release --bin ap -- doctor --json` from this checkout to compare that build with the copy installed by `ap init` in `~/.local/bin`. The downloadable Windows preview predates the file and PATH checks. Missing fields in an older report mean the checks were unavailable.
+
+| Field | What it tells you |
+|---|---|
+| `global_bin_demo_help_ok` | The installed copy accepted `demo --help`. |
+| `global_bin_matches_running` | Both paths refer to the same executable or the files have identical bytes. Debug and release builds can differ even at the same revision. |
+| `global_bin_first_on_path` | The first ap file found on PATH resolves to the installed path. Another copy with identical bytes can still take precedence. Check the shell for aliases, functions or custom extension order. |
+| `global_bin_up_to_date` | The version, help check and file comparison all match the running build. This is a local comparison. It never queries releases. |
+
+The first three checks return `null` when unavailable. Follow `global_bin_hint` or invoke the intended executable by its full path. Doctor leaves the installation and core health status unchanged. On the next global `ap init`, generated rules and skills use the installed path unless it comes first on PATH. Windows rules use PowerShell syntax for quoted paths. Bash examples keep Bash quoting.
 
 ## pytest
 
-**A first PR can start with a test.** In the Windows x64 3.0.0-rc.1 preview, the second of two adjacent pytest failures can appear once as context for the first and again as its own line.
+The Windows x64 3.0.0-rc.1 download can show the second assertion twice. [PR #29](https://github.com/xgbtxy/ap/pull/29) fixed this on main. Use the same example to check which behavior your copy has.
 
 Put the preview `ap.exe` in an empty folder and save the code below as `test_sums.py`. We used pytest 9.2.0 with automatic third-party plugin loading disabled. In a fresh PowerShell window, first run `$env:PYTEST_DISABLE_PLUGIN_AUTOLOAD = "1"`.
 
@@ -43,7 +52,7 @@ $LASTEXITCODE
 
 Both commands should return 1 and report 100 passes and 2 failures. In the digest's `Failure Details` section, look for the source line containing `assert 3 == 4`. We saw the same line number twice. The number varies with the environment.
 
-Start a regression test in [ap-sieve](../crates/ap-sieve/src/lib.rs). Each source line number should appear only once in the details, with both failed names and assertions preserved. Identical text on two distinct source lines should stay visible twice. Keep local logs out of the PR.
+In the [fixed digest](../crates/ap-sieve/src/lib.rs), each source line number appears once in the details, with both failed names and assertions preserved. Identical text on two distinct source lines stays visible twice.
 
 ## Two local experiments
 
