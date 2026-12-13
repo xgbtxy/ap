@@ -1946,7 +1946,8 @@ fn try_summarize_test_output(clean: &str) -> Option<String> {
     let mut skipped = 0usize;
     let mut summary_lines: Vec<String> = Vec::new();
     let mut failure_snippets: Vec<String> = Vec::new();
-    // The short failure window and Cargo's later failures section can overlap.
+    // Failure headings, nearby context and Cargo's failures section can overlap.
+    // A source line is unique by position, even if another test prints the same text.
     // Count a panic location and its message as one snippet, keeping both line numbers.
     let mut shown = HashSet::new();
     let mut detail = |idx: usize| {
@@ -2016,7 +2017,9 @@ fn try_summarize_test_output(clean: &str) -> Option<String> {
                 failed_names.push(nm);
             }
             if failure_snippets.len() < 8 {
-                let mut block = vec![format!("L{}: {}", idx + 1, trunc_chars(tr, 150))];
+                // A pytest heading may already be visible as an assertion in the
+                // previous window. Still look ahead for diagnostics unique to this one.
+                let mut block: Vec<_> = detail(idx).into_iter().collect();
                 for (k, raw_nxt) in lines
                     .iter()
                     .enumerate()
@@ -2037,7 +2040,9 @@ fn try_summarize_test_output(clean: &str) -> Option<String> {
                         }
                     }
                 }
-                failure_snippets.push(format!("  - {}", block.join("\n      ")));
+                if !block.is_empty() {
+                    failure_snippets.push(format!("  - {}", block.join("\n      ")));
+                }
             }
         } else if pass_re.is_match(tr) {
             passed = passed.checked_add(1)?;
@@ -2098,9 +2103,6 @@ fn try_summarize_test_output(clean: &str) -> Option<String> {
                 continue;
             }
             if in_failures_detail && assert_re.is_match(tr) {
-                if failure_snippets.iter().any(|s| s.contains(tr)) {
-                    continue;
-                }
                 if let Some(text) = detail(idx) {
                     failure_snippets.push(format!("  - {text}"));
                     if failure_snippets.len() >= 8 {
@@ -4701,6 +4703,38 @@ pub fn run_cli_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failure_details_keep_each_source_line_once() {
+        let log = concat!(
+            "test_math.py::test_low FAILED [ 50%]\n",
+            "test_math.py::test_high FAILED [100%]\n\n",
+            "FAILED test_math.py::test_low - assert 2 < 1\n",
+            "FAILED test_math.py::test_high - assert 6 < 5\n",
+            "FAILED test_math.py::test_high - assert 6 < 5\n",
+        );
+        let digest = try_summarize_test_output(log).unwrap();
+        assert!(
+            digest.contains("Failed Tests (2): test_math.py::test_low, test_math.py::test_high")
+        );
+        let details = digest.split_once("Failure Details:\n").unwrap().1;
+        assert_eq!(details.lines().count(), 5, "{details}");
+        for (index, line) in log.lines().enumerate().filter(|(_, s)| !s.is_empty()) {
+            let expected = format!("L{}: {line}", index + 1);
+            assert_eq!(details.matches(&expected).count(), 1, "{details}");
+        }
+
+        let rust = concat!(
+            "test one ... FAILED\ntest two ... FAILED\n\nfailures:\n",
+            "thread 'one' panicked at src/lib.rs:4:1:\nassertion failed\nleft: 1\nright: 2\n",
+            "thread 'two' panicked at src/lib.rs:7:1:\nassertion failed\nleft: 1\nright: 3\n",
+            "test result: FAILED. 0 passed; 2 failed\n",
+        );
+        let digest = try_summarize_test_output(rust).unwrap();
+        for marker in ["L7: left: 1", "L11: left: 1"] {
+            assert_eq!(digest.matches(marker).count(), 1, "{digest}");
+        }
+    }
 
     #[test]
     fn rust_workspace_counts_quiet_successful_suites_without_double_counting() {
