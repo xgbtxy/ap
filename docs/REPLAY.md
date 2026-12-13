@@ -54,6 +54,8 @@ Both commands should return 1 and report 100 passes and 2 failures. In the diges
 
 In the [fixed digest](../crates/ap-sieve/src/lib.rs), each source line number appears once in the details, with both failed names and assertions preserved. Identical text on two distinct source lines stays visible twice.
 
+For a completed pytest run, the default test digest uses the runner's totals. Compare `-q`, `-v` and `-v -rA` on the same suite. Repeated status lines should not change the counts. A fixture can fail after a test passed. In that case the header includes both the pass and a separate `errors` count. Check the exit code even if `failed=0`. Without a complete, consistent footer the digest can count only observed rows. Use the archive for the full traceback.
+
 ## Two local experiments
 
 - `ap demo` reads a compiled-in synthetic log and exercises the standard digest and built-in Cargo/pytest filter in separate temporary archives. It checks both failure names, source line, assertion, byte-for-byte archive contents, shorter output, two failures in the standard summary and actual selection of the filter. Choose either `--json` for structured results or `--html` for a script-free HTML page with no external resources. A simulated failing suite still produces a successful demo when all checks pass.
