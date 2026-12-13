@@ -2448,7 +2448,39 @@ const POWERSHELL_UTF8: &str = "[Console]::InputEncoding = [Console]::OutputEncod
 const POWERSHELL_FILE_DEFAULTS: &str = "$PSDefaultParameterValues['*:Encoding'] = 'utf8'; ";
 
 #[cfg(windows)]
-fn powershell_stdin(program: &Path, file_defaults: bool) -> Command {
+fn powershell_status(program: &Path, script: &str) -> &'static str {
+    if !program.ends_with("powershell.exe")
+        || !(script.contains("2>") || script.contains("*>"))
+        || script.trim_end().ends_with('`')
+    {
+        return "";
+    }
+    // Windows PowerShell 5.1 turns redirected native stderr into errors even
+    // for exit 0. Tie the record to the last statement before this check:
+    // a later cmdlet can fail with -ErrorAction Ignore and leave a stale record.
+    // Only accept simple output selection after the native command. Another
+    // stage can fail silently without adding an error record of its own.
+    // A standalone separator keeps an incomplete pipeline from consuming the check.
+    r#"
+;
+if (!$?) {
+    if ($Error.Count -and $Error[0].FullyQualifiedErrorId -in 'NativeCommandError','NativeCommandErrorMessage' -and $LASTEXITCODE -eq 0) {
+        $apOrigin = $Error[0].InvocationInfo
+        $apLast = $MyInvocation.MyCommand.ScriptBlock.Ast.EndBlock.Statements[-2]
+        if ($apLast -is [System.Management.Automation.Language.AssignmentStatementAst]) { $apLast = $apLast.Right }
+        if ($apLast -isnot [System.Management.Automation.Language.PipelineAst]) { exit 1 }
+        for ($apIndex = 1; $apIndex -lt $apLast.PipelineElements.Count; $apIndex++) {
+            $apStage = $apLast.PipelineElements[$apIndex].Extent.Text
+            if ($apStage -notmatch '^(select|Select-Object)(\s+-(First|Last|Skip|SkipLast)\s+\d+)+\s*$') { exit 1 }
+        }
+        if ($apOrigin.ScriptLineNumber -eq $apLast.Extent.StartLineNumber -and $apOrigin.OffsetInLine -eq $apLast.Extent.StartColumnNumber) { exit 0 }
+    }
+    exit 1
+}"#
+}
+
+#[cfg(windows)]
+fn powershell_stdin(program: &Path, file_defaults: bool, script: &str) -> Command {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let defaults = if file_defaults {
@@ -2461,10 +2493,16 @@ fn powershell_stdin(program: &Path, file_defaults: bool) -> Command {
     // Windows command-line limit. Keep the caller's console encoding intact.
     // Check $? inside the block since successful invocation can hide a failed
     // final native command. Explicit exit codes still leave the process directly.
+    let status = powershell_status(program, script);
+    let check = if status.is_empty() {
+        "if (!$?) { exit 1 }".to_string()
+    } else {
+        status.replace('\'', "''")
+    };
     let bootstrap = format!(
         "{POWERSHELL_UTF8}{defaults}. ([scriptblock]::Create(\
          [IO.StreamReader]::new([Console]::OpenStandardInput(), $OutputEncoding).ReadToEnd() \
-         + [char]10 + 'if (!$?) {{ exit 1 }}'))"
+         + [char]10 + '{check}'))"
     );
     let mut cmd = Command::new(program);
     cmd.creation_flags(CREATE_NO_WINDOW).args([
@@ -2501,18 +2539,19 @@ fn build_shell_command(
                 };
                 if _use_stdin {
                     return (
-                        powershell_stdin(exe, true),
+                        powershell_stdin(exe, true, &healed),
                         heals,
                         Some(healed.into_bytes()),
                     );
                 }
+                let status = powershell_status(exe, &healed);
                 let mut c = Command::new(exe);
                 c.args([
                     "-NoLogo",
                     "-NoProfile",
                     "-NonInteractive",
                     "-Command",
-                    &format!("{POWERSHELL_UTF8}{POWERSHELL_FILE_DEFAULTS}{healed}"),
+                    &format!("{POWERSHELL_UTF8}{POWERSHELL_FILE_DEFAULTS}{healed}{status}"),
                 ]);
                 (c, heals, None)
             }
@@ -2783,7 +2822,7 @@ pub fn run_cli(args: &[String]) -> i32 {
             "pwsh" | "ps1" | "powershell" => {
                 #[cfg(windows)]
                 {
-                    powershell_stdin(Path::new("powershell.exe"), false)
+                    powershell_stdin(Path::new("powershell.exe"), false, code)
                 }
                 #[cfg(not(windows))]
                 {
