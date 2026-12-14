@@ -74,7 +74,7 @@ struct StatsCli {
     /// Emit machine-readable JSON summary
     #[arg(long)]
     json: bool,
-    /// Inspect measured exec/sieve bytes and Mod hits without reading agent sessions
+    /// Inspect measured exec/sieve bytes and MCP calls without reading agent sessions
     #[arg(long, conflicts_with = "reset")]
     observed: bool,
     /// Reset local stats ledger
@@ -664,6 +664,59 @@ fn observed_report(events: &[StatEvent]) -> Vec<Observed> {
     groups.into_values().collect()
 }
 
+#[derive(Default, Serialize)]
+struct McpObserved {
+    harness: &'static str,
+    model_family: &'static str,
+    tool: String,
+    calls: u64,
+    failed: u64,
+    previews: u64,
+    elapsed_ms: u64,
+    returned_bytes: u64,
+}
+
+// Count top-level tools/call events only. Subcommands and nested ap_call
+// executions are implementation details and can also have journal entries.
+fn observed_mcp(events: &[StatEvent]) -> Vec<McpObserved> {
+    let schema = crate::mcp::mcp_tools_schema();
+    let names: std::collections::HashSet<&str> = schema
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tool| tool["name"].as_str())
+        .chain(["ap_call", "ap_discover"])
+        .collect();
+    let mut groups = BTreeMap::new();
+    for event in events.iter().filter(|e| e.kind == "mcp" && e.ok.is_some()) {
+        let preview = event.note == "ap_edit.preview";
+        let tool = if preview {
+            "ap_edit"
+        } else {
+            event.note.as_str()
+        };
+        if !names.contains(tool) {
+            continue;
+        }
+        let harness = label(event.harness.as_deref(), HARNESSES).unwrap_or("unattributed");
+        let model_family = label(event.model_family.as_deref(), FAMILIES).unwrap_or("unattributed");
+        let row = groups
+            .entry((harness, model_family, tool))
+            .or_insert_with(|| McpObserved {
+                harness,
+                model_family,
+                tool: tool.to_string(),
+                ..Default::default()
+            });
+        row.calls += 1;
+        row.failed += u64::from(event.ok == Some(false));
+        row.previews += u64::from(preview && event.ok == Some(true));
+        row.elapsed_ms = row.elapsed_ms.saturating_add(event.ms.unwrap_or(0));
+        row.returned_bytes = row.returned_bytes.saturating_add(event.out_bytes);
+    }
+    groups.into_values().collect()
+}
+
 fn print_observed(cli: &StatsCli) {
     let events = read_recent_stats_events(
         cli.home.as_deref(),
@@ -672,16 +725,30 @@ fn print_observed(cli: &StatsCli) {
         cli.since_hours,
     );
     let rows = observed_report(&events);
+    let mcp = observed_mcp(&events);
     if cli.json {
         println!(
             "{}",
-            json!({"since_hours":cli.since_hours,"rows":rows,"max_events":MAX_STATS_EVENTS,"max_read_bytes":MAX_STATS_READ_BYTES})
+            json!({"since_hours":cli.since_hours,"rows":rows,"mcp":mcp,"max_events":MAX_STATS_EVENTS,"max_read_bytes":MAX_STATS_READ_BYTES})
         );
         return;
     }
     println!("Local observations / explicit labels only / recent journal tail");
-    if rows.is_empty() {
+    if rows.is_empty() && mcp.is_empty() {
         println!("No measured commands yet. Try ap sieve run -- cargo test in a Rust project.");
+    }
+    for r in mcp {
+        println!(
+            "{} / {} / MCP {}   {} calls   {} failed   {} previews   {} ms   {} B returned",
+            r.harness,
+            r.model_family,
+            r.tool,
+            r.calls,
+            r.failed,
+            r.previews,
+            r.elapsed_ms,
+            r.returned_bytes
+        );
     }
     for r in rows {
         println!(
