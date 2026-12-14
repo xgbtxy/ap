@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="660" height="174" viewBox="0 0 660 174" role="img" aria-labelledby="title desc">
+  <title id="title">Two views of the same test log at 655 bytes</title>
+  <desc id="desc">The tail contains only the pytest assertion. The ap Cargo and pytest rule also keeps the Rust backoff failure.</desc>
+  <rect width="660" height="174" rx="14" fill="#101c2b"/>
+  <path d="M0 49H660M0 109H660" stroke="#314254"/>
+  <rect x="181" y="119" width="264" height="44" rx="8" fill="#143c3b"/>
+  <g font-family="ui-monospace, 'Cascadia Mono', Consolas, monospace" font-size="21">
+    <g text-anchor="middle" fill="#b9cbdd" font-weight="bold">
+      <text x="88" y="33">655 B</text>
+      <text x="313" y="33">Rust</text>
+      <text x="548" y="33">pytest</text>
+    </g>
+    <g fill="#f2f6fb" font-size="23">
+      <text x="26" y="87">tail</text>
+      <text x="26" y="149" fill="#7aedc1" font-weight="bold">ap</text>
+      <text x="548" y="87" text-anchor="middle">503 ≠ 200</text>
+      <text x="548" y="149" text-anchor="middle">503 ≠ 200</text>
+    </g>
+    <text x="313" y="87" text-anchor="middle" fill="#c9d5e2">—</text>
+    <text x="313" y="149" text-anchor="middle" font-size="23" font-weight="bold" fill="#7aedc1">8200ms &gt; 5000ms</text>
+  </g>
+</svg>
