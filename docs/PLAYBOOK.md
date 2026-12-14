@@ -79,6 +79,20 @@ Look for `backoff 8200ms exceeded cap 5000ms`. Verify it yourself with `ap sieve
 
 `ap doctor --json` inspects default user files for direct `ap mcp` commands. Each client counts once in `wired_mcp_count`. Check `adapter_layers.wired_harnesses[].mcp_entries` for duplicates and `adapter_layers.mcp_config_issues` for disabled or unreadable configurations. Project settings, custom configuration directories and wrappers need a client-side check. A missing Pi accelerator is fine for MCP.
 
+### Label calls by client
+
+To track which client used ap, substitute **one** of these lines for the corresponding add command above. If `ap` already exists, set the same variables on the existing server instead of registering it twice. Omit the second Pi label when switching models. A label never selects a provider.
+
+```sh
+codex mcp add ap --env AP_HARNESS=codex -- ap mcp --profile core
+agy mcp add --env AP_HARNESS=antigravity ap -- ap mcp --profile core
+pi mcp add ap --env AP_HARNESS=pi --env AP_MODEL_FAMILY=deepseek -- ap mcp --profile core
+```
+
+Restart the server, make one real tool call and [inspect the timings](REPLAY.md#where-did-the-time-go). The environment applies to the MCP server. For separate ap commands set labels in their own launcher. To undo, remove those variables and restart the server.
+
+With a build from this branch, Codex app-server discovery in `core` returns 11 tools, three fixed resources and zero templates. An empty `resourceTemplates` list is expected. If `resources/templates/list` returns `-32601`, check which ap binary the client started. This discovery request does not count as a tool call.
+
 ### DeepSeek Harness
 
 For a [DSH MCP client](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/mcp/mcp-client/README.md) already available in your profile, add one entry to its `cordis.yml` plugin list. If you use [MCP Manager](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/mcp/mcp-manager/README.md), enter just the server settings there under `ap` and skip the extra plugin entry. Use the executable's full path if `ap` is outside the client's PATH.

@@ -382,6 +382,7 @@ mod tests {
             .unwrap()
             .as_secs();
         let ev = StatEvent {
+            sieve_timing: None,
             baseline_bytes: None,
             harness: None,
             model_family: None,

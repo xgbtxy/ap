@@ -219,6 +219,21 @@ Pi 使用 `AP_HARNESS=pi`，[DeepSeek Harness](PLAYBOOK.zh-CN.md#deepseek-harnes
 
 `mcp` 单独列出 ap 服务已记录的顶层工具调用，按宿主、模型家族和工具分组。`calls` 包含失败调用和预览，`failed` 是其中失败的次数，`previews` 只算成功的直接 `ap_edit` 预览。`elapsed_ms` 累加服务端处理时间，`returned_bytes` 累加返回的文本字节。`ap_call` 只计一次外层调用。不要把这张表与 `rows` 相加。要单独验一项任务，为该任务的 MCP 服务和统计命令设置同一个空的 `AP_HOME` 目录，放在版本库外。任务总耗时、验收和宿主其他工具仍需分别核对。
 
+## 时间花在哪了
+
+`timings` 需要本分支源码构建。在临时目录试跑。要看实际项目，可把 `ap --version` 换成项目的测试命令。
+
+```sh
+ap sieve run -- ap --version
+ap gain --observed --since-hours 1 --json
+```
+
+在 `timings` 里找到 `sieve run`。先看样本数 `calls`，只有一次时 p50 和 p95 相同。`slow` 是至少耗时 30 秒的次数，`slow_nonzero` 是其中未成功的次数，包含测试本身失败。
+
+`breakdown.capture_ms` 是启动命令到收完输出的总时间，`processing_ms` 是其余时间，包括准备、归档和生成摘要。两者只统计 `breakdown.calls` 次有分段记录的运行。前者占大头，先查原命令。后者占大头，可把同一份不含敏感信息的输出交给 `ap sieve pipe` 再测，并单独检查归档耗时。
+
+旧日志可能只有耗时，没有字节数或分段。只写 `sieve` 表示无法确定当时的子命令。`ap_read` 这类工具名对应的是服务端处理时间。别把这些次数与 `mcp` 或 `rows` 相加。[给客户端加标签](PLAYBOOK.zh-CN.md#按客户端标记调用)只影响后续记录，未标注的历史仍显示 `unattributed`。
+
 ## 给维护者的复验路径
 
 ```sh

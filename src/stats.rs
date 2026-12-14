@@ -41,7 +41,16 @@ impl Drop for ApHomeTestGuard {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "lowercase")]
+pub enum SieveTiming {
+    Run { capture_ms: u64 },
+    Pipe,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sieve_timing: Option<SieveTiming>,
     /// Standard digest size from the same input, only for explicit comparisons.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_bytes: Option<u64>,
@@ -74,7 +83,7 @@ struct StatsCli {
     /// Emit machine-readable JSON summary
     #[arg(long)]
     json: bool,
-    /// Inspect measured exec/sieve bytes and MCP calls without reading agent sessions
+    /// Inspect local timings, exec/sieve bytes and MCP calls without reading agent sessions
     #[arg(long, conflicts_with = "reset")]
     observed: bool,
     /// Reset local stats ledger
@@ -113,7 +122,7 @@ pub fn record_event(
     note: &str,
 ) {
     record_event_inner(
-        kind, raw_bytes, out_bytes, win_heals, guards, note, None, None, None, None,
+        kind, raw_bytes, out_bytes, win_heals, guards, note, None, None, None, None, None,
     );
 }
 
@@ -144,10 +153,11 @@ pub fn record_event_ex(
         Some(ms),
         clipped_err,
         None,
+        None,
     );
 }
 
-pub fn record_sieve(result: &ap_sieve::SieveResult, ms: u64) {
+pub fn record_sieve(result: &ap_sieve::SieveResult, ms: u64, capture: Option<std::time::Duration>) {
     record_event_inner(
         "sieve",
         result.raw_bytes as u64,
@@ -162,6 +172,12 @@ pub fn record_sieve(result: &ap_sieve::SieveResult, ms: u64) {
             .comparison
             .as_ref()
             .map(|pair| pair.baseline_bytes as u64),
+        Some(match capture {
+            Some(duration) => SieveTiming::Run {
+                capture_ms: duration.as_millis() as u64,
+            },
+            None => SieveTiming::Pipe,
+        }),
     );
 }
 
@@ -177,6 +193,7 @@ fn record_event_inner(
     ms: Option<u64>,
     err: Option<String>,
     baseline_bytes: Option<u64>,
+    sieve_timing: Option<SieveTiming>,
 ) {
     let path = stats_file_path(None);
     if let Some(parent) = path.parent() {
@@ -187,6 +204,7 @@ fn record_event_inner(
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let ev = StatEvent {
+        sieve_timing,
         baseline_bytes,
         harness: label(std::env::var("AP_HARNESS").ok().as_deref(), HARNESSES).map(str::to_owned),
         model_family: label(std::env::var("AP_MODEL_FAMILY").ok().as_deref(), FAMILIES)
@@ -629,6 +647,13 @@ struct Observed {
     bytes_avoided: u64,
 }
 
+fn origin(event: &StatEvent) -> (&'static str, &'static str) {
+    (
+        label(event.harness.as_deref(), HARNESSES).unwrap_or("unattributed"),
+        label(event.model_family.as_deref(), FAMILIES).unwrap_or("unattributed"),
+    )
+}
+
 fn observed_report(events: &[StatEvent]) -> Vec<Observed> {
     let mut groups = BTreeMap::new();
     for ev in events {
@@ -638,8 +663,7 @@ fn observed_report(events: &[StatEvent]) -> Vec<Observed> {
             "sieve" if ev.raw_bytes > 0 || ev.out_bytes > 0 => "sieve",
             _ => continue,
         };
-        let harness = label(ev.harness.as_deref(), HARNESSES).unwrap_or("unattributed");
-        let model_family = label(ev.model_family.as_deref(), FAMILIES).unwrap_or("unattributed");
+        let (harness, model_family) = origin(ev);
         let row = groups
             .entry((harness, model_family, command))
             .or_insert_with(|| Observed {
@@ -676,6 +700,14 @@ struct McpObserved {
     returned_bytes: u64,
 }
 
+fn mcp_tool(event: &StatEvent) -> &str {
+    if event.note == "ap_edit.preview" {
+        "ap_edit"
+    } else {
+        event.note.as_str()
+    }
+}
+
 // Count top-level tools/call events only. Subcommands and nested ap_call
 // executions are implementation details and can also have journal entries.
 fn observed_mcp(events: &[StatEvent]) -> Vec<McpObserved> {
@@ -690,16 +722,11 @@ fn observed_mcp(events: &[StatEvent]) -> Vec<McpObserved> {
     let mut groups = BTreeMap::new();
     for event in events.iter().filter(|e| e.kind == "mcp" && e.ok.is_some()) {
         let preview = event.note == "ap_edit.preview";
-        let tool = if preview {
-            "ap_edit"
-        } else {
-            event.note.as_str()
-        };
+        let tool = mcp_tool(event);
         if !names.contains(tool) {
             continue;
         }
-        let harness = label(event.harness.as_deref(), HARNESSES).unwrap_or("unattributed");
-        let model_family = label(event.model_family.as_deref(), FAMILIES).unwrap_or("unattributed");
+        let (harness, model_family) = origin(event);
         let row = groups
             .entry((harness, model_family, tool))
             .or_insert_with(|| McpObserved {
@@ -717,6 +744,106 @@ fn observed_mcp(events: &[StatEvent]) -> Vec<McpObserved> {
     groups.into_values().collect()
 }
 
+const SLOW_MS: u64 = 30_000;
+
+#[derive(Default, Serialize)]
+struct RunBreakdown {
+    calls: u64,
+    capture_ms: u64,
+    processing_ms: u64,
+}
+
+#[derive(Default, Serialize)]
+struct Timing {
+    harness: &'static str,
+    model_family: &'static str,
+    command: String,
+    calls: u64,
+    nonzero: u64,
+    p50_ms: u64,
+    p95_ms: u64,
+    slow: u64,
+    slow_nonzero: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    breakdown: Option<RunBreakdown>,
+}
+
+// Only named operations have timing rows. Do not infer an action from a
+// digest mode or copy a free-form journal note into a report.
+fn sieve_operation(event: &StatEvent) -> Option<(&'static str, Option<u64>)> {
+    match event.sieve_timing {
+        Some(SieveTiming::Run { capture_ms }) => Some(("sieve run", Some(capture_ms))),
+        Some(SieveTiming::Pipe) => Some(("sieve pipe", None)),
+        None => match event.note.as_str() {
+            "run" => Some(("sieve run", None)),
+            "pipe" => Some(("sieve pipe", None)),
+            "peek" => Some(("sieve peek", None)),
+            _ if event.raw_bytes > 0 || event.out_bytes > 0 => Some(("sieve", None)),
+            _ => None,
+        },
+    }
+}
+
+fn observed_timings(events: &[StatEvent], mcp: &[McpObserved]) -> Vec<Timing> {
+    let tools: std::collections::HashSet<_> = mcp.iter().map(|r| r.tool.as_str()).collect();
+    let mut groups = BTreeMap::new();
+    for event in events {
+        let (Some(ms), Some(ok)) = (event.ms, event.ok) else {
+            continue;
+        };
+        let (command, capture) = match event.kind.as_str() {
+            "exec" => ("exec", None),
+            "sieve" => match sieve_operation(event) {
+                Some(pair) => pair,
+                None => continue,
+            },
+            "mcp" => {
+                let tool = mcp_tool(event);
+                if !tools.contains(tool) {
+                    continue;
+                }
+                (tool, None)
+            }
+            _ => continue,
+        };
+        let (harness, model_family) = origin(event);
+        let (row, samples) = groups
+            .entry((harness, model_family, command))
+            .or_insert_with(|| {
+                (
+                    Timing {
+                        harness,
+                        model_family,
+                        command: command.to_string(),
+                        ..Default::default()
+                    },
+                    Vec::new(),
+                )
+            });
+        samples.push(ms);
+        row.calls += 1;
+        row.nonzero += u64::from(!ok);
+        row.slow += u64::from(ms >= SLOW_MS);
+        row.slow_nonzero += u64::from(ms >= SLOW_MS && !ok);
+        if let Some(wait) = capture.filter(|wait| *wait <= ms) {
+            let part = row.breakdown.get_or_insert_with(RunBreakdown::default);
+            part.calls += 1;
+            part.capture_ms = part.capture_ms.saturating_add(wait);
+            part.processing_ms = part.processing_ms.saturating_add(ms - wait);
+        }
+    }
+    groups
+        .into_values()
+        .map(|(mut row, mut samples)| {
+            samples.sort_unstable();
+            // Nearest rank. Groups are nonempty and limited by MAX_STATS_EVENTS.
+            row.p50_ms = samples[samples.len().div_ceil(2) - 1];
+            row.p95_ms = samples[(samples.len() * 95).div_ceil(100) - 1];
+            row
+        })
+        .collect()
+}
+
 fn print_observed(cli: &StatsCli) {
     let events = read_recent_stats_events(
         cli.home.as_deref(),
@@ -726,16 +853,40 @@ fn print_observed(cli: &StatsCli) {
     );
     let rows = observed_report(&events);
     let mcp = observed_mcp(&events);
+    let timings = observed_timings(&events, &mcp);
     if cli.json {
         println!(
             "{}",
-            json!({"since_hours":cli.since_hours,"rows":rows,"mcp":mcp,"max_events":MAX_STATS_EVENTS,"max_read_bytes":MAX_STATS_READ_BYTES})
+            json!({"since_hours":cli.since_hours,"rows":rows,"mcp":mcp,
+                "timings":timings,"slow_ms":SLOW_MS,
+                "max_events":MAX_STATS_EVENTS,"max_read_bytes":MAX_STATS_READ_BYTES})
         );
         return;
     }
     println!("Local observations / explicit labels only / recent journal tail");
-    if rows.is_empty() && mcp.is_empty() {
+    if rows.is_empty() && mcp.is_empty() && timings.is_empty() {
         println!("No measured commands yet. Try ap sieve run -- cargo test in a Rust project.");
+    }
+    for r in &timings {
+        println!(
+            "{} / {} / {}   {} timed   p50 {} ms   p95 {} ms   {} >= {} ms ({} nonzero)",
+            r.harness,
+            r.model_family,
+            r.command,
+            r.calls,
+            r.p50_ms,
+            r.p95_ms,
+            r.slow,
+            SLOW_MS,
+            r.slow_nonzero
+        );
+        if let Some(b) = &r.breakdown {
+            println!("  totals over {} runs with phase data: {} ms capturing command output, {} ms other processing",
+                b.calls, b.capture_ms, b.processing_ms);
+        }
+    }
+    if timings.iter().any(|r| r.harness == "unattributed") {
+        println!("Missing host labels. Set AP_HARNESS on the ap process to label future calls.");
     }
     for r in mcp {
         println!(
@@ -962,6 +1113,7 @@ mod tests {
 
         let lines = [
             serde_json::to_string(&StatEvent {
+                sieve_timing: None,
                 baseline_bytes: None,
                 harness: None,
                 model_family: None,
@@ -979,6 +1131,7 @@ mod tests {
             })
             .unwrap(),
             serde_json::to_string(&StatEvent {
+                sieve_timing: None,
                 baseline_bytes: None,
                 harness: None,
                 model_family: None,
@@ -995,6 +1148,7 @@ mod tests {
             })
             .unwrap(),
             serde_json::to_string(&StatEvent {
+                sieve_timing: None,
                 baseline_bytes: None,
                 harness: None,
                 model_family: None,
@@ -1012,6 +1166,7 @@ mod tests {
             .unwrap(),
             // Stale event (>48h old): included when since_hours=None, excluded when since_hours=Some(24)
             serde_json::to_string(&StatEvent {
+                sieve_timing: None,
                 baseline_bytes: None,
                 harness: None,
                 model_family: None,
@@ -1099,6 +1254,7 @@ mod tests {
             .unwrap()
             .as_secs();
         let giant_scan = StatEvent {
+            sieve_timing: None,
             baseline_bytes: None,
             harness: None,
             model_family: None,

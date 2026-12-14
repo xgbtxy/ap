@@ -384,12 +384,16 @@ fn dispatch_primitive(name: &str, tail_args: &[String]) -> Option<i32> {
         "profile" => return Some(profile::run_cli(&sub_argv)),
         "sieve" => {
             let mut measured = false;
-            let code = ap_sieve::run_cli_with(&sub_argv, runtime_filter::load, |result| {
-                measured = true;
-                if !from_mcp && !cfg!(test) {
-                    stats::record_sieve(result, t0.elapsed().as_millis() as u64);
-                }
-            });
+            let code = ap_sieve::run_cli_with_timing(
+                &sub_argv,
+                runtime_filter::load,
+                |result, capture| {
+                    measured = true;
+                    if !from_mcp && !cfg!(test) {
+                        stats::record_sieve(result, t0.elapsed().as_millis() as u64, capture);
+                    }
+                },
+            );
             if measured {
                 return Some(code);
             }

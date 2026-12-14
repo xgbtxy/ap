@@ -5920,6 +5920,13 @@ pub(crate) fn handle_rpc_request_with_session(
             "id": id,
             "result": { "resources": mcp_resources_list() }
         })),
+        // Clients can enumerate both collections when resources are advertised.
+        // All ap URIs are fixed, so there is no template page to follow.
+        "resources/templates/list" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": { "resourceTemplates": [] }
+        })),
         "resources/read" => {
             let uri = req
                 .pointer("/params/uri")
