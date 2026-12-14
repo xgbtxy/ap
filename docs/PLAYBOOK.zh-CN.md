@@ -2,7 +2,7 @@
 
 [English](./PLAYBOOK.md) · [简体中文](./PLAYBOOK.zh-CN.md) · [首页](../README.zh-CN.md) · [回放手册](./REPLAY.zh-CN.md) · [架构](./ARCHITECTURE.zh-CN.md)
 
-**ap（Agent Primitives）是本地命令行工具，也能作为 MCP 服务。** Agent 可以用它查调用方、读文档、定位测试失败。[下载对应平台的最新正式版压缩包](https://github.com/xgbtxy/ap/releases/latest)，用 `SHA256SUMS` 核对文件。命令行和 MCP 共用同一个程序。
+**ap（Agent Primitives）是本地命令行工具，也能作为 MCP 服务。** Agent 可以用它查调用方、读文档、定位测试失败。[下载对应平台的 v3.0.1 压缩包](https://github.com/xgbtxy/ap/releases/tag/v3.0.1)，用 `SHA256SUMS` 核对文件。命令行和 MCP 共用同一个程序。
 
 ## 1. 先试一次，无需改配置
 

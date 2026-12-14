@@ -4,7 +4,7 @@
 
 **测试跑一次，报错按行查。** ap 是给编程 Agent 用的本地 CLI 和 MCP 服务。Agent 先看报错摘要，需要上下文时再从本机取原文，不用重跑整套测试。
 
-**[下载 ap](#让我的-agent-试一次)**，解压后离线试跑，无需 API 密钥。<br>
+**[下载 v3.0.1](#让我的-agent-试一次)**，解压后离线试跑，无需 API 密钥。<br>
 PowerShell · `.\ap.exe demo`<br>
 macOS / Linux · `./ap demo`
 
@@ -16,9 +16,9 @@ macOS / Linux · `./ap demo`
 
 ## 让我的 Agent 试一次
 
-选择对应平台的 [最新正式版压缩包](https://github.com/xgbtxy/ap/releases/latest)，解压后就能运行，无需安装 Rust。
+选择对应平台的 [v3.0.1 压缩包](https://github.com/xgbtxy/ap/releases/tag/v3.0.1)，解压后就能运行，无需安装 Rust。
 
-[Windows x64](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-pc-windows-msvc.zip) · Linux [x64](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-unknown-linux-musl.tar.gz) / [ARM64](https://github.com/xgbtxy/ap/releases/latest/download/ap-aarch64-unknown-linux-gnu.tar.gz) · macOS [Apple 芯片](https://github.com/xgbtxy/ap/releases/latest/download/ap-aarch64-apple-darwin.tar.gz) / [Intel](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-apple-darwin.tar.gz) · [SHA256SUMS](https://github.com/xgbtxy/ap/releases/latest/download/SHA256SUMS)
+[Windows x64](https://github.com/xgbtxy/ap/releases/download/v3.0.1/ap-x86_64-pc-windows-msvc.zip) · Linux [x64](https://github.com/xgbtxy/ap/releases/download/v3.0.1/ap-x86_64-unknown-linux-musl.tar.gz) / [ARM64](https://github.com/xgbtxy/ap/releases/download/v3.0.1/ap-aarch64-unknown-linux-gnu.tar.gz) · macOS [Apple 芯片](https://github.com/xgbtxy/ap/releases/download/v3.0.1/ap-aarch64-apple-darwin.tar.gz) / [Intel](https://github.com/xgbtxy/ap/releases/download/v3.0.1/ap-x86_64-apple-darwin.tar.gz) · [SHA256SUMS](https://github.com/xgbtxy/ap/releases/download/v3.0.1/SHA256SUMS)
 
 演示使用内置日志，结束后自动清理临时归档。试自己的项目时，先让终端能找到 `ap`，或换成程序完整路径。按项目选一条让 Agent 执行。
 
