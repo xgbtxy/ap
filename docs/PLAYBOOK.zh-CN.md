@@ -1,49 +1,53 @@
-# 实战提效手册：免费与主流编程智能体的一行纯 Rust 接入指南（`ap` v2.94）
+# 让编程 Agent 用上 ap
 
-[English](./PLAYBOOK.md) | [简体中文](./PLAYBOOK.zh-CN.md) · [演进总手册](./HANDBOOK.zh-CN.md) · [架构深潜](./DESIGN.zh-CN.md) · [共同维护](../CONTRIBUTING.zh-CN.md) · [PR 模板](../.github/PULL_REQUEST_TEMPLATE.md)
+[English](./PLAYBOOK.md) · [简体中文](./PLAYBOOK.zh-CN.md) · [首页](../README.zh-CN.md) · [回放手册](./REPLAY.zh-CN.md) · [架构](./ARCHITECTURE.zh-CN.md)
 
-`agent-primitives`（`v2.94`）交付为**单个零依赖原生 Rust 可执行文件（`ap` / `ap.exe`）**，静态内嵌 **6 语言 Tree-sitter 语法器**（`Py`/`TS`/`JS`/`Go`/`Rust`/`C`）、**内置 SQLite FTS5/BM25**、**纯 Rust 无头 Edge/Chrome CDP 引擎**、**万能文件/二进制/归档/网络审计器**以及**完整 MCP `2025-11-25` / `2025-06-18`（37 工具）标准服务端（`ap mcp`）**——用户电脑**无需安装 Python、Node、Playwright 或 Rust 编译器**。
+**ap（Agent Primitives）是本地命令行工具，也能作为 MCP 服务。** Agent 可以用它查调用方、读文档、定位测试失败。[下载对应平台的 v3.0.0 压缩包](https://github.com/xgbtxy/ap/releases/tag/v3.0.0)，用 `SHA256SUMS` 核对文件。命令行和 MCP 共用同一个程序。
+
+## 1. 先试一次，无需改配置
+
+在解压目录打开 PowerShell，运行 `.\ap.exe demo --zh`。macOS 或 Linux 用 `./ap demo --zh`。检查结果里能否同时找到 Rust 的退避时间超限报错和 Python 断言 `503 == 200`。演示使用内置样本，不会启动 Agent 或运行你的项目测试。
+
+### 让 Agent 用终端调用
+
+如果 Agent 已经能运行命令，告诉它程序路径即可，无需 `ap init`。下面假设终端能直接找到 `ap`。在装有 Cargo 的 Rust 项目里，让 Agent 运行一次这条命令。
+
+```sh
+ap sieve run --compare builtin:cargo-pytest-sieve -- cargo test
+```
+
+测试失败时，命令仍返回非零退出码。先看失败用例、报错和归档 ID。比如摘要里有 `L110`，可把实际 ID 代入 `ap sieve peek ID --lines 103:118` 查看前后几行。这里的 `L110` 指原始日志的第 110 行，和源码行号分开看。请按实际行号调整范围。短日志可能原样返回。真实测试会执行，原始输出会在本地归档。请把 `SIEVE_HOME` 设在版本库之外。
+
+### 通过 MCP 标准输入输出接入
+
+在客户端把启动命令设为程序路径，依次传入 `mcp`、`--profile`、`core` 三个参数。如果客户端使用 `mcpServers` 格式且能在 PATH 中找到 `ap`，配置如下。
+
+```json
+{
+  "mcpServers": {
+    "ap": {
+      "command": "ap",
+      "args": ["mcp", "--profile", "core"]
+    }
+  }
+}
+```
+
+将条目合并进已有设置。重启客户端，确认能看到 `ap_read`，然后请它读一个你熟悉的项目文件。本地可以用 `ap mcp --profile core --list-tools --json` 核对。v3.0.0 的 `core` 列出 11 个工具，`full` 列出 39 个。另见[其他模式](ARCHITECTURE.zh-CN.md)。
+
+### 可选的初始化会写入文件
+
+[Shell](../install.sh) 和 [PowerShell](../install.ps1) 安装脚本都会调用 `ap init`。仅试用时，直接运行解压后的程序即可。需要初始化时先看 `ap init --help`。想知道会写哪些项目文件，可在**空的临时目录**运行 `ap init --here -a opencode --mcp-profile core`。
+
+- 这个例子会写入规则、技能、本地程序和 OpenCode 的 MCP 配置。即使省略 `--with-mcp`，指定客户端或目录中已有客户端配置也可能触发项目内的 MCP 更新。
+- 在项目模式下，即便 `-a` 只指定一个客户端，`--with-mcp` 也可能写入多个客户端的设置。`--with-hooks` 会启用额外的 Hook 配置。先检查生成的文件，再决定是否在工作项目里使用。
+- 诊断可用 `ap doctor --json` 并[确认本机版本](REPLAY.zh-CN.md#先确认正在运行哪个版本)。如果只手动添加了 MCP 条目，移除该条目即可断开连接。
 
 ---
 
-## 1. 零配置一行命令接入（15+ 智能体开箱即用）
+## 2. 按任务查找工具
 
-```bash
-# macOS / Linux（自动识别并接线 OpenCode、Qwen、Gemini CLI、Goose、Pi、Codex、Antigravity、Claude、Grok、Cursor、Windsurf、VS Code、OpenClaw、Hermes）：
-curl -fsSL https://raw.githubusercontent.com/xgbtxy/ap/main/install.sh | sh
-```
-
-```powershell
-# Windows PowerShell：
-curl.exe -fsSL https://raw.githubusercontent.com/xgbtxy/ap/main/install.ps1 | iex
-```
-
-```bash
-# 仅接入当前项目目录，按需挂载第 3 层模型 × 框架适配，或应用 Pi 补丁：
-ap init --here -a opencode --mcp-profile core
-ap init -a cursor --mcp-profile deferred --model-profile small
-ap profile show                            # 查看第 1 层底座 + 第 3 层按需模型/宿主参数
-ap profile set --model deepseek --apply    # 按需组装 Core + DeepSeek 缓存/脱水配置
-ap profile recommend                       # 基于本地零隐私多宿主日志推荐按需适配组合
-ap profile reset                           # 一键清除声明式覆盖配置，恢复底座默认
-ap pi patch                                # 幂等应用 22 项 Pi v1.5+/v1.6 运行时补丁
-
-# 随时一行无损卸载（完整保留你原有的个人配置）：
-ap uninstall          # 或卸载当前项目：ap uninstall --here
-```
-
-### 原生支持的免费开源与商业智能体矩阵（$0 零 Key 即可提效）
-
-使用当前用户的默认主目录时，`ap init --agent auto` 和 `ap doctor` 通过 PATH 中的 `gemini` 或已有的 `~/.gemini/settings.json` 识别 Gemini CLI。Antigravity 也会创建 `~/.gemini`，因此仅有这个目录时不会再选中 Gemini CLI。首次接入且两项条件都不满足时，可显式运行 `ap init --agent gemini-cli`。
-
-- **OpenCode（`opencode`）**：自动写入 `opencode.json` 启用 `ap mcp`。哪怕使用 `$0` 免费模型（`opencode/big-pickle`、`glm-5.3-flash-free`、`deepseek-flash`），也能直接调用结构化工具，彻底告别 Windows 引号报错。
-- **Qwen Code（`qwen`）与 Google Gemini CLI（`gemini`）**：自动向 `~/.qwen/settings.json` 与 `~/.gemini/settings.json` 注入 `"trust": true` 的 `ap mcp` 配置，免去每次弹窗确认。
-- **Pi（`pi`）与 Goose（`goose`）**：自动同步 `~/.pi/agent/skills/`、`"exposure": "codemode"` 的 `mcp.json`、零前导词膨胀的 `zz-ap-accelerator.ts`，以及 **`ap pi status|patch|restore` 22 项运行时补丁**。
-- **Claude Code、Codex、Antigravity、Grok、Cursor、Windsurf、VS Code、Claude Desktop、OpenClaw、Hermes**：自动接入 MCP（`--mcp-profile full|core|deferred`）、极简路由及 `<2ms` `exit 2` / JSON Hook（含 `rtk` 式测试日志自动脱水）。
-
----
-
-## 2. 37 个原生 MCP 2025-06-18 工具（`--profile full|core|deferred`）与 CLI 原语协同矩阵
+以下示例和耗时来自早期版本。请按[回放手册](REPLAY.zh-CN.md)在自己的项目上测量。
 
 | 能力域（`ap mcp` + CLI） | 直接消除的模型思考与 OS 卡点 | 典型延迟 |
 | :--- | :--- | ---: |
@@ -56,20 +60,10 @@ ap uninstall          # 或卸载当前项目：ap uninstall --here
 
 ---
 
-## 3. 自检体检与基于本地日志的共同维护（`ap doctor` / `ap stats` / `ap audit`）
+## 3. 核对结果
 
-```bash
-# 1. 一键核验运行环境、6 语言语法器、无头浏览器、智能体接线与 Pi 22 项补丁状态：
-ap doctor
+- `ap gain --observed --since-hours 24` 会显示更短的摘要被选中了多少次、相比默认摘要少返回多少字节。只运行离线演示不会产生统计记录。
+- 任务耗时、工具调用和验收结果请看宿主记录。先[对照同一项任务](../README.zh-CN.md#怎么判断对我有没有用)，再决定是否采用新规则。
+- 更多接法见[宿主适配](../mods/harnesses/)、[Pi 运行时手册](PI_RUNTIME.zh-CN.md)和[模型模板](../mods/packs/)。
 
-# 2. 查看 100% 本地离线省流与防翻车账本：
-ap stats
-
-# 3. 多 Agent 横向对比过程损耗（0 字节外传）：
-ap audit --compare
-
-# 4. 生成 100% 离线、零隐私泄露的纯数字“卡点→源码”共同维护简报（覆盖 6 款 Agent）：
-ap audit --maintainer
-```
-
-如果你想让自己的 AI 基于「四源递归自我改进闭环 + 高可读性 PR 规范」一起维护 `ap`，请看 **[CONTRIBUTING.zh-CN.md](../CONTRIBUTING.zh-CN.md)** 与 **[.github/PULL_REQUEST_TEMPLATE.md](../.github/PULL_REQUEST_TEMPLATE.md)**。
+反馈问题或提交改进前，请阅读[贡献指南](../CONTRIBUTING.zh-CN.md)和 [PR 模板](../.github/PULL_REQUEST_TEMPLATE.md)。用最小合成样本说明问题，真实日志、客户端设置和私人会话留在本地。

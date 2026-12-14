@@ -4,14 +4,15 @@ Read **[docs/PROCESS_RSI_SPEC.md](./docs/PROCESS_RSI_SPEC.md)**, **[docs/ARCHITE
 
 ---
 
-## 1. Front-Door CLI Surface (6+2)
+## 1. CLI overview
 
-`src/main.rs` exposes **6 everyday commands + 2 Process-RSI meta commands** on the front door (`ap --help`), while keeping all specialist primitives accessible directly:
+Run `ap --help` for the main commands in `src/main.rs`. Specialist commands are also available directly with `ap <command> --help`.
 
-- **Front-Door (6+2)**:
-  - `ap init` (alias `install`): auto-wire 15+ coding agents, hooks, SDK snippets & MCP profiles
+- **Main commands**
+  - `ap demo`: replay a built-in test log offline without configuring an agent
+  - `ap init` (alias `install`): write rules, skills and client settings. See [setup effects](docs/PLAYBOOK.md#optional-setup-writes-files) before using it
   - `ap relay`: 0-token cross-agent handoff capsule (`pack`, `show`, `resume --to <antigravity|codex|pi|claude|opencode|clipboard>`)
-  - `ap gain` (alias `stats`): unified cross-agent ROI scorecard (tokens, USD, KV cache, heals)
+  - `ap gain` (alias `stats`): inspect recorded comparisons with `--observed` or view usage estimates
   - `ap atlas` (alias `orient`): sub-50ms Tree-sitter structural map, surface, impact & tracer
   - `ap undo`: restore files from agent edit snapshots (works inside or outside Git)
   - `ap exec`: UTF-8 lock, Bash/PowerShell auto-heal, port unlock & log compression

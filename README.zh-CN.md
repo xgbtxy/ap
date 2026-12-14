@@ -1,10 +1,17 @@
-# ap · 让编程 Agent 用更少的步骤完成任务
+# ap · 编程 Agent 工具箱
 
-[English](README.md) · **简体中文** · [下载 v3.0.0](https://github.com/xgbtxy/ap/releases/tag/v3.0.0) · [让我的 Agent 试一次](#让我的-agent-试一次) · [查看对照数据](docs/BENCHMARKS.md)
+[English](README.md) · **简体中文** · [下载 v3.0.0](https://github.com/xgbtxy/ap/releases/tag/v3.0.0) · [实测](docs/BENCHMARKS.md) · [过程 RSI](#让下一次任务也受益)
 
-给 Codex、Pi、OpenCode 一组本地工具。改函数前，直接查谁在调用它。读表格时，省掉临时解析脚本。测试挂了，先看失败用例和断言，缺哪几行再取哪几行。
+**让 Codex、Pi、OpenCode 少翻文件、少写临时脚本、少重跑测试。**<br>
+ap（Agent Primitives）在本地运行，Agent 可以通过命令行（CLI）或 MCP 调用它。
 
-**15 组 Windows 历史任务中，耗时降幅的中位数是 15.8%。** 其中一次，Codex 从空目录做出一个应用，少调了 14 次工具，提前 100.7 秒通过同样的 6 项验收。
+比如测试挂了，Agent 先看到失败用例和断言。它可以按行取回原始日志，不必为了找报错再跑一遍测试。
+
+**15 组 Windows 历史对照中，任务耗时降幅的中位数是 15.8%。** 其中一次，Codex 从零开发应用，工具调用从 23 次降到 9 次，提前 100.7 秒通过同样的 6 项验收。
+
+[下载解压，离线试一次](#让我的-agent-试一次) · 无需 API Key，不改 Agent 配置。<br>
+PowerShell　`.\ap.exe demo --zh`<br>
+macOS / Linux　`./ap demo --zh`
 
 [![Codex 新建应用的历史对照。耗时从 345.3 秒降到 244.6 秒，工具调用从 23 次降到 9 次，两次验收均为 6/6。](assets/codex-task.zh-CN.svg)](docs/BENCHMARKS.md)
 
@@ -25,7 +32,7 @@
 
 ## 让我的 Agent 试一次
 
-ap 是一个 Rust 命令行程序，也能作为 MCP 服务。先下载对应平台的压缩包。解压后就能离线演示，无需安装 Rust、配置 Agent 或提供 API Key。
+下载对应平台的压缩包并解压。里面的 Rust 程序可以直接运行，无需安装 Rust。下面的演示只处理内置样本，便于先看清楚 Agent 会收到什么。
 
 [Windows x64](https://github.com/xgbtxy/ap/releases/download/v3.0.0/ap-x86_64-pc-windows-msvc.zip) · Linux [x64](https://github.com/xgbtxy/ap/releases/download/v3.0.0/ap-x86_64-unknown-linux-musl.tar.gz) / [ARM64](https://github.com/xgbtxy/ap/releases/download/v3.0.0/ap-aarch64-unknown-linux-gnu.tar.gz) · macOS [Apple 芯片](https://github.com/xgbtxy/ap/releases/download/v3.0.0/ap-aarch64-apple-darwin.tar.gz) / [Intel](https://github.com/xgbtxy/ap/releases/download/v3.0.0/ap-x86_64-apple-darwin.tar.gz) · [SHA256SUMS](https://github.com/xgbtxy/ap/releases/download/v3.0.0/SHA256SUMS)
 
@@ -43,14 +50,15 @@ ap 是一个 Rust 命令行程序，也能作为 MCP 服务。先下载对应平
 |---|---|---|
 | 改一个函数的参数 | `ap atlas impact calculate_total` | 定义、可能受影响的调用方和测试，方便逐个核对 |
 | 核对文档和表格 | `ap read brief.docx sales.xlsx orders.csv` | 一次读取三份文件的内容，无需先写解析脚本 |
-| 找到测试失败的原因 | `ap sieve run --compare builtin:cargo-pytest-sieve -- cargo test` | 失败摘要、原始退出码和可回读的日志 ID |
+| 找到测试失败的原因 | `ap sieve run --compare builtin:cargo-pytest-sieve -- cargo test` | 失败摘要或短日志原文、原始退出码和归档 ID |
 
 在 Rust 项目里，可以直接把这段话交给有终端权限的 Agent。
 
 ```text
 用 ap sieve run --compare builtin:cargo-pytest-sieve -- cargo test 跑一次测试。
 列出失败用例、源码位置和实际报错，保留退出码。
-如果摘要不够，先用 ap sieve peek 和返回的 ID 查原文，不要为了找报错再跑一遍。
+如果摘要不够，先用 ap sieve peek ID --lines A:B 查原文，避免重跑。
+用真实归档 ID 和日志行号附近的范围，例如看到 L110 就取 103:118。
 ```
 
 真实命令仍可能修改文件或访问网络。`sieve` 会把原文保存在本地，私有项目请把 `SIEVE_HOME` 指向仓库外的专用目录。只做内置演示时，ap 会清理临时归档，不记录使用统计。
@@ -101,13 +109,15 @@ ap mod install mods/tools/git-compact
 ap sieve run --compare git-compact -- git status --short --untracked-files=all
 ```
 
-运行时只加载显式指定的 filter 和 sieve 类型工具规则。宿主与模型模板供适配和验证，不会自动启动 Agent 或训练模型。欢迎带上[可复现的反馈](https://github.com/xgbtxy/ap/issues/new/choose)。请勿上传真实会话、私有日志或本机信息。
+运行时只加载显式指定的 filter 和 sieve 类型工具规则。宿主与模型模板供适配和验证，不会自动启动 Agent 或训练模型。欢迎提交修复、功能或文档改进。先读[贡献指南](CONTRIBUTING.zh-CN.md)，也可以直接提供[可复现的反馈](https://github.com/xgbtxy/ap/issues/new/choose)。请勿上传真实会话、私有日志或本机信息。
 
 ## 接入与文档
 
-命令行无需初始化。先运行 `ap doctor --json`，[确认本机用的是哪个副本](docs/REPLAY.zh-CN.md#先确认正在运行哪个版本)。`ap init` 可以写入规则和技能，Hook 与 MCP 有独立开关。请先查看 `ap init --help`。
+命令行无需初始化。使用 MCP 时，可让客户端用参数 `mcp --profile core` 启动 ap。[查看两种接法](docs/PLAYBOOK.zh-CN.md)和[确认本机版本](docs/REPLAY.zh-CN.md#先确认正在运行哪个版本)。
 
-- [回放、统计与回滚](docs/REPLAY.zh-CN.md) · [CLI 与 MCP 手册](docs/PLAYBOOK.zh-CN.md) · [历史实测](docs/BENCHMARKS.md)
+`ap init` 会写入文件。即使省略 `--with-mcp`，在项目中指定某个客户端或已有配置时也可能更新 MCP 配置。先查看 `ap init --help`，在空目录试用后再决定。
+
+- [回放、统计与回滚](docs/REPLAY.zh-CN.md) · [历史实测](docs/BENCHMARKS.md)
 - [过程 RSI 与 Mod 规范](docs/PROCESS_RSI_SPEC.zh-CN.md) · [架构](docs/ARCHITECTURE.zh-CN.md) · [维护要求](AGENTS.md) · [更新记录](CHANGELOG.md)
 - MCP Registry `io.github.xgbtxy/ap` · [容器](https://github.com/xgbtxy/ap/pkgs/container/ap) `docker run -i --rm ghcr.io/xgbtxy/ap:3.0.0` · [其他安装方式](docs/REPLAY.zh-CN.md#更多安装方式)
 
