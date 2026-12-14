@@ -4,7 +4,7 @@
 
 **测试跑一次，报错按行查。** ap 是给编程 Agent 用的本地 CLI 和 MCP 服务。Agent 先看报错摘要，需要上下文时再从本机取原文，不用重跑整套测试。
 
-**[下载 v3.0.0](#让我的-agent-试一次)**，解压后离线试跑，无需 API 密钥。<br>
+**[下载 ap](#让我的-agent-试一次)**，解压后离线试跑，无需 API 密钥。<br>
 PowerShell · `.\ap.exe demo`<br>
 macOS / Linux · `./ap demo`
 
@@ -16,9 +16,9 @@ macOS / Linux · `./ap demo`
 
 ## 让我的 Agent 试一次
 
-选择对应平台的 [v3.0.0 压缩包](https://github.com/xgbtxy/ap/releases/tag/v3.0.0)，解压后就能运行，无需安装 Rust。
+选择对应平台的 [最新正式版压缩包](https://github.com/xgbtxy/ap/releases/latest)，解压后就能运行，无需安装 Rust。
 
-[Windows x64](https://github.com/xgbtxy/ap/releases/download/v3.0.0/ap-x86_64-pc-windows-msvc.zip) · Linux [x64](https://github.com/xgbtxy/ap/releases/download/v3.0.0/ap-x86_64-unknown-linux-musl.tar.gz) / [ARM64](https://github.com/xgbtxy/ap/releases/download/v3.0.0/ap-aarch64-unknown-linux-gnu.tar.gz) · macOS [Apple 芯片](https://github.com/xgbtxy/ap/releases/download/v3.0.0/ap-aarch64-apple-darwin.tar.gz) / [Intel](https://github.com/xgbtxy/ap/releases/download/v3.0.0/ap-x86_64-apple-darwin.tar.gz) · [SHA256SUMS](https://github.com/xgbtxy/ap/releases/download/v3.0.0/SHA256SUMS)
+[Windows x64](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-pc-windows-msvc.zip) · Linux [x64](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-unknown-linux-musl.tar.gz) / [ARM64](https://github.com/xgbtxy/ap/releases/latest/download/ap-aarch64-unknown-linux-gnu.tar.gz) · macOS [Apple 芯片](https://github.com/xgbtxy/ap/releases/latest/download/ap-aarch64-apple-darwin.tar.gz) / [Intel](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-apple-darwin.tar.gz) · [SHA256SUMS](https://github.com/xgbtxy/ap/releases/latest/download/SHA256SUMS)
 
 演示使用内置日志，结束后自动清理临时归档。试自己的项目时，先让终端能找到 `ap`，或换成程序完整路径。按项目选一条让 Agent 执行。
 
@@ -48,12 +48,12 @@ ap sieve peek ID --lines 48:51
 
 用两份干净的项目副本，固定任务、模型和验收标准。先看结果是否正确，再对比总耗时、工具调用次数和重跑次数。交替顺序多跑几次。仅凭输出字节数无法推算任务提速或账单降幅。
 
-用 `ap gain --observed --since-hours 24` [查看已记录的调用](docs/REPLAY.zh-CN.md#核对真实使用)。主干构建还可以[分清等命令和处理输出各花了多久](docs/REPLAY.zh-CN.md#时间花在哪了)。
+用 `ap gain --observed --since-hours 24` [查看已记录的调用](docs/REPLAY.zh-CN.md#核对真实使用)。v3.0.1 还可以[分清等命令和处理输出各花了多久](docs/REPLAY.zh-CN.md#时间花在哪了)。
 
 <details>
 <summary>历史任务对照 · 15 组有完整耗时的 Windows 测试</summary>
 
-[15 组历史对照](docs/BENCHMARKS.md)的任务耗时降幅中位数为 **15.8%**。这些记录跨越多个早期版本和不同任务，不能预测 v3.0.0 在你项目里的提速幅度。
+[15 组历史对照](docs/BENCHMARKS.md)的任务耗时降幅中位数为 **15.8%**。这些记录跨越多个早期版本和不同任务，不能预测 v3.0.1 在你项目里的提速幅度。
 
 一次从零开发应用的对照中，Codex 的工具调用从 **23 次降到 9 次**，少等 100.7 秒，两次验收都是 6/6。另一次全栈升级中，Pi + DeepSeek 从 483 秒缩短到 271.5 秒，两次验收都是 8/8。
 
@@ -66,7 +66,7 @@ ap sieve peek ID --lines 48:51
 
 用 `ap demo --json` 查看两份摘要，`standard.text` 是默认结果，`filtered.text` 是规则结果。用 `ap demo --sample` 查看原文。
 
-先试默认摘要。要用一次运行对比两份摘要，执行 `ap sieve run --compare builtin:cargo-pytest-sieve -- cargo test`。v3.0.0 的规则可能漏掉以 `Checking` 开头的 Rust panic 原因。[查看反例与主干修复](docs/REPLAY.zh-CN.md#先验收修复再比速度)。
+先试默认摘要。要用一次运行对比两份摘要，执行 `ap sieve run --compare builtin:cargo-pytest-sieve -- cargo test`。如果规则漏掉已识别的 Rust panic 原因（如 `Checking cart limit`），v3.0.1 会退回默认摘要。[复验这个修复](docs/REPLAY.zh-CN.md#先验收修复再比速度)。
 
 用 `--keep` 指定候选摘要必须保留的文字。Windows PowerShell 5.1 可能改变管道字节。[复验规则的采纳与回退](docs/REPLAY.zh-CN.md#同一次命令比较两种摘要)，需要原文时用 `ap sieve peek`。
 
@@ -77,7 +77,7 @@ ap sieve peek ID --lines 48:51
 
 - 改函数前，`ap atlas impact calculate_total` 列出可能的调用点和测试。
 - `ap read brief.docx sales.xlsx orders.csv` 一次读取 Word、Excel 和 CSV。
-- 主干构建支持[预览中文改动、回读并交接](docs/REPLAY.zh-CN.md#预览一次中文改动再交接)。
+- v3.0.1 支持[预览中文改动、回读并交接](docs/REPLAY.zh-CN.md#预览一次中文改动再交接)。
 
 </details>
 
@@ -116,7 +116,7 @@ ap sieve run --compare git-compact -- git status --short --untracked-files=all
 
 - [回放、统计与回滚](docs/REPLAY.zh-CN.md) · [历史实测](docs/BENCHMARKS.md)
 - [过程 RSI 与 Mod 规范](docs/PROCESS_RSI_SPEC.zh-CN.md) · [架构](docs/ARCHITECTURE.zh-CN.md) · [维护要求](AGENTS.md) · [更新记录](CHANGELOG.md)
-- MCP Registry `io.github.xgbtxy/ap` · [容器](https://github.com/xgbtxy/ap/pkgs/container/ap) `docker run -i --rm ghcr.io/xgbtxy/ap:3.0.0` · [其他安装方式](docs/REPLAY.zh-CN.md#更多安装方式)
+- MCP Registry `io.github.xgbtxy/ap` · [容器](https://github.com/xgbtxy/ap/pkgs/container/ap) `docker run -i --rm ghcr.io/xgbtxy/ap:3.0.1` · [其他安装方式](docs/REPLAY.zh-CN.md#更多安装方式)
 
 [MIT 开源](LICENSE)。上述功能无需付费。文档另列的商业 Pro Rulepack 为独立可选数据包，不随本版分发。
 

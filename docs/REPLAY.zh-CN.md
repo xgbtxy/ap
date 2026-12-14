@@ -75,13 +75,13 @@ pytest 完整运行后，默认测试摘要采用测试框架的最终统计。�
 
 ## 只看日志末尾会漏掉什么
 
-在主干源码目录运行 `cargo run --locked --bin ap -- demo --zh`。内置样本有两处失败。若只读最后 655 字节，能找到 Python 用例名和 `503 == 200`，却看不到 Rust 用例名、源码位置和超时原因。内置规则返回的 655 字节包含这两处错误，已计入归档提示。演示本身会清理临时归档。
+使用 v3.0.1 运行 `ap demo --zh`。内置样本有两处失败。若只读最后 655 字节，能找到 Python 用例名和 `503 == 200`，却看不到 Rust 用例名、源码位置和超时原因。内置规则返回的 655 字节包含这两处错误，已计入归档提示。演示本身会清理临时归档。
 
 用 `demo --json` 复算。`truncation.budget_bytes` 取自 `filtered.bytes`。对 `demo --sample` 的原始字节，`head` 取前 655 字节，`tail` 取后 655 字节，`head_tail` 分别取前 327 和后 328 字节，不跨缺口匹配。按 `signals` 里的四段完整文字计数，三种截取分别命中 0、2、2 项，`filtered.retained` 为 4。两份摘要还单独检查 `panic_reason_retained`，必须保留 `backoff 8200ms exceeded cap 5000ms`。这些数只衡量本样本里的信息保留情况。
 
 ## 先验收修复再比速度
 
-有些失败原因长得像编译进度。v3.0.0 遇到 `Checking cart limit: got 149, cap 100` 时，内置规则可能保留 panic 的源码行却删掉原因。主干在选用规则前，会检查每个识别到的 Rust panic 位置及紧随其后的原因是否仍在一起。缺失时退回默认摘要。保护范围限于常见格式的紧邻一行，长文本仍可能被截断。用 `ap sieve peek ID --lines A:B` 确认原文。
+有些失败原因长得像编译进度。v3.0.0 遇到 `Checking cart limit: got 149, cap 100` 时，内置规则可能保留 panic 的源码行却删掉原因。v3.0.1 在选用规则前，会检查每个识别到的 Rust panic 位置及紧随其后的原因是否仍在一起。缺失时退回默认摘要。保护范围限于常见格式的紧邻一行，长文本仍可能被截断。用 `ap sieve peek ID --lines A:B` 确认原文。
 
 用 Python 3.9+ 和 Rust 在本仓库根目录验收两份可信的 ap 程序。只需编译一次新程序。在 Windows 上把第一条路径换成手头的旧程序。
 
@@ -163,7 +163,7 @@ ap sieve run --mod cargo-pytest-sieve -- cargo test
 
 ## 预览一次中文改动再交接
 
-命令行和 MCP 服务都使用本分支的构建。已发布的 v3.0.0 没有这些选项，先确认 `ap_edit` 的工具说明里有 `preview`。**切勿把 `dry_run: true` 和顶层编辑指令放在一起**，旧版会忽略该字段并实际写入。
+命令行和 MCP 服务都使用 v3.0.1。v3.0.0 没有这些选项，先确认 `ap_edit` 的工具说明里有 `preview`。**切勿把 `dry_run: true` 和顶层编辑指令放在一起**，旧版会忽略该字段并实际写入。
 
 在临时项目新建 `报价.py`，用 UTF-8 或带 BOM 的 UTF-16 保存。
 
@@ -213,7 +213,7 @@ ap relay resume --to pi --watch 报价.py --json
 | AP_HARNESS | codex、pi、antigravity、dsh、claude-code、opencode、terminal |
 | AP_MODEL_FAMILY | gpt、gemini、claude、deepseek、local |
 
-Pi 使用 `AP_HARNESS=pi`，[DeepSeek Harness](PLAYBOOK.zh-CN.md#deepseek-harness) 使用 `AP_HARNESS=dsh`。实际使用 DeepSeek 模型时再设 `AP_MODEL_FAMILY=deepseek`。`dsh` 标签需要本分支源码构建，v3.0.0 会将其归为 `unattributed`。请在[客户端核对工具调用](PLAYBOOK.zh-CN.md#怎么确认接上了)。
+Pi 使用 `AP_HARNESS=pi`，[DeepSeek Harness](PLAYBOOK.zh-CN.md#deepseek-harness) 使用 `AP_HARNESS=dsh`。实际使用 DeepSeek 模型时再设 `AP_MODEL_FAMILY=deepseek`。v3.0.1 支持 `dsh` 标签，v3.0.0 会将其归为 `unattributed`。请在[客户端核对工具调用](PLAYBOOK.zh-CN.md#怎么确认接上了)。
 
 请在对应启动器的子进程中设置。未知或缺省值归入 unattributed。标签由调用方提供，不证明宿主已接入，更不证明某个模型表现更好。`rows` 只覆盖实际写入统计的 exec 和 sieve 事件。旧的零字节 sieve 占位记录不纳入。nonzero 表示被记录为不成功的调用，可包含真实测试失败。mod_applied 只统计明确输出了变换结果的调用。输出字节记录正文及其归档提示，不含 JSON 封装。回滚时去掉 --mod、--compare、--keep 和标签即可，已有安装在未指定时不会启用。
 
@@ -221,7 +221,7 @@ Pi 使用 `AP_HARNESS=pi`，[DeepSeek Harness](PLAYBOOK.zh-CN.md#deepseek-harnes
 
 ## 时间花在哪了
 
-`timings` 需要本分支源码构建。在临时目录试跑。要看实际项目，可把 `ap --version` 换成项目的测试命令。
+v3.0.1 提供 `timings`。在临时目录试跑。要看实际项目，可把 `ap --version` 换成项目的测试命令。
 
 ```sh
 ap sieve run -- ap --version
@@ -245,7 +245,7 @@ cargo test --bin ap pi_accelerator_adversarial_metamorphic_and_live_ap_cli_suite
 
 ## 更多安装方式
 
-想核对 v3.0.0，请优先使用[正式版下载和校验和](https://github.com/xgbtxy/ap/releases/tag/v3.0.0)。包管理器可能滞后，安装后检查 `ap --version`。
+想核对 v3.0.1，请优先使用[正式版下载和校验和](https://github.com/xgbtxy/ap/releases/tag/v3.0.1)。包管理器可能滞后，安装后检查 `ap --version`。
 
 - Windows Scoop 可先运行 `scoop bucket add xgbtxy-ap https://github.com/xgbtxy/ap`，再运行 `scoop install xgbtxy-ap/ap`。
 - macOS 和 Linux 的 Homebrew 可先运行 `brew tap xgbtxy/ap`，再运行 `brew install ap`。

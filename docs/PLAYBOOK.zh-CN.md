@@ -2,7 +2,7 @@
 
 [English](./PLAYBOOK.md) · [简体中文](./PLAYBOOK.zh-CN.md) · [首页](../README.zh-CN.md) · [回放手册](./REPLAY.zh-CN.md) · [架构](./ARCHITECTURE.zh-CN.md)
 
-**ap（Agent Primitives）是本地命令行工具，也能作为 MCP 服务。** Agent 可以用它查调用方、读文档、定位测试失败。[下载对应平台的 v3.0.0 压缩包](https://github.com/xgbtxy/ap/releases/tag/v3.0.0)，用 `SHA256SUMS` 核对文件。命令行和 MCP 共用同一个程序。
+**ap（Agent Primitives）是本地命令行工具，也能作为 MCP 服务。** Agent 可以用它查调用方、读文档、定位测试失败。[下载对应平台的最新正式版压缩包](https://github.com/xgbtxy/ap/releases/latest)，用 `SHA256SUMS` 核对文件。命令行和 MCP 共用同一个程序。
 
 ## 1. 先试一次，无需改配置
 
@@ -50,7 +50,7 @@ agy mcp list
 
 > 用一次 ap_read 同时读 brief.docx 和 quote.xlsx，列出预算上限、报价和差额，标出各自的文件来源。
 
-本地示例中，`targets` 传入这两个文件名后，工具一次返回 Word 中的 5000 元和 Excel 中的 5200 元。报价超出 200 元，可据此核对 Agent 的回答。v3.0.0 读部分表格时会把中文显示成数字字符引用，主干已修复。断开时用 `agy mcp remove ap`，手动配置的只删除新加的条目。
+本地示例中，`targets` 传入这两个文件名后，工具一次返回 Word 中的 5000 元和 Excel 中的 5200 元。报价超出 200 元，可据此核对 Agent 的回答。v3.0.0 读部分表格时会把中文显示成数字字符引用，v3.0.1 已修复。断开时用 `agy mcp remove ap`，手动配置的只删除新加的条目。
 
 ### Pi + DeepSeek
 
@@ -73,7 +73,7 @@ pi mcp list
 
 ### 怎么确认接上了
 
-1. **配置写对了吗？** 用本分支编译的 `ap doctor` 看 `MCP configured` 一行。接哪端就找哪端的 `codex=core`、`antigravity=core` 或 `pi=core`。v3.0.0 可能漏报叫 `ap` 的服务，先去客户端确认，避免重复添加。
+1. **配置写对了吗？** 用 v3.0.1 的 `ap doctor` 看 `MCP configured` 一行。接哪端就找哪端的 `codex=core`、`antigravity=core` 或 `pi=core`。v3.0.0 可能漏报叫 `ap` 的服务，先去客户端确认，避免重复添加。
 2. **客户端连上了吗？** 看客户端里的服务状态。如果只显示 `enabled`，开新会话，检查能否看到 `ap_read`。终端里的 `ap mcp --profile core --list-tools --json` 只能检查程序本身。
 3. **Agent 真用了吗？** 在临时项目里新建 `ap-check.txt`，写一个只有你知道的随机码。请 Agent **调用 ap_read 读取 ap-check.txt，只返回里面的随机码**。核对工具记录里确实用了 `ap_read`，再比对原文。单靠猜对或用 Shell 读出来不能证明接入成功。试完删除样本。
 
@@ -91,7 +91,7 @@ pi mcp add ap --env AP_HARNESS=pi --env AP_MODEL_FAMILY=deepseek -- ap mcp --pro
 
 重启服务，调用一次真实工具，然后[查看耗时](REPLAY.zh-CN.md#时间花在哪了)。这些变量只传给 MCP 服务。另行启动的 ap 命令需要在各自的启动器里设置。要撤销，移除变量并重启服务。
 
-用本分支构建的 `core` 接入 Codex app-server，可列出 11 个工具、3 个固定资源和 0 个模板。`resourceTemplates` 为空是正常结果。如果 `resources/templates/list` 返回 `-32601`，先检查客户端启动的是哪份 ap。资源发现请求不计入工具调用。
+用 v3.0.1 的 `core` 接入 Codex app-server，可列出 11 个工具、3 个固定资源和 0 个模板。`resourceTemplates` 为空是正常结果。如果 `resources/templates/list` 返回 `-32601`，先检查客户端启动的是哪份 ap。资源发现请求不计入工具调用。
 
 ### DeepSeek Harness
 
@@ -126,7 +126,7 @@ pi mcp add ap --env AP_HARNESS=pi --env AP_MODEL_FAMILY=deepseek -- ap mcp --pro
 }
 ```
 
-将条目合并进已有设置。重启客户端，确认能看到 `ap_read`，然后请它读一个你熟悉的项目文件。本地可以用 `ap mcp --profile core --list-tools --json` 核对。v3.0.0 的 `core` 列出 11 个工具，`full` 列出 39 个。另见[其他模式](ARCHITECTURE.zh-CN.md)。
+将条目合并进已有设置。重启客户端，确认能看到 `ap_read`，然后请它读一个你熟悉的项目文件。本地可以用 `ap mcp --profile core --list-tools --json` 核对。v3.0.1 的 `core` 列出 11 个工具，`full` 列出 39 个。另见[其他模式](ARCHITECTURE.zh-CN.md)。
 
 ### 可选的初始化会写入文件
 
