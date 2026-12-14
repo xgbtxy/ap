@@ -1,5 +1,14 @@
 # Changelog
 
+## v3.0.1
+
+- **Keep the failure reason.** On recognized Rust panics, `sieve` keeps the source location with its adjacent reason. The Cargo/pytest comparison falls back if a shorter candidate drops that evidence. `ap demo` now compares equally sized views of the sample.
+- **See where the time went.** `ap gain --observed` shows call timing percentiles and separates command capture from the remaining processing on new `sieve run` records. Valid single-stream output reuses its buffer.
+- **Check the connection.** `ap doctor` recognizes manually registered MCP servers. Fixed resources now have an empty template list, so clients can enumerate them without a method error.
+- **Review edits before applying them.** `ap_edit` supports an explicit `preview` request. File edits preserve mixed line endings and UTF-8 BOMs. `ap relay pack --watch` and `ap relay resume --watch` can flag changes to a watched file during handoff.
+- **Read spreadsheets.** `ap read` decodes numeric character references in XLSX text.
+- Replace the executable and restart the MCP client. Check `ap --version` and [verify the active build](docs/REPLAY.md#check-the-active-build) before using preview requests.
+
 ## v3.0.0
 
 - First stable release of the process RSI workflow. Run `ap demo` offline, inspect the HTML report or pipe the built-in fixture from `ap demo --sample` to your own checks.

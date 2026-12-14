@@ -1,4 +1,4 @@
-# `ap` v3.0.0 系统架构
+# `ap` v3.0.1 系统架构
 
 [English](./ARCHITECTURE.md) · [简体中文](./ARCHITECTURE.zh-CN.md) · [Process-RSI 技术规范](./PROCESS_RSI_SPEC.zh-CN.md) · [反淘汰设计理念](./DESIGN.zh-CN.md) · [研发手册](./HANDBOOK.zh-CN.md) · [实测基准](./BENCHMARKS.md)
 

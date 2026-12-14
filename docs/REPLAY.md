@@ -75,13 +75,13 @@ The demo leaves personal statistics and harness configuration untouched. Real co
 
 ## What gets lost at the end of the log
 
-Run `cargo run --locked --bin ap -- demo` from main. The last 655 bytes contain the Python test name and `503 == 200`. They miss the Rust test name, source location and reason. The built-in rule returns both failures in 655 bytes including the archive hint. The demo cleans up its temporary archives.
+Run `ap demo` with v3.0.1. The last 655 bytes contain the Python test name and `503 == 200`. They miss the Rust test name, source location and reason. The built-in rule returns both failures in 655 bytes including the archive hint. The demo cleans up its temporary archives.
 
 Check `demo --json` against the raw bytes from `demo --sample`. The cap `truncation.budget_bytes` comes from `filtered.bytes`. Count complete matches of the four strings in `signals`. The first and last 655 bytes score 0 and 2 respectively (`head` and `tail`). Taking the first 327 and last 328 scores 2 (`head_tail`). Matches cannot span the gap. The rule scores 4 (`filtered.retained`). Both summaries must also keep `backoff 8200ms exceeded cap 5000ms`, checked separately as `panic_reason_retained`. These scores measure retention on this sample only.
 
 ## Check the fix before comparing speed
 
-Some panic messages resemble build progress. With `Checking cart limit: got 149, cap 100`, the v3.0.0 rule can keep the panic location and lose the reason. Main checks that each recognized Rust panic location and the message immediately below it stay together. Otherwise it falls back to the standard digest. This covers one adjacent line in familiar formats. Long messages may still be clipped. Read the original with `ap sieve peek ID --lines A:B`.
+Some panic messages resemble build progress. With `Checking cart limit: got 149, cap 100`, the v3.0.0 rule can keep the panic location and lose the reason. v3.0.1 checks that each recognized Rust panic location and the message immediately below it stay together. Otherwise it falls back to the standard digest. This covers one adjacent line in familiar formats. Long messages may still be clipped. Read the original with `ap sieve peek ID --lines A:B`.
 
 To check two trusted ap builds, use Python 3.9+ and Rust from the repository root. On Windows, adjust the path to your earlier executable.
 
@@ -163,7 +163,7 @@ Fallback reasons appear in the footer. Very small budgets can clip it. Marker ch
 
 ## Preview an edit and hand it off
 
-Use a build from this branch for both the CLI and the MCP server. The published v3.0.0 lacks these options. Check that `ap_edit` advertises `preview` before trying it. **Never put `dry_run: true` beside top-level edits.** Older servers can ignore it and write the file.
+Use v3.0.1 for both the CLI and the MCP server. v3.0.0 lacks these options. Check that `ap_edit` advertises `preview` before trying it. **Never put `dry_run: true` beside top-level edits.** Older servers can ignore it and write the file.
 
 In a disposable project, create `报价.py` with this content. Use UTF-8 or UTF-16 with a BOM.
 
@@ -213,7 +213,7 @@ Both commands require the same workspace-relative path. Changing even one line e
 | AP_HARNESS | codex, pi, antigravity, dsh, claude-code, opencode, terminal |
 | AP_MODEL_FAMILY | gpt, gemini, claude, deepseek, local |
 
-Use `AP_HARNESS=pi` for Pi and `AP_HARNESS=dsh` for [DeepSeek Harness](PLAYBOOK.md#deepseek-harness). Set `AP_MODEL_FAMILY=deepseek` when that family is in use. The `dsh` label requires a source build on this branch. v3.0.0 groups it under `unattributed`. [Verify the call in the client](PLAYBOOK.md#check-the-connection).
+Use `AP_HARNESS=pi` for Pi and `AP_HARNESS=dsh` for [DeepSeek Harness](PLAYBOOK.md#deepseek-harness). Set `AP_MODEL_FAMILY=deepseek` when that family is in use. v3.0.1 recognizes the `dsh` label. v3.0.0 groups it under `unattributed`. [Verify the call in the client](PLAYBOOK.md#check-the-connection).
 
 Set these in the appropriate launcher's child environment. Unknown or missing values are unattributed. The caller supplies these labels. They establish neither harness connectivity nor model quality. Only recorded exec and sieve events contribute to `rows`. Legacy zero-byte sieve placeholders are excluded. The nonzero field counts recorded unsuccessful calls, which can include failing tests. mod_applied counts calls that returned a transformed result. Output bytes cover the digest and archive footer, excluding JSON wrapping. To roll back, omit --mod, --compare, --keep and the labels. Installed rule files remain inactive without selection.
 
@@ -221,7 +221,7 @@ The separate `mcp` table groups recorded top-level ap tool calls by harness, mod
 
 ## Where did the time go?
 
-Build from this branch for `timings`. Start in a scratch directory. For a real project replace `ap --version` with its test command.
+Use v3.0.1 for `timings`. Start in a scratch directory. For a real project replace `ap --version` with its test command.
 
 ```sh
 ap sieve run -- ap --version
@@ -245,7 +245,7 @@ The second check needs Node.js. Use a hyphenated temporary directory to exercise
 
 ## Other installation options
 
-To verify v3.0.0, start with the [published downloads and checksums](https://github.com/xgbtxy/ap/releases/tag/v3.0.0). Package managers may lag. Confirm with `ap --version`.
+To verify v3.0.1, start with the [published downloads and checksums](https://github.com/xgbtxy/ap/releases/tag/v3.0.1). Package managers may lag. Confirm with `ap --version`.
 
 - Windows Scoop users can run `scoop bucket add xgbtxy-ap https://github.com/xgbtxy/ap` followed by `scoop install xgbtxy-ap/ap`.
 - With Homebrew on macOS or Linux, run `brew tap xgbtxy/ap` followed by `brew install ap`.

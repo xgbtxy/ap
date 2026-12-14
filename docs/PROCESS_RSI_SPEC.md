@@ -1,4 +1,4 @@
-# Process-RSI Technical Specification (`ap` v3.0.0)
+# Process-RSI Technical Specification (`ap` v3.0.1)
 
 [Replay and live filter selection](REPLAY.md)
 
@@ -64,7 +64,7 @@ Combines local `stats.jsonl` savings (tail-bounded at `32 MiB` / `250,000` event
 
 Separate from `rows`, `mcp` groups `calls`, `failed`, `previews`, `elapsed_ms` and `returned_bytes` by known top-level tool, harness and model family. Only persisted MCP events with an explicit outcome contribute. `previews` counts successful direct `ap_edit` previews within `calls`. [Replay an edit](REPLAY.md#preview-an-edit-and-hand-it-off).
 
-On this branch `timings` is an overlapping view of recorded `exec`, sieve operations and known top-level MCP tools with both `ms` and `ok`. Groups use explicit origin labels and the command or tool name. Zero milliseconds is valid. Percentiles use nearest rank. `nonzero` counts negative outcomes and `slow_nonzero` is their intersection with `slow` (duration at least `slow_ms`, currently 30000). Historical placeholders can supply time without supplying bytes.
+In v3.0.1 `timings` is an overlapping view of recorded `exec`, sieve operations and known top-level MCP tools with both `ms` and `ok`. Groups use explicit origin labels and the command or tool name. Zero milliseconds is valid. Percentiles use nearest rank. `nonzero` counts negative outcomes and `slow_nonzero` is their intersection with `slow` (duration at least `slow_ms`, currently 30000). Historical placeholders can supply time without supplying bytes.
 
 Measured sieve digests add `sieve_timing.action` (`run` or `pipe`). Only `run` records `capture_ms`. `breakdown` includes only paired samples with capture no greater than elapsed. Each adds its elapsed minus capture to `processing_ms`, excluding the journal write and final printing. Missing phase data stays absent. [Check a run](REPLAY.md#where-did-the-time-go).
 

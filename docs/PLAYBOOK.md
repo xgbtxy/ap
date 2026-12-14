@@ -2,7 +2,7 @@
 
 [English](./PLAYBOOK.md) · [简体中文](./PLAYBOOK.zh-CN.md) · [Home](../README.md) · [Replay guide](./REPLAY.md) · [Architecture](./ARCHITECTURE.md)
 
-**ap (Agent Primitives) is a local CLI and MCP server.** An agent can call it to find callers, read documents or inspect a failed test. Start with the [v3.0.0 archive for your platform](https://github.com/xgbtxy/ap/releases/tag/v3.0.0) and check `SHA256SUMS`. The CLI and MCP server use the same executable.
+**ap (Agent Primitives) is a local CLI and MCP server.** An agent can call it to find callers, read documents or inspect a failed test. Start with the [latest archive for your platform](https://github.com/xgbtxy/ap/releases/latest) and check `SHA256SUMS`. The CLI and MCP server use the same executable.
 
 ## 1. Try a task before changing any settings
 
@@ -50,7 +50,7 @@ If you only use the IDE, open **MCP Servers → Manage MCP Servers → View raw 
 
 > Read brief.docx and quote.xlsx together in one ap_read call. Give me the budget cap, the quote and the difference. Name the source file for each amount.
 
-In a local example, passing both filenames in `targets` returned the 5,000 yuan Word budget and 5,200 yuan Excel quote in one call. The agent should report 200 yuan over budget. v3.0.0 can show numeric character references in place of Chinese text in some spreadsheets. Main fixes this. To disconnect, use `agy mcp remove ap` or delete only the entry you added manually.
+In a local example, passing both filenames in `targets` returned the 5,000 yuan Word budget and 5,200 yuan Excel quote in one call. The agent should report 200 yuan over budget. v3.0.0 can show numeric character references in place of Chinese text in some spreadsheets. v3.0.1 decodes these references. To disconnect, use `agy mcp remove ap` or delete only the entry you added manually.
 
 ### Pi + DeepSeek
 
@@ -73,7 +73,7 @@ Look for `backoff 8200ms exceeded cap 5000ms`. Verify it yourself with `ap sieve
 
 ### Check the connection
 
-1. **Configuration.** On a build from this branch, run `ap doctor`. Look for your client on the `MCP configured` line, for example `codex=core`, `antigravity=core` or `pi=core`. v3.0.0 can miss a server named `ap`. Check the client before adding it again.
+1. **Configuration.** In v3.0.1, run `ap doctor`. Look for your client on the `MCP configured` line, for example `codex=core`, `antigravity=core` or `pi=core`. v3.0.0 can miss a server named `ap`. Check the client before adding it again.
 2. **Connection.** Check the client's own server status. If it only shows `enabled`, open a fresh session and check for `ap_read`. Running `ap mcp --profile core --list-tools --json` in a terminal only checks the binary.
 3. **One real call.** Create a new `ap-check.txt` in a scratch project with a random code only you know. Ask the agent to **call ap_read on ap-check.txt and return only the code**. Verify the tool name in the call history and compare the answer with the file. Remove your sample afterwards. A correct guess or a shell read alone cannot verify the integration.
 
@@ -91,7 +91,7 @@ pi mcp add ap --env AP_HARNESS=pi --env AP_MODEL_FAMILY=deepseek -- ap mcp --pro
 
 Restart the server, make one real tool call and [inspect the timings](REPLAY.md#where-did-the-time-go). The environment applies to the MCP server. For separate ap commands set labels in their own launcher. To undo, remove those variables and restart the server.
 
-With a build from this branch, Codex app-server discovery in `core` returns 11 tools, three fixed resources and zero templates. An empty `resourceTemplates` list is expected. If `resources/templates/list` returns `-32601`, check which ap binary the client started. This discovery request does not count as a tool call.
+With v3.0.1, Codex app-server discovery in `core` returns 11 tools, three fixed resources and zero templates. An empty `resourceTemplates` list is expected. If `resources/templates/list` returns `-32601`, check which ap binary the client started. This discovery request does not count as a tool call.
 
 ### DeepSeek Harness
 
@@ -126,7 +126,7 @@ Set your client's command to the path of the executable. Pass `mcp`, `--profile`
 }
 ```
 
-Merge the entry into your existing settings. Restart the client and check that `ap_read` is available. Ask it to read a known file in your project. To inspect the same profile locally, run `ap mcp --profile core --list-tools --json`. The v3.0.0 release lists 11 tools in `core` and 39 in `full`. See [other profiles](ARCHITECTURE.md).
+Merge the entry into your existing settings. Restart the client and check that `ap_read` is available. Ask it to read a known file in your project. To inspect the same profile locally, run `ap mcp --profile core --list-tools --json`. The v3.0.1 release lists 11 tools in `core` and 39 in `full`. See [other profiles](ARCHITECTURE.md).
 
 ### Optional setup writes files
 

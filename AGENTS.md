@@ -1,4 +1,4 @@
-# `agent-primitives` (`ap`) v3.0.0 — Repository Operating Contract
+# `agent-primitives` (`ap`) v3.0.1 — Repository Operating Contract
 
 Read **[docs/PROCESS_RSI_SPEC.md](./docs/PROCESS_RSI_SPEC.md)**, **[docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)**, **[CONTRIBUTING.md](./CONTRIBUTING.md)**, and **[.github/PULL_REQUEST_TEMPLATE.md](./.github/PULL_REQUEST_TEMPLATE.md)** before proposing or modifying code or Mods.
 
