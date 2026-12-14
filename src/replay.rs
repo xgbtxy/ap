@@ -32,6 +32,7 @@ struct Sample {
     mode: String,
     bytes: usize,
     retained: usize,
+    panic_reason_retained: bool,
     archived: bool,
     text: String,
 }
@@ -54,12 +55,13 @@ impl Sample {
             mode: result.mode,
             bytes: result.digest_bytes,
             retained: SIGNALS.iter().filter(|s| text.contains(**s)).count(),
+            panic_reason_retained: text.contains("backoff 8200ms exceeded cap 5000ms"),
             archived,
             text,
         }
     }
     fn passed(&self) -> bool {
-        self.retained == SIGNALS.len() && self.archived
+        self.retained == SIGNALS.len() && self.panic_reason_retained && self.archived
     }
 }
 
@@ -121,12 +123,48 @@ fn encoding(dir: &Path) -> Result<Encoding, String> {
     })
 }
 
+// All three truncations get the entire filtered output budget, including
+// what ap spends on its archive hint. Never join unrelated byte fragments
+// into a new match or round a broken UTF-8 boundary into extra context.
+#[derive(Serialize)]
+struct Truncation {
+    budget_bytes: usize,
+    head: usize,
+    tail: usize,
+    head_tail: usize,
+}
+
+fn truncation(input: &[u8], budget_bytes: usize) -> Truncation {
+    let n = budget_bytes.min(input.len());
+    let hits = |a: &[u8], b: &[u8]| {
+        SIGNALS
+            .iter()
+            .filter(|s| {
+                let found = |part: &[u8]| part.windows(s.len()).any(|w| w == s.as_bytes());
+                found(a) || found(b)
+            })
+            .count()
+    };
+    let head = hits(&input[..n], &[]);
+    Truncation {
+        budget_bytes,
+        head,
+        tail: hits(&[], &input[input.len() - n..]),
+        head_tail: if n == input.len() {
+            head
+        } else {
+            hits(&input[..n / 2], &input[input.len() - (n - n / 2)..])
+        },
+    }
+}
+
 #[derive(Serialize)]
 struct Replay {
     version: &'static str,
     raw_bytes: usize,
     lines: usize,
     signals: [&'static str; 4],
+    truncation: Truncation,
     standard: Sample,
     filtered: Sample,
     encoding: Option<Encoding>,
@@ -156,6 +194,7 @@ fn measure(python: bool) -> Result<Replay, String> {
         raw_bytes: input.len(),
         lines: input.lines().count(),
         signals: SIGNALS,
+        truncation: truncation(input.as_bytes(), filtered.bytes),
         standard,
         filtered,
         encoding,
@@ -206,11 +245,29 @@ fn render(r: &Replay, html: bool, zh: bool) -> String {
         )
         .to_string(),
     };
-    let note=pick("Bytes include the archive footer. Four checks cover both names, source location and assertion. No model calls. Temporary archives removed.",
-        "字节数含归档提示。四项检查覆盖两个失败名称、源码位置和断言。未调用模型，演示归档已清理。");
+    let note = pick(
+        "Checks cover both test names, the Rust location and the Python assertion. The panic message is checked separately. Bytes include archive hints. No model ran. Temporary archives removed.",
+        "四项检查覆盖两个失败用例名、Rust 源码位置和 Python 断言。另查 Rust 报错原因。字节数含归档提示。未调用模型，临时归档已清理。",
+    );
+    let t = &r.truncation;
+    let budget = format!(
+        "{} {} B",
+        pick("Signals kept with a limit of", "保留的关键信息 · 输出上限"),
+        t.budget_bytes
+    );
+    let controls = [
+        (pick("Head", "只取开头"), t.head),
+        (pick("Tail", "只取末尾"), t.tail),
+        (pick("Head + tail", "首尾拼接"), t.head_tail),
+        (pick("Built-in rule", "内置规则"), r.filtered.retained),
+    ];
+    let reason = pick("Rust panic message", "Rust 报错原因");
     let rows = [
         (pick("Standard digest", "默认摘要"), &r.standard),
-        (pick("Explicit tool Mod", "指定工具 Mod"), &r.filtered),
+        (
+            pick("Built-in Cargo / pytest rule", "内置 Cargo / pytest 规则"),
+            &r.filtered,
+        ),
     ];
     let next = "ap sieve run --compare builtin:cargo-pytest-sieve -- cargo test";
     let difference = if r.filtered.bytes < r.standard.bytes {
@@ -232,13 +289,20 @@ fn render(r: &Replay, html: bool, zh: bool) -> String {
         "用 --compare 在同一次运行里比较两份摘要，用 --keep 指定必须保留的文字。",
     );
     if !html {
-        let mut out = format!("ap {}   /   {verdict}\n{title}\n{source}\n", r.version);
+        let mut out = format!(
+            "ap {}   /   {verdict}\n{title}\n{source}\n\n{budget}\n",
+            r.version
+        );
+        for (name, retained) in controls {
+            out.push_str(&format!("  {name} {retained}/{}\n", SIGNALS.len()));
+        }
         for (name, sample) in rows {
             out.push_str(&format!(
-                "\n  {name}    {} B    {}/4    {}    {}: {}\n",
+                "\n  {name}    {} B    {}/4    {}\n  {reason}: {}    {}: {}\n",
                 sample.bytes,
                 sample.retained,
                 sample.mode,
+                sample.panic_reason_retained,
                 pick("archive", "归档"),
                 sample.archived
             ));
@@ -250,6 +314,13 @@ fn render(r: &Replay, html: bool, zh: bool) -> String {
         ));
         return out;
     }
+    let mut comparison = String::new();
+    for (name, retained) in controls {
+        comparison.push_str(&format!(
+            "<div><dt>{name}</dt><dd>{retained}/{}</dd></div>",
+            SIGNALS.len()
+        ));
+    }
     let mut cards = String::new();
     for (i, (name, x)) in rows.into_iter().enumerate() {
         let pct = (100 * x.bytes / r.raw_bytes).min(100);
@@ -257,6 +328,11 @@ fn render(r: &Replay, html: bool, zh: bool) -> String {
             pick("Original verified", "已核对原文")
         } else {
             pick("Archive failed", "归档异常")
+        };
+        let message = if x.panic_reason_retained {
+            pick("retained", "保留")
+        } else {
+            pick("missing", "缺失")
         };
         let mut body = esc(&x.text);
         for marker in SIGNALS {
@@ -268,7 +344,7 @@ fn render(r: &Replay, html: bool, zh: bool) -> String {
         } else {
             format!("+{:.1}%", -reduction)
         };
-        cards.push_str(&format!(r#"<article><small>0{}　{}</small><h2>{} B <em>{delta}</em></h2><div class="track"><div style="width:{pct}%"></div></div><p>{}/4 {}　·　{archive}</p><code>{}</code><pre>{}</pre></article>"#,i+1,name,x.bytes,x.retained,pick("signals","关键信息"),esc(&x.mode),body));
+        cards.push_str(&format!(r#"<article><small>0{}　{}</small><h2>{} B <em>{delta}</em></h2><div class="track"><div style="width:{pct}%"></div></div><p>{}/4 {}　·　{archive}<br>{reason}: {message}</p><code>{}</code><pre>{}</pre></article>"#,i+1,name,x.bytes,x.retained,pick("signals","关键信息"),esc(&x.mode),body));
     }
     let lang = pick("en", "zh-CN");
     let style = include_str!("../assets/replay.css");
@@ -276,7 +352,8 @@ fn render(r: &Replay, html: bool, zh: bool) -> String {
     format!(
         r#"<!doctype html><html lang="{lang}"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>ap · {title}</title><style>{style}</style><main>
 <header><strong>ap<span>_</span></strong><small>LOCAL REPLAY / v{}</small><b class="{status}">{verdict}</b></header>
-<h1>{title}</h1><p>{source}</p><section>{cards}</section><aside>{difference} {policy}</aside>
+<h1>{title}</h1><p>{source}</p><h2 class="limit">{budget}</h2><dl>{comparison}</dl>
+<section>{cards}</section><aside>{difference} {policy}</aside>
 <footer>{note}<br>{python}</footer><p>{}　<code>{next}</code></p></main></html>"#,
         r.version,
         pick("Try in a Rust project", "在 Rust 项目中试用")
@@ -300,5 +377,21 @@ pub fn run(json: bool, html: bool, python: bool, zh: bool) -> i32 {
             eprintln!("ap demo: {e}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_slices_cannot_form_a_signal_across_the_gap() {
+        let input = "503 =例子= 200".as_bytes();
+        assert_eq!(truncation(input, 10).head_tail, 0);
+        let split = truncation("例503 == 200".as_bytes(), 10);
+        assert_eq!((split.head, split.tail), (0, 1));
+        assert_eq!(truncation(b"", 0).tail, 0);
+        assert_eq!(truncation(b"503 == 200", 99).head_tail, 1);
+        assert_eq!(truncation(b"0123456789 503 == 200", 19).head_tail, 1);
     }
 }

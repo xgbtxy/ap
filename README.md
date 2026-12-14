@@ -2,10 +2,10 @@
 
 **English** · [简体中文](README.zh-CN.md) · [Download v3.0.0](https://github.com/xgbtxy/ap/releases/tag/v3.0.0) · [Measurements](docs/BENCHMARKS.md) · [Process RSI](#make-the-improvement-reusable)
 
-**Help Codex, Pi and OpenCode read fewer files, skip one-off scripts and avoid test reruns.**<br>
-Your agent can call ap (Agent Primitives) as a local CLI or an MCP server.
+**ap is a local toolkit for coding agents like Codex, Pi and OpenCode.**<br>
+Agents call ap (Agent Primitives) through the CLI or MCP to read fewer files, skip one-off scripts and avoid test reruns.
 
-Run tests through ap and your agent sees the failing tests and assertions first. It can fetch the surrounding lines from the original log without running the suite again.
+Ask your agent to fix two failing tests. The last 655 bytes of the sample log show a Python request returning 503 but miss a Rust retry delay that exceeded its limit. In the same 655 bytes, ap's built-in rule also shows the delay (8.2 seconds) and the cap (5 seconds). The agent can fetch nearby lines from the original log. No custom rules needed.
 
 **Across 15 historical Windows comparisons, the median reduction in task time was 15.8%.** In one app build, Codex went from 23 tool calls to 9 and passed the same six checks 100.7 seconds sooner.
 
@@ -43,6 +43,8 @@ In the unpacked directory run this in PowerShell. On Linux or macOS use `./ap de
 ```
 
 The [67-line fixture](mods/tools/cargo-pytest-sieve/fixtures/before.txt) contains a Rust failure and a Python failure. The original is 2,641 bytes. The standard digest is 762 bytes. The Cargo / pytest rule returns **655 bytes, 75.2% less than the original**. Both digests retain both test names, the source location and the assertion. Both archives match the original byte for byte. Output size alone cannot predict cost or task time.
+
+**What if the error changes?** The v3.0.0 rule can mistake a Rust panic message starting with `Checking` for build progress. On that release, start with the default digest and check the archive if needed. Main adds a guard for this case. Run `cargo run --locked --bin ap -- demo` from source for the equal-byte comparison or [test two builds against the same repair criteria](docs/REPLAY.md#check-the-fix-before-comparing-speed).
 
 **Pick a task you already plan to do.** Make `ap` available to your agent's shell or substitute the executable's full path. Replace the sample names with your own files or symbol.
 

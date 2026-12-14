@@ -1,11 +1,11 @@
-# ap · 编程 Agent 工具箱
+# ap · Agent 工具箱
 
 [English](README.md) · **简体中文** · [下载 v3.0.0](https://github.com/xgbtxy/ap/releases/tag/v3.0.0) · [实测](docs/BENCHMARKS.md) · [过程 RSI](#让下一次任务也受益)
 
-**让 Codex、Pi、OpenCode 少翻文件、少写临时脚本、少重跑测试。**<br>
-ap（Agent Primitives）在本地运行，Agent 可以通过命令行（CLI）或 MCP 调用它。
+**ap 是给 Codex、Pi、OpenCode 等编程 Agent 用的本地工具箱。**<br>
+Agent 通过命令行（CLI）或 MCP 调用 ap（Agent Primitives），可以少翻文件、少写临时脚本、少重跑测试。
 
-比如测试挂了，Agent 先看到失败用例和断言。它可以按行取回原始日志，不必为了找报错再跑一遍测试。
+比如让 Agent 修两个没过的测试。只看示例日志的最后 655 字节，它能看到 Python 请求返回了 503，却看不到 Rust 的重试等待时间超限。用 ap 的内置规则，同样 655 字节，还能看到等了 8.2 秒、上限是 5 秒。需要上下文就按行回读，不用自己写规则。
 
 **15 组 Windows 历史对照中，任务耗时降幅的中位数是 15.8%。** 其中一次，Codex 从零开发应用，工具调用从 23 次降到 9 次，提前 100.7 秒通过同样的 6 项验收。
 
@@ -43,6 +43,8 @@ macOS / Linux　`./ap demo --zh`
 ```
 
 [内置的 67 行测试日志](mods/tools/cargo-pytest-sieve/fixtures/before.txt)里，Rust 和 Python 各失败一次。原文 2,641 字节，默认摘要 762 字节，选用 Cargo / pytest 规则后 **655 字节，较原文少 75.2%**。两个失败名、源码位置和断言都保留，两个归档都与原文逐字节一致。这里测的是输出大小，不能据此换算模型费用或任务耗时。
+
+**换个报错，原因还在吗？** v3.0.0 的规则可能把 `Checking` 开头的 Rust 报错当成编译进度。用正式版时可先用默认摘要，必要时回读原文。主干增加了这项保护。用 `cargo run --locked --bin ap -- demo --zh` 还能查看相同字节上限下的截取对照。想检验修复效果，可[对两份程序跑同一组验收](docs/REPLAY.zh-CN.md#先验收修复再比速度)。
 
 **接着挑一件你本来就要做的事。** 让 Agent 能在终端里找到 `ap`，或把命令中的 `ap` 换成程序完整路径。把下面的文件名或函数名换成你项目里的实际名称。
 

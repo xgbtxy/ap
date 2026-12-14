@@ -41,6 +41,13 @@ fn demo_replays_both_paths_and_leaves_no_project_or_usage_files() {
     assert_eq!(r["passed"], true);
     assert_eq!(r["standard"]["retained"], 4);
     assert_eq!(r["filtered"]["retained"], 4);
+    assert_eq!(r["standard"]["panic_reason_retained"], true);
+    assert_eq!(r["filtered"]["panic_reason_retained"], true);
+    let t = &r["truncation"];
+    assert_eq!(t["budget_bytes"], r["filtered"]["bytes"]);
+    assert_eq!(t["head"], 0);
+    assert_eq!(t["tail"], 2);
+    assert_eq!(t["head_tail"], 2);
     assert_eq!(r["filtered"]["archived"], true);
     assert!(r["standard"]["text"]
         .as_str()
@@ -53,6 +60,11 @@ fn demo_replays_both_paths_and_leaves_no_project_or_usage_files() {
         .unwrap();
     let html = String::from_utf8(page.stdout).unwrap();
     assert!(page.status.success() && html.contains("两处失败") && html.contains("4/4"));
+    assert!(html.contains("只取末尾</dt><dd>2/4") && html.contains("内置规则</dt><dd>4/4"));
+    let english = command(d).arg("demo").output().unwrap();
+    assert!(english.status.success());
+    let text = String::from_utf8(english.stdout).unwrap();
+    assert!(text.contains("Tail 2/4") && text.contains("Built-in rule 4/4"));
     assert!(!html.contains("<script") && !html.contains("ap sieve peek"));
     assert_eq!(std::fs::read_dir(d).unwrap().count(), 0);
 }
@@ -565,6 +577,45 @@ fn unknown_labels_are_not_persisted_and_archive_errors_do_not_advertise_peek() {
     assert!(!std::fs::read_to_string(d.join("stats/stats.jsonl"))
         .unwrap()
         .contains("unapproved-marker"));
+}
+
+#[test]
+fn a_shorter_rule_must_not_strip_a_panic_message_as_build_progress() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let reason = "Checking cart limit: got 149, cap 100";
+    let mut log = String::from("running 101 tests\r\ntest checkout ... FAILED\r\n");
+    for i in 0..100 {
+        log.push_str(&format!("test ok_{i} ... ok\r\n"));
+    }
+    log.push_str(&format!(
+        "\r\nfailures:\r\n\r\n---- checkout stdout ----\r\n\r\n\
+         thread 'checkout' (329) panicked at src/lib.rs:104:5:\r\n\
+         {reason}\r\n\r\nfailures:\r\n    checkout\r\n\r\n\
+         test result: FAILED. 100 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\r\n"
+    ));
+
+    let plain = pipe(d, &[], log.as_bytes());
+    assert!(plain["rendered"].as_str().unwrap().contains(reason));
+    let compared = pipe(d, &["--compare", FILTER], log.as_bytes());
+    assert_eq!(compared["comparison"]["decision"], "diagnostic");
+    assert_eq!(compared["rendered"], plain["rendered"]);
+    let explicit = pipe(d, &["--mod", FILTER], log.as_bytes());
+    let text = explicit["rendered"].as_str().unwrap();
+    assert!(text.contains("fallback=diagnostic") && text.contains(reason));
+    assert_eq!(explicit["id"], plain["id"]);
+    let original = command(d)
+        .args([
+            "sieve",
+            "peek",
+            compared["id"].as_str().unwrap(),
+            "--grep",
+            "cart limit",
+        ])
+        .output()
+        .unwrap();
+    assert!(original.status.success());
+    assert!(String::from_utf8(original.stdout).unwrap().contains(reason));
 }
 
 #[test]

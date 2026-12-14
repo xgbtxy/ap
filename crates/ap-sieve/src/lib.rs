@@ -1931,8 +1931,14 @@ fn rust_panic_reason<'a>(header: &str, next: &'a str) -> Option<&'a str> {
         "DEBUG ",
         "TRACE ",
     ];
-    (location.is_match(header) && !boundaries.iter().any(|prefix| next.starts_with(prefix)))
-        .then_some(next)
+    if !location.is_match(header) || boundaries.iter().any(|prefix| next.starts_with(prefix)) {
+        return None;
+    }
+    let (pass, fail, skip, summary, _, dotnet) = test_patterns();
+    (![pass, fail, skip, summary, dotnet]
+        .iter()
+        .any(|re| re.is_match(next)))
+    .then_some(next)
 }
 
 #[derive(Default)]
@@ -2016,10 +2022,9 @@ fn pytest_footer(line: &str) -> Option<PytestCounts> {
     Some(counts)
 }
 
-fn try_summarize_test_output(clean: &str) -> Option<String> {
+fn test_patterns() -> &'static (Regex, Regex, Regex, Regex, Regex, Regex) {
     static TEST_RES: OnceLock<(Regex, Regex, Regex, Regex, Regex, Regex)> = OnceLock::new();
-    let (pass_re, fail_re, skip_re, summary_re, assert_re, dotnet_summary_re) =
-        TEST_RES.get_or_init(|| {
+    TEST_RES.get_or_init(|| {
         (
             Regex::new(
                 r"(?:^test\s+\S+\s+\.\.\.\s+ok\b|^---\s+PASS:\s+\S+|\bPASSED\b|^PASS\s+\S|^✔\s+|\bok\s+\d+\s+-)",
@@ -2040,8 +2045,11 @@ fn try_summarize_test_output(clean: &str) -> Option<String> {
             .unwrap(),
             Regex::new(r"(?i)^(?:Failed|Passed|Skipped)!?\s*-\s*Failed:\s*(\d+)\s*,\s*Passed:\s*(\d+)\s*,\s*Skipped:\s*(\d+)\s*,\s*Total:\s*(\d+)(?:\s*,|\s+-|\s*$)").unwrap(),
         )
-    });
+    })
+}
 
+fn try_summarize_test_output(clean: &str) -> Option<String> {
+    let (pass_re, fail_re, skip_re, summary_re, assert_re, dotnet_summary_re) = test_patterns();
     let lines: Vec<&str> = clean.lines().collect();
     let mut passed = 0usize;
     let mut failed_names: Vec<String> = Vec::new();
@@ -2061,10 +2069,7 @@ fn try_summarize_test_output(clean: &str) -> Option<String> {
         let mut text = format!("L{}: {}", idx + 1, trunc_chars(line, 150));
         let next = lines.get(idx + 1).map_or("", |s| s.trim());
         if let Some(reason) = rust_panic_reason(line, next) {
-            let runner_line = [pass_re, fail_re, skip_re, summary_re, dotnet_summary_re]
-                .iter()
-                .any(|re| re.is_match(reason));
-            if !runner_line && shown.insert(idx + 1) {
+            if shown.insert(idx + 1) {
                 text.push_str(&format!(
                     "\n      L{}: {}",
                     idx + 2,
@@ -3832,9 +3837,23 @@ fn kept_diagnostics(input: &str, candidate: &str) -> bool {
         r"(?i)(?:\bFAILED\b|\bERROR\b|AssertionError|panicked at|^\s*(?:expected|actual|left|right):)"
     ).unwrap());
     let lines: HashSet<&str> = candidate.lines().map(str::trim).collect();
-    input
-        .lines()
-        .all(|line| !markers.is_match(line) || lines.contains(line.trim()))
+    // Match each panic and its message together. A repeated message elsewhere
+    // cannot stand in for a missing reason. Both scans only move forward.
+    let mut adjacent = candidate.lines().zip(candidate.lines().skip(1));
+    let mut previous = "";
+    for line in input.lines() {
+        let trimmed = line.trim();
+        if markers.is_match(line) && !lines.contains(trimmed) {
+            return false;
+        }
+        if let Some(reason) = rust_panic_reason(previous, trimmed) {
+            if !adjacent.any(|(a, b)| a.trim() == previous && b.trim() == reason) {
+                return false;
+            }
+        }
+        previous = trimmed;
+    }
+    true
 }
 
 pub fn compress_with_filter(
@@ -5237,6 +5256,25 @@ mod tests {
             assert_eq!(digest.matches(marker).count(), 1, "{digest}");
         }
         assert!(!digest.contains("unrelated output"));
+    }
+
+    #[test]
+    fn check_panic_messages_at_their_own_locations() {
+        let a = "thread 'a' panicked at src/lib.rs:7:1:";
+        let b = "thread 'b' (134) panicked at src/lib.rs:11:2:";
+        let msg = "Checking 限额: 149 > 100";
+        let raw = format!("{a}\r\n  {msg}\r\n{b}\r\n{msg}\r\n");
+        assert!(kept_diagnostics(&raw, &format!("{a}\n{msg}\n{b}\n{msg}")));
+        // An equal string under a different panic must not satisfy the first.
+        assert!(!kept_diagnostics(&raw, &format!("{a}\n{b}\n{msg}")));
+        assert!(!kept_diagnostics(&raw, &format!("{a}\n{msg}\n{b}")));
+        assert!(!kept_diagnostics(
+            &format!("{a}\nx\n{b}\ny"),
+            &format!("{a}\ny\n{b}\nx")
+        ));
+        for boundary in ["test other ... ok", "note: details", "INFO ready", ""] {
+            assert!(kept_diagnostics(&format!("{a}\n{boundary}\nnoise"), a));
+        }
     }
 
     #[test]
