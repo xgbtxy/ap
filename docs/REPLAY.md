@@ -73,6 +73,31 @@ For a completed pytest run, the default test digest uses the runner's totals. Co
 
 The demo leaves personal statistics and harness configuration untouched. Real commands write local records and archives. The underlying process still has its ordinary side effects, including file writes and network access. Run only commands you intend to execute.
 
+## What gets lost at the end of the log
+
+Run `cargo run --locked --bin ap -- demo` from main. The last 655 bytes contain the Python test name and `503 == 200`. They miss the Rust test name, source location and reason. The built-in rule returns both failures in 655 bytes including the archive hint. The demo cleans up its temporary archives.
+
+Check `demo --json` against the raw bytes from `demo --sample`. The cap `truncation.budget_bytes` comes from `filtered.bytes`. Count complete matches of the four strings in `signals`. The first and last 655 bytes score 0 and 2 respectively (`head` and `tail`). Taking the first 327 and last 328 scores 2 (`head_tail`). Matches cannot span the gap. The rule scores 4 (`filtered.retained`). Both summaries must also keep `backoff 8200ms exceeded cap 5000ms`, checked separately as `panic_reason_retained`. These scores measure retention on this sample only.
+
+## Check the fix before comparing speed
+
+Some panic messages resemble build progress. With `Checking cart limit: got 149, cap 100`, the v3.0.0 rule can keep the panic location and lose the reason. Main checks that each recognized Rust panic location and the message immediately below it stay together. Otherwise it falls back to the standard digest. This covers one adjacent line in familiar formats. Long messages may still be clipped. Read the original with `ap sieve peek ID --lines A:B`.
+
+To check two trusted ap builds, use Python 3.9+ and Rust from the repository root. On Windows, adjust the path to your earlier executable.
+
+```powershell
+cargo build --locked --bin ap
+python bench/check_repair.py .\old\ap.exe .\target\debug\ap.exe
+```
+
+On Linux or macOS use `python3 bench/check_repair.py ./old/ap ./target/debug/ap`. Adjust paths if you use `CARGO_TARGET_DIR`. The script compiles a Rust test in a temporary directory and feeds identical stdout to both builds. A different message beginning with `Compiling template` tests `--compare`, `--mod`, the message and exit code 101 on a fresh run, and archive retrieval. A separate control checks that the shorter summary still wins. An unexpected command failure on either side aborts the run. On completion, exit 0 requires all five checks on the right to pass. The script tests program behavior without a model.
+
+To assess **code written by an agent**, use two clean copies of [c83aa5f](https://github.com/xgbtxy/ap/tree/c83aa5f0abe326e1e0f02880f9b0beedb024142f) with the same model and task. Give only one side access to ap tools. Try this prompt.
+
+> The built-in Cargo rule sometimes keeps only the Rust panic location. Preserve the actual message without disabling normal filtering. Add regression coverage and keep the CLI unchanged.
+
+From an independent checkout of main, pass the two reviewed builds to the checker. Run the full tests, review scope and assess maintenance cost. Compare time, calls and reruns only after comparable acceptance results. Repeat in reverse order and record failures too. Comparing two binaries alone cannot establish the effect of ap on model output quality.
+
 ## Compare two digests on a single run
 
 ```sh

@@ -73,6 +73,31 @@ pytest 完整运行后，默认测试摘要采用测试框架的最终统计。�
 
 演示不更新个人统计，也不配置任何宿主。真正的命令会写入本地统计与归档。命令自身仍拥有原有的写文件、访问网络等副作用，请只运行你原本就要执行的命令。
 
+## 只看日志末尾会漏掉什么
+
+在主干源码目录运行 `cargo run --locked --bin ap -- demo --zh`。内置样本有两处失败。若只读最后 655 字节，能找到 Python 用例名和 `503 == 200`，却看不到 Rust 用例名、源码位置和超时原因。内置规则返回的 655 字节包含这两处错误，已计入归档提示。演示本身会清理临时归档。
+
+用 `demo --json` 复算。`truncation.budget_bytes` 取自 `filtered.bytes`。对 `demo --sample` 的原始字节，`head` 取前 655 字节，`tail` 取后 655 字节，`head_tail` 分别取前 327 和后 328 字节，不跨缺口匹配。按 `signals` 里的四段完整文字计数，三种截取分别命中 0、2、2 项，`filtered.retained` 为 4。两份摘要还单独检查 `panic_reason_retained`，必须保留 `backoff 8200ms exceeded cap 5000ms`。这些数只衡量本样本里的信息保留情况。
+
+## 先验收修复再比速度
+
+有些失败原因长得像编译进度。v3.0.0 遇到 `Checking cart limit: got 149, cap 100` 时，内置规则可能保留 panic 的源码行却删掉原因。主干在选用规则前，会检查每个识别到的 Rust panic 位置及紧随其后的原因是否仍在一起。缺失时退回默认摘要。保护范围限于常见格式的紧邻一行，长文本仍可能被截断。用 `ap sieve peek ID --lines A:B` 确认原文。
+
+用 Python 3.9+ 和 Rust 在本仓库根目录验收两份可信的 ap 程序。只需编译一次新程序。在 Windows 上把第一条路径换成手头的旧程序。
+
+```powershell
+cargo build --locked --bin ap
+python bench/check_repair.py .\old\ap.exe .\target\debug\ap.exe
+```
+
+在 Linux 或 macOS 上用 `python3 bench/check_repair.py ./old/ap ./target/debug/ap`。设置了 `CARGO_TARGET_DIR` 时请调整路径。脚本在临时目录编译一个 Rust 测试程序。它把同一份标准输出交给两边，换用 `Compiling template` 开头的报错，测试 `--compare`、`--mod`、重新执行时的原因和退出码 101、原文回读，以及正常样本能否继续选用更短的摘要。任一边命令执行异常会中止。正常完成后，右边五项全过才返回 0。脚本只测程序行为，不调用模型。
+
+要测 **Agent 修出来的代码**，给同一模型两份 [c83aa5f](https://github.com/xgbtxy/ap/tree/c83aa5f0abe326e1e0f02880f9b0beedb024142f) 的干净副本和相同任务，只有一边可用 ap 工具。可以这样描述任务。
+
+> Rust 测试失败时，内置 Cargo 规则有时只留下 panic 的文件位置。请保留实际原因，别关闭正常过滤。加回归测试，不改命令接口。
+
+从独立的主干目录运行上面的脚本，分别传入两份已审查的构建。再检查完整测试、改动范围和维护成本。两边验收相当时再比较用时、调用和重跑次数。换顺序重做，记录每次失败。两版二进制的结果本身无法说明使用 ap 后模型写代码的质量变化。
+
 ## 同一次命令，比较两种摘要
 
 ```sh
