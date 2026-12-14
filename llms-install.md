@@ -2,7 +2,7 @@
 
 ap is a local CLI and MCP server for coding agents. It can read documents, trace callers and retrieve the original lines behind a test failure. The registry name is `io.github.xgbtxy/ap`. See the [English](docs/PLAYBOOK.md) or [Chinese](docs/PLAYBOOK.zh-CN.md) guide for terminal use and optional setup.
 
-For client-specific commands and a first task, see [Codex](docs/PLAYBOOK.md#codex), [Antigravity](docs/PLAYBOOK.md#antigravity) or [Pi + DeepSeek](docs/PLAYBOOK.md#pi--deepseek). Use one connection method. Confirm an existing server named `ap` before changing its configuration.
+For client-specific commands and a first task, see [Codex](docs/PLAYBOOK.md#codex), [Antigravity](docs/PLAYBOOK.md#antigravity), [Pi + DeepSeek](docs/PLAYBOOK.md#pi--deepseek) or [DeepSeek Harness](docs/PLAYBOOK.md#deepseek-harness). Use one connection method. Check for an existing server named `ap` before changing its configuration.
 
 ## 1. Choose the executable or the container
 
@@ -64,4 +64,4 @@ Replace `PROJECT_PATH` with the absolute path to the project you want to share. 
 
 ## 4. Confirm the connection
 
-Restart the client. Look for `ap_read` and ask the agent to read a known file in the project. Check that the contents match. Tool counts vary by profile. Removing the entry you added disconnects the server.
+Restart the client and [verify a real read](docs/PLAYBOOK.md#check-the-connection). Check the tool name and returned text. A build from this branch lists configured clients in `ap doctor`. The v3.0.0 binary can miss a manually added server named `ap`. Always verify in the client before adding another entry. Removing the entry you added disconnects the server.

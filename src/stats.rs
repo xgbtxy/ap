@@ -603,6 +603,7 @@ const HARNESSES: &[&str] = &[
     "codex",
     "pi",
     "antigravity",
+    "dsh",
     "claude-code",
     "opencode",
     "terminal",

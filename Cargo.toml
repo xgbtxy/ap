@@ -86,6 +86,7 @@ tree-sitter-javascript.workspace = true
 tree-sitter-typescript.workspace = true
 zip.workspace = true
 tempfile = "3.14"
+toml = { version = "0.8.23", default-features = false, features = ["parse"] }
 
 [profile.release]
 opt-level = 3
