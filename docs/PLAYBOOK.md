@@ -20,7 +20,7 @@ A failing test still produces a nonzero exit code. Look for a test name, the err
 
 ## Connect one MCP client
 
-[Codex](#codex) · [Antigravity](#antigravity) · [Pi + DeepSeek](#pi--deepseek)
+[Codex](#codex) · [Antigravity](#antigravity) · [Pi + DeepSeek](#pi--deepseek) · [DeepSeek Harness](#deepseek-harness)
 
 Run only the block for your client. It writes user settings. Check for an existing server named `ap` before adding one to avoid overwriting it. If the client cannot find `ap`, replace the `ap` after `--` with the quoted full path to the executable. Start a new session in your project and adapt the filenames.
 
@@ -70,6 +70,32 @@ Run `ap demo --sample | ap sieve pipe --json` on the same computer. Replace `ID`
 Look for `backoff 8200ms exceeded cap 5000ms`. Verify it yourself with `ap sieve peek ID --lines 48:51`. Remove the server with `pi mcp remove ap`.
 
 **What we checked.** We added, listed and removed the server in disposable Windows profiles using Codex CLI 0.177.3, Antigravity CLI 1.5.28 and Pi 1.9.0. We replayed the tool calls above directly over stdio with each saved configuration. Pi also connected and listed 11 tools. No model or IDE session was involved. The [historical task comparisons](BENCHMARKS.md) include separate Pi runs with `deepseek-flash`.
+
+### Check the connection
+
+1. **Configuration.** On a build from this branch, run `ap doctor`. Look for your client on the `MCP configured` line, for example `codex=core`, `antigravity=core` or `pi=core`. v3.0.0 can miss a server named `ap`. Check the client before adding it again.
+2. **Connection.** Check the client's own server status. If it only shows `enabled`, open a fresh session and check for `ap_read`. Running `ap mcp --profile core --list-tools --json` in a terminal only checks the binary.
+3. **One real call.** Create a new `ap-check.txt` in a scratch project with a random code only you know. Ask the agent to **call ap_read on ap-check.txt and return only the code**. Verify the tool name in the call history and compare the answer with the file. Remove your sample afterwards. A correct guess or a shell read alone cannot verify the integration.
+
+`ap doctor --json` inspects default user files for direct `ap mcp` commands. Each client counts once in `wired_mcp_count`. Check `adapter_layers.wired_harnesses[].mcp_entries` for duplicates and `adapter_layers.mcp_config_issues` for disabled or unreadable configurations. Project settings, custom configuration directories and wrappers need a client-side check. A missing Pi accelerator is fine for MCP.
+
+### DeepSeek Harness
+
+For a [DSH MCP client](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/mcp/mcp-client/README.md) already available in your profile, add one entry to its `cordis.yml` plugin list. If you use [MCP Manager](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/mcp/mcp-manager/README.md), enter just the server settings there under `ap` and skip the extra plugin entry. Use the executable's full path if `ap` is outside the client's PATH.
+
+```yaml
+- id: mcp-ap
+  name: '@deepseek-ai/dsh-mcp-client'
+  config:
+    serverName: ap
+    transport: stdio
+    command: ap
+    args: ['mcp', '--profile', 'core']
+```
+
+`ap doctor` does not inspect DSH profiles. Open the scratch project and repeat the [one-file check](#check-the-connection) with `mcp__ap__ap_read` and the file's full path. If tools load on demand, ask DSH to load the ap tools first. Remove only the entry you added to disconnect.
+
+On Windows we mounted `@deepseek-ai/dsh-mcp-client@0.3.0-rc.1` in an isolated Cordis runtime with ap v3.0.0 and the source build. Both registered 11 tools in `core`, returned Chinese text and a random code from a file, then unregistered all 11. This checks the plugin directly. It does not exercise the desktop UI or a model. For a test failure, `core` also offers `ap_sieve` directly. `deferred` starts with two tools and can require a discovery call first.
 
 ### Use MCP over stdio
 

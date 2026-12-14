@@ -279,7 +279,7 @@ fn show_profile_value(home: &Path) -> Value {
     let wired = crate::install::inspect_wired_harness_profiles(home);
     json!({
         "core_version": env!("CARGO_PKG_VERSION"),
-        "mcp_tools": 37,
+        "mcp_tools": crate::install::active_mcp_tool_count(),
         "idle_skill_tokens": 390,
         "profile_path": p_path.to_string_lossy().replace('\\', "/"),
         "profile_configured": loaded.is_some(),

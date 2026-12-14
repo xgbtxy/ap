@@ -167,8 +167,10 @@ ap sieve run --mod cargo-pytest-sieve -- cargo test
 
 | 变量 | 可用的显式标签 |
 |---|---|
-| AP_HARNESS | codex、pi、antigravity、claude-code、opencode、terminal |
+| AP_HARNESS | codex、pi、antigravity、dsh、claude-code、opencode、terminal |
 | AP_MODEL_FAMILY | gpt、gemini、claude、deepseek、local |
+
+Pi 使用 `AP_HARNESS=pi`，[DeepSeek Harness](PLAYBOOK.zh-CN.md#deepseek-harness) 使用 `AP_HARNESS=dsh`。实际使用 DeepSeek 模型时再设 `AP_MODEL_FAMILY=deepseek`。`dsh` 标签需要本分支源码构建，v3.0.0 会将其归为 `unattributed`。通过 MCP 读文件或回看归档即使成功，也可能没有新增统计行。请在[客户端核对工具调用](PLAYBOOK.zh-CN.md#怎么确认接上了)。
 
 请在对应启动器的子进程中设置。未知或缺省值归入 unattributed。标签由调用方提供，不证明宿主已接入，更不证明某个模型表现更好。记录只覆盖实际写入统计的 exec 和 sieve 事件。旧的零字节 sieve 占位记录不纳入。nonzero 表示被记录为不成功的调用，可包含真实测试失败。mod_applied 只统计明确输出了变换结果的调用。输出字节记录正文及其归档提示，不含 JSON 封装。回滚时去掉 --mod、--compare、--keep 和标签即可，已有安装在未指定时不会启用。
 

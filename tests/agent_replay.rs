@@ -70,6 +70,184 @@ fn demo_replays_both_paths_and_leaves_no_project_or_usage_files() {
 }
 
 #[test]
+fn doctor_matches_manual_stdio_commands_and_profile_without_counting_aliases_twice() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let write = |path: &str, body: &str| {
+        let path = home.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    };
+    write(
+        ".codex/config.toml",
+        r#"
+[mcp_servers."ap"]
+command = 'C:\Program Files\Tools\ap.exe'
+args = [
+  "mcp", # direct stdio
+  "--profile", "core",
+]
+[mcp_servers.ap.env]
+LOCAL_NOTE = "omit-this-test-value"
+"#,
+    );
+    write(
+        ".gemini/config/mcp_config.json",
+        r#"{"mcpServers":{
+        "ap":{"command":"ap","args":["mcp","--profile=slim"]},
+        "another":{"command":"ap","args":["mcp","--profile=slim"]}
+    }}"#,
+    );
+    write(
+        ".pi/agent/mcp.json",
+        r#"{"mcpServers":{
+        "my-server":{"command":"/opt/ap","args":["mcp","--profile","deferred"],"exposure":"codemode"}
+    }}"#,
+    );
+    let run = |args: &[&str]| {
+        command(home)
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("PATH", home.join(".local/bin"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let report = json(run(&["doctor", "--json"]));
+    assert_eq!(report["wired_mcp_count"], 3);
+    assert_eq!(report["pi_runtime"]["mcp_codemode_wired"], true);
+    let layers = &report["adapter_layers"];
+    assert_eq!(layers["mcp_config_scope"], "default-user-files");
+    assert_eq!(layers["mcp_connection"], "not-checked");
+    let profile = json(run(&["profile", "show", "--json"]));
+    assert_eq!(layers["wired_harnesses"], profile["wired_harnesses"]);
+    assert_eq!(layers["mcp_tools"], profile["mcp_tools"]);
+    let wired = layers["wired_harnesses"].as_array().unwrap();
+    assert_eq!(wired.len(), 3);
+    assert!(wired
+        .iter()
+        .any(|row| row["harness"] == "antigravity" && row["mcp_entries"] == 2));
+    for (client, mode) in [
+        ("codex", "core"),
+        ("antigravity", "scoped"),
+        ("pi", "deferred"),
+    ] {
+        assert!(wired
+            .iter()
+            .any(|r| r["harness"] == client && r["mcp_profile"] == mode));
+    }
+    let output = run(&["doctor"]);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        output.status.success()
+            && text.contains("codex=core")
+            && text.contains("antigravity=scoped (2 entries)")
+            && text.contains("pi=deferred")
+    );
+    for s in [report.to_string(), profile.to_string(), text] {
+        assert!(!s.contains("omit-this-test-value") && !s.contains("my-server"));
+    }
+}
+
+#[test]
+fn doctor_ignores_comments_disabled_or_unrelated_servers_and_hook_only_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    for dir in [".codex", ".pi/agent", ".gemini/config"] {
+        std::fs::create_dir_all(home.join(dir)).unwrap();
+    }
+    std::fs::write(
+        home.join(".codex/config.toml"),
+        r#"
+# [mcp_servers.agent-primitives]
+note = '''
+[mcp_servers.ap]
+command = "ap"
+args = ["mcp"]
+'''
+[mcp_servers.off]
+enabled = false
+command = "ap"
+args = ["mcp"]
+"#,
+    )
+    .unwrap();
+    std::fs::write(home.join(".codex/hooks.json"), r#"{"hook":"ap exec"}"#).unwrap();
+    std::fs::write(
+        home.join(".gemini/config/mcp_config.json"),
+        r#"{"mcpServers":{
+        "ap":{"command":"ap","args":["mcp"],"disabled":true},
+        "agent-primitives":{"command":"other-ap","args":["mcp"]},
+        "remote":{"url":"https://example.invalid/ap/mcp"}
+    }}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        home.join(".pi/agent/mcp.json"),
+        r#"{"mcpServers":{
+        "agent-primitives":{"command":"ap","args":["demo"],"exposure":"codemode"},
+        "list":{"command":"ap","args":["mcp","--list-tools"]},
+        "invalid":{"command":"ap","args":["mcp",1]}
+    }}"#,
+    )
+    .unwrap();
+    let report = json(
+        command(home)
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("PATH", home.join(".local/bin"))
+            .args(["doctor", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(report["wired_mcp_count"], 0);
+    assert_eq!(report["pi_runtime"]["mcp_codemode_wired"], false);
+    let rows = report["adapter_layers"]["wired_harnesses"]
+        .as_array()
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["mcp_profile"], "hook-only");
+    assert_eq!(rows[0]["mcp_entries"], 0);
+    let issues = report["adapter_layers"]["mcp_config_issues"]
+        .as_array()
+        .unwrap();
+    assert_eq!(issues.len(), 2);
+    assert!(issues.iter().all(|issue| issue["reason"] == "disabled"));
+}
+
+#[test]
+fn doctor_reports_parse_errors_and_optional_pi_features_separately() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    for folder in [".codex", ".pi/agent", ".cursor"] {
+        std::fs::create_dir_all(home.join(folder)).unwrap();
+    }
+    std::fs::write(
+        home.join(".codex/config.toml"),
+        "[mcp_servers.ap]\ncommand='ap'\nargs=['mcp']\nbad = 'test-marker",
+    )
+    .unwrap();
+    std::fs::write(home.join(".cursor/mcp.json"), "{invalid-test-marker").unwrap();
+    std::fs::write(
+        home.join(".pi/agent/mcp.json"),
+        r#"{"mcpServers":{"ap":{"command":"ap","args":["mcp","--profile","core"]}}}"#,
+    )
+    .unwrap();
+    let result = command(home)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("PATH", home.join(".local/bin"))
+        .arg("doctor")
+        .output()
+        .unwrap();
+    let text = String::from_utf8(result.stdout).unwrap();
+    assert!(result.status.success() && text.contains("pi=core"));
+    assert!(text.contains("[OK] Pi Runtime") && text.contains("mcp_configured=true"));
+    assert!(text.contains("codex (invalid-toml)") && text.contains("cursor (invalid-json)"));
+    assert!(!text.contains("test-marker") && !text.contains("--with-hooks"));
+}
+
+#[test]
 fn doctor_distinguishes_a_missing_install_from_a_replay_capable_one() {
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path();
@@ -556,6 +734,31 @@ fn pytest_parametrized_failures_count_once_and_unrelated_prose_stays_generic() {
         format!("{padding}The last deployment FAILED [100%]\n").as_bytes(),
     );
     assert_ne!(r["mode"], "test");
+}
+
+#[test]
+fn observed_groups_only_explicit_dsh_activity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let mut proc = command(home)
+        .args(["sieve", "pipe", "--json"])
+        .env("AP_HARNESS", "dsh")
+        .env("AP_MODEL_FAMILY", "deepseek")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    proc.stdin.take().unwrap().write_all(LOG).unwrap();
+    json(proc.wait_with_output().unwrap());
+    let report = json(
+        command(home)
+            .args(["gain", "--observed", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(report["rows"][0]["harness"], "dsh");
+    assert_eq!(report["rows"][0]["model_family"], "deepseek");
+    assert_eq!(report["rows"][0]["calls"], 1);
 }
 
 #[test]

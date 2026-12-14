@@ -993,39 +993,6 @@ fn remove_toml_mcp_server(cfg_path: &Path) -> bool {
     true
 }
 
-fn extract_mcp_profile_from_toml(cfg_path: &Path) -> Option<&'static str> {
-    let raw = fs::read_to_string(cfg_path).ok()?;
-    let lines: Vec<&str> = raw.lines().collect();
-    let mut in_sec = false;
-    for ln in lines {
-        if is_ap_toml_mcp_header(ln) {
-            in_sec = true;
-            continue;
-        }
-        if in_sec {
-            if is_toml_table_header(ln) {
-                break;
-            }
-            let body = strip_toml_comment(ln).trim();
-            if body.starts_with("args") && body.contains("--profile") {
-                if body.contains("\"core\"") || body.contains("'core'") {
-                    return Some("core");
-                }
-                if body.contains("\"scoped\"") || body.contains("'scoped'") {
-                    return Some("scoped");
-                }
-                if body.contains("\"audit\"") || body.contains("'audit'") {
-                    return Some("audit");
-                }
-                if body.contains("\"deferred\"") || body.contains("'deferred'") {
-                    return Some("deferred");
-                }
-            }
-        }
-    }
-    in_sec.then_some("full")
-}
-
 fn merge_claude_mcp_json(cfg_path: &Path, ap_bin_posix: &str, mcp_profile: &str) -> String {
     let mut data: Value = match read_json_object_config(cfg_path) {
         Ok(v) => v,
@@ -1131,7 +1098,7 @@ fn remove_mcp_servers_json(cfg_path: &Path) {
     }
 }
 
-fn active_mcp_tool_count() -> usize {
+pub(crate) fn active_mcp_tool_count() -> usize {
     crate::mcp::mcp_tools_schema()
         .as_array()
         .map(|a| a.len())
@@ -2531,7 +2498,7 @@ pub fn cmd_uninstall(here: bool, dir_opt: Option<&str>, home_opt: Option<&str>) 
     0
 }
 
-fn inspect_pi_runtime(home: &Path) -> Value {
+fn inspect_pi_runtime(home: &Path, mcp_server: Option<McpConfig>) -> Value {
     let pi_agent = home.join(".pi").join("agent");
     if !pi_agent.is_dir() {
         return json!({
@@ -2607,17 +2574,7 @@ fn inspect_pi_runtime(home: &Path) -> Value {
         })
         .unwrap_or(false);
 
-    let mcp_path = pi_agent.join("mcp.json");
-    let mcp_json = fs::read_to_string(&mcp_path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-    let mcp_server = mcp_json
-        .as_ref()
-        .and_then(|v| v.pointer("/mcpServers/agent-primitives"));
-    let mcp_codemode_wired = mcp_server
-        .and_then(|v| v.get("exposure"))
-        .and_then(Value::as_str)
-        == Some("codemode");
+    let mcp_codemode_wired = mcp_server.is_some_and(|server| server.codemode);
 
     let settings_json = fs::read_to_string(pi_agent.join("settings.json"))
         .ok()
@@ -2759,7 +2716,7 @@ fn inspect_pi_runtime(home: &Path) -> Value {
         .and_then(Value::as_u64);
 
     let mut hints: Vec<String> = Vec::new();
-    if !accelerator_present || !accelerator_up_to_date {
+    if accelerator_present && !accelerator_up_to_date {
         hints.push(
             "Run `ap init -a pi --with-hooks --no-rules` to install/upgrade zz-ap-accelerator.ts (context_edit batch masking, agent_before_settle gate, deepseek/flash-auto router & DSML recovery)."
                 .to_string(),
@@ -2767,7 +2724,7 @@ fn inspect_pi_runtime(home: &Path) -> Value {
     }
     if mcp_server.is_some() && !mcp_codemode_wired {
         hints.push(
-            "Set `\"exposure\": \"codemode\"` for agent-primitives in ~/.pi/agent/mcp.json to keep provider tool schemas deferred and preserve KV-cache hits."
+            "Optional: set `\"exposure\": \"codemode\"` for the ap server in ~/.pi/agent/mcp.json to keep provider tool schemas deferred and preserve KV-cache hits."
                 .to_string(),
         );
     }
@@ -2854,6 +2811,7 @@ fn inspect_pi_runtime(home: &Path) -> Value {
         "detected": true,
         "accelerator_present": accelerator_present,
         "accelerator_up_to_date": accelerator_up_to_date,
+        "mcp_configured": mcp_server.is_some(),
         "mcp_codemode_wired": mcp_codemode_wired,
         "codemode_enabled": codemode_enabled,
         "default_model": default_model,
@@ -2874,20 +2832,152 @@ fn inspect_pi_runtime(home: &Path) -> Value {
     })
 }
 
-fn extract_mcp_profile_from_entry(entry: &Value, arr_ptr: &str) -> &'static str {
-    let Some(arr) = entry.pointer(arr_ptr).and_then(Value::as_array) else {
-        return "full";
+// Read-only discovery is deliberately broader than install/uninstall ownership.
+// Server keys are user-defined. Only recognize direct invocations of the ap CLI.
+#[derive(Clone, Copy)]
+struct McpConfig {
+    profile: &'static str,
+    codemode: bool,
+    entries: usize,
+}
+
+fn ap_stdio_entry(entry: &Value, opencode: bool) -> Option<McpConfig> {
+    use clap::Parser;
+    let (command, args) = if opencode {
+        if entry.get("type")?.as_str()? != "local" {
+            return None;
+        }
+        let (program, args) = entry.get("command")?.as_array()?.split_first()?;
+        (program.as_str()?, args)
+    } else {
+        if entry.get("type").is_some_and(|t| t != "stdio") || entry.get("url").is_some() {
+            return None;
+        }
+        (
+            entry.get("command")?.as_str()?,
+            entry.get("args")?.as_array()?.as_slice(),
+        )
     };
-    for pair in arr.windows(2) {
-        if pair[0].as_str() == Some("--profile") {
-            match pair[1].as_str() {
-                Some("core") => return "core",
-                Some("deferred") => return "deferred",
-                _ => return "full",
+    let name = command.rsplit(['/', '\\']).next()?;
+    if !matches!(
+        name.to_ascii_lowercase().as_str(),
+        "ap" | "ap.exe" | "agent-primitives" | "agent-primitives.exe"
+    ) || args.first()?.as_str()? != "mcp"
+    {
+        return None;
+    }
+    // Reuse CLI validation (including --profile=..., aliases and --list-tools).
+    // Never execute the command or echo arguments, paths or parse errors.
+    let args = args.iter().map(Value::as_str).collect::<Option<Vec<_>>>()?;
+    let cli = crate::TopCli::try_parse_from(std::iter::once("ap").chain(args)).ok()?;
+    let crate::TopCmd::Mcp {
+        profile,
+        tools,
+        list_tools: false,
+        ..
+    } = cli.cmd
+    else {
+        return None;
+    };
+    // Only the server's declared overrides apply, never the doctor's environment.
+    let setting = |key: &str| {
+        entry
+            .get("env")
+            .and_then(|env| env.get(key))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+    };
+    let mut mode = profile.trim();
+    if mode.is_empty() {
+        mode = setting("AP_MCP_PROFILE");
+    }
+    let profile = if !tools.trim().is_empty() || !setting("AP_MCP_TOOLS").is_empty() {
+        "custom"
+    } else if mode.is_empty() {
+        "full"
+    } else {
+        crate::mcp::McpProfile::resolve(mode).as_str()
+    };
+    Some(McpConfig {
+        profile,
+        codemode: entry.get("exposure").and_then(Value::as_str) == Some("codemode"),
+        entries: 1,
+    })
+}
+
+fn mcp_config(hid: &str, path: &Path) -> Result<Option<McpConfig>, &'static str> {
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("unreadable"),
+    };
+    let text = raw.trim_start_matches('\u{feff}');
+    let (root, key): (Value, _) = match hid {
+        "codex" | "grok" => (
+            toml::from_str(text).map_err(|_| "invalid-toml")?,
+            "mcp_servers",
+        ),
+        "opencode" => (
+            serde_json::from_str(text).map_err(|_| "invalid-json")?,
+            "mcp",
+        ),
+        _ => (
+            serde_json::from_str(text).map_err(|_| "invalid-json")?,
+            "mcpServers",
+        ),
+    };
+    let Some(servers) = root.get(key) else {
+        return Ok(None);
+    };
+    let mut config: Option<McpConfig> = None;
+    let mut disabled = false;
+    for entry in servers.as_object().ok_or("invalid-servers")?.values() {
+        let Some(found) = ap_stdio_entry(entry, hid == "opencode") else {
+            continue;
+        };
+        if entry.get("enabled").is_some_and(|v| v != true)
+            || entry.get("disabled").is_some_and(|v| v != false)
+        {
+            disabled = true;
+            continue;
+        }
+        if let Some(current) = &mut config {
+            if current.profile != found.profile {
+                current.profile = "multiple";
             }
+            current.codemode &= found.codemode;
+            current.entries += 1;
+        } else {
+            config = Some(found);
         }
     }
-    "full"
+    if disabled && config.is_none() {
+        return Err("disabled");
+    }
+    Ok(config)
+}
+
+#[derive(serde::Serialize)]
+struct WiredHarness {
+    harness: &'static str,
+    mcp_profile: &'static str,
+    mcp_entries: usize,
+    codemode_deferred: bool,
+    hooks: bool,
+}
+
+#[derive(serde::Serialize)]
+struct McpConfigIssue {
+    harness: &'static str,
+    reason: &'static str,
+}
+
+#[derive(Default)]
+struct Wiring {
+    rows: Vec<WiredHarness>,
+    issues: Vec<McpConfigIssue>,
+    pi: Option<McpConfig>,
 }
 
 fn has_ap_hook_file(path: &Path) -> bool {
@@ -2904,6 +2994,10 @@ fn has_ap_hook_file(path: &Path) -> bool {
 }
 
 pub fn inspect_wired_harness_profiles(home: &Path) -> Value {
+    json!(inspect_wiring(home).rows)
+}
+
+fn inspect_wiring(home: &Path) -> Wiring {
     let cd_rel = [
         "AppData/Roaming/Claude",
         "Library/Application Support/Claude",
@@ -2920,63 +3014,21 @@ pub fn inspect_wired_harness_profiles(home: &Path) -> Value {
         ".config/Claude"
     });
 
-    let mcp_specs: [(&str, PathBuf, &str, &str); 9] = [
-        (
-            "pi",
-            home.join(".pi").join("agent").join("mcp.json"),
-            "/mcpServers/agent-primitives",
-            "/args",
-        ),
-        (
-            "opencode",
-            home.join(".config").join("opencode").join("opencode.json"),
-            "/mcp/agent-primitives",
-            "/command",
-        ),
-        (
-            "claude",
-            home.join(".claude.json"),
-            "/mcpServers/agent-primitives",
-            "/args",
-        ),
-        (
-            "antigravity",
-            home.join(".gemini").join("config").join("mcp_config.json"),
-            "/mcpServers/agent-primitives",
-            "/args",
-        ),
-        (
-            "cursor",
-            home.join(".cursor").join("mcp.json"),
-            "/mcpServers/agent-primitives",
-            "/args",
-        ),
-        (
-            "gemini-cli",
-            home.join(".gemini").join("settings.json"),
-            "/mcpServers/agent-primitives",
-            "/args",
-        ),
-        (
-            "qwen",
-            home.join(".qwen").join("settings.json"),
-            "/mcpServers/agent-primitives",
-            "/args",
-        ),
-        (
-            "windsurf",
-            home.join(".codeium")
-                .join("windsurf")
-                .join("mcp_config.json"),
-            "/mcpServers/agent-primitives",
-            "/args",
-        ),
+    let mcp_specs = [
+        ("pi", home.join(".pi/agent/mcp.json")),
+        ("opencode", home.join(".config/opencode/opencode.json")),
+        ("claude", home.join(".claude.json")),
+        ("antigravity", home.join(".gemini/config/mcp_config.json")),
+        ("cursor", home.join(".cursor/mcp.json")),
+        ("gemini-cli", home.join(".gemini/settings.json")),
+        ("qwen", home.join(".qwen/settings.json")),
+        ("windsurf", home.join(".codeium/windsurf/mcp_config.json")),
         (
             "claude-desktop",
             home.join(cd_rel).join("claude_desktop_config.json"),
-            "/mcpServers/agent-primitives",
-            "/args",
         ),
+        ("codex", home.join(".codex/config.toml")),
+        ("grok", home.join(".grok/config.toml")),
     ];
 
     let hook_for = |hid: &str| -> bool {
@@ -2996,57 +3048,34 @@ pub fn inspect_wired_harness_profiles(home: &Path) -> Value {
         }
     };
 
-    let mut rows = Vec::new();
-    let mut seen: HashSet<&str> = HashSet::new();
-    for (hid, cfg_p, entry_ptr, arr_ptr) in mcp_specs {
-        let Ok(raw) = fs::read_to_string(&cfg_p) else {
-            continue;
+    let mut wiring = Wiring::default();
+    for (hid, path) in mcp_specs {
+        let hooks = hook_for(hid);
+        let mcp = match mcp_config(hid, &path) {
+            Ok(mcp) => mcp,
+            Err(reason) => {
+                wiring.issues.push(McpConfigIssue {
+                    harness: hid,
+                    reason,
+                });
+                None
+            }
         };
-        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
-            continue;
-        };
-        let Some(entry) = v.pointer(entry_ptr) else {
-            continue;
-        };
-        let mcp_profile = extract_mcp_profile_from_entry(entry, arr_ptr);
-        let codemode_deferred =
-            hid == "pi" && entry.get("exposure").and_then(Value::as_str) == Some("codemode");
-        seen.insert(hid);
-        rows.push(json!({
-            "harness": hid,
-            "mcp_profile": mcp_profile,
-            "codemode_deferred": codemode_deferred,
-            "hooks": hook_for(hid),
-        }));
-    }
-
-    for (hid, toml_p) in [
-        ("codex", home.join(".codex").join("config.toml")),
-        ("grok", home.join(".grok").join("config.toml")),
-    ] {
-        if let Some(mcp_profile) = extract_mcp_profile_from_toml(&toml_p) {
-            seen.insert(hid);
-            rows.push(json!({
-                "harness": hid,
-                "mcp_profile": mcp_profile,
-                "codemode_deferred": false,
-                "hooks": hook_for(hid),
-            }));
+        if hid == "pi" {
+            wiring.pi = mcp;
         }
-    }
-
-    for hid in ["claude", "codex", "antigravity"] {
-        if !seen.contains(hid) && hook_for(hid) {
-            rows.push(json!({
-                "harness": hid,
-                "mcp_profile": "hook-only",
-                "codemode_deferred": false,
-                "hooks": true,
-            }));
+        if mcp.is_none() && !hooks {
+            continue;
         }
+        wiring.rows.push(WiredHarness {
+            harness: hid,
+            mcp_profile: mcp.map_or("hook-only", |m| m.profile),
+            mcp_entries: mcp.map_or(0, |m| m.entries),
+            codemode_deferred: hid == "pi" && mcp.is_some_and(|m| m.codemode),
+            hooks,
+        });
     }
-
-    Value::Array(rows)
+    wiring
 }
 
 struct DoctorBenchTempDir {
@@ -3414,28 +3443,9 @@ pub fn cmd_doctor_ex(as_json: bool, bench: bool) -> i32 {
         (a, b) => a.or(b).map(str::to_owned),
     };
 
-    let mcp_candidates = [
-        home.join(".pi").join("agent").join("mcp.json"),
-        home.join(".config").join("opencode").join("opencode.json"),
-        home.join(".codex").join("config.toml"),
-        home.join(".grok").join("config.toml"),
-        home.join(".claude.json"),
-        home.join(".gemini").join("config").join("mcp_config.json"),
-        home.join(".cursor").join("mcp.json"),
-        home.join(".gemini").join("settings.json"),
-        home.join(".qwen").join("settings.json"),
-        home.join(".codeium")
-            .join("windsurf")
-            .join("mcp_config.json"),
-    ];
-    let wired_mcp_count = mcp_candidates
-        .iter()
-        .filter(|p| {
-            fs::read_to_string(p)
-                .map(|s| s.contains("agent-primitives"))
-                .unwrap_or(false)
-        })
-        .count();
+    let wiring = inspect_wiring(&home);
+    let configured = wiring.rows.iter().filter(|r| r.mcp_entries > 0);
+    let wired_mcp_count = configured.clone().count();
 
     let hook_candidates = [
         home.join(".claude").join("settings.json"),
@@ -3463,13 +3473,13 @@ pub fn cmd_doctor_ex(as_json: bool, bench: bool) -> i32 {
         }
     }
 
-    let pi_runtime = inspect_pi_runtime(&home);
+    let pi_runtime = inspect_pi_runtime(&home, wiring.pi);
     let stored_profile = crate::profile::load_profile(&home);
     let active_model_profile = stored_profile
         .as_ref()
         .map(|c| c.model_profile.as_str())
         .unwrap_or("auto");
-    let wired_harnesses = inspect_wired_harness_profiles(&home);
+    let wired_harnesses = &wiring.rows;
     let mcp_tool_count = active_mcp_tool_count();
     let adapter_layers = json!({
         "core_version": env!("CARGO_PKG_VERSION"),
@@ -3478,6 +3488,9 @@ pub fn cmd_doctor_ex(as_json: bool, bench: bool) -> i32 {
         "model_profile": active_model_profile,
         "profile_file_present": stored_profile.is_some(),
         "wired_harnesses": wired_harnesses,
+        "mcp_config_scope": "default-user-files",
+        "mcp_connection": "not-checked",
+        "mcp_config_issues": wiring.issues,
     });
     let bench_report = bench.then(run_doctor_self_bench);
 
@@ -3574,27 +3587,56 @@ pub fn cmd_doctor_ex(as_json: bool, bench: bool) -> i32 {
     if let Some(hint) = global_bin_hint {
         println!("         -> {hint}");
     }
-    let wired_n = wired_harnesses.as_array().map(|a| a.len()).unwrap_or(0);
+    let clients = configured
+        .map(|row| {
+            let label = format!("{}={}", row.harness, row.mcp_profile);
+            if row.mcp_entries > 1 {
+                format!("{label} ({} entries)", row.mcp_entries)
+            } else {
+                label
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    println!(
+        "         MCP configured  : {} (default user files only, connection not checked)",
+        if clients.is_empty() {
+            "none detected"
+        } else {
+            &clients
+        }
+    );
+    for issue in &wiring.issues {
+        println!(
+            "         MCP config      : {} ({})",
+            issue.harness, issue.reason
+        );
+    }
+    let wired_n = wired_harnesses.len();
     println!(
         "  [OK] Adapter Layers    : Core v{} ({mcp_tool_count} MCP tools, 390 idle tok) | model_profile={active_model_profile} (custom={}) | wired_adapters={wired_n}",
         env!("CARGO_PKG_VERSION"),
         stored_profile.is_some()
     );
     if pi_runtime["detected"].as_bool() == Some(true) {
+        let accel_present = pi_runtime["accelerator_present"] == true;
         let accel_ok = pi_runtime["accelerator_up_to_date"].as_bool() == Some(true);
+        let configured = pi_runtime["mcp_configured"] == true;
         let mcp_ok = pi_runtime["mcp_codemode_wired"].as_bool() == Some(true);
         let cm_ok = pi_runtime["codemode_enabled"].as_bool() == Some(true);
         let model = pi_runtime["default_model"].as_str().unwrap_or("unset");
-        let badge = if accel_ok && mcp_ok && cm_ok {
+        let badge = if (accel_present && !accel_ok) || (mcp_ok && !cm_ok) {
+            "[WARN]"
+        } else if configured || accel_ok {
             "[OK]"
         } else {
-            "[WARN]"
+            "[INFO]"
         };
         println!(
-            "  {badge} Pi Runtime        : model={model}, codemode={}, mcp_deferred={}, accelerator={}",
+            "  {badge} Pi Runtime        : model={model}, mcp_configured={configured}, codemode={}, mcp_deferred={}, accelerator={}",
             if cm_ok { "on" } else { "off" },
             if mcp_ok { "yes" } else { "no" },
-            if accel_ok { "v2.29+ (Hashline + MultiEdit + CachePhysics + CacheWarmer + context_edit + settle-gate + flash-auto + /ap fresh|handoff)" } else { "stale/missing" }
+            if accel_ok { "current" } else if accel_present { "stale" } else { "off (optional)" }
         );
         if pi_runtime["runtime_patches"]["detected"].as_bool() == Some(true) {
             let applied = pi_runtime["runtime_patches"]["applied_count"]
@@ -3764,7 +3806,8 @@ enabled = true
         fs::write(&cfg, seed).unwrap();
 
         merge_toml_mcp_server(&cfg, "/usr/local/bin/ap", "full");
-        assert_eq!(extract_mcp_profile_from_toml(&cfg), Some("full"));
+        let configured = || mcp_config("codex", &cfg).unwrap().map(|m| m.profile);
+        assert_eq!(configured(), Some("full"));
         let after_full = fs::read_to_string(&cfg).unwrap();
         assert!(after_full.contains("# user comment preserved"));
         assert!(after_full.contains("[features]\nshell_tool = true"));
@@ -3772,7 +3815,7 @@ enabled = true
         assert!(after_full.contains("[mcp_servers.agent-primitives]"));
 
         merge_toml_mcp_server(&cfg, "/usr/local/bin/ap", "core");
-        assert_eq!(extract_mcp_profile_from_toml(&cfg), Some("core"));
+        assert_eq!(configured(), Some("core"));
         let after_core = fs::read_to_string(&cfg).unwrap();
         assert_eq!(
             after_core.matches("[mcp_servers.agent-primitives]").count(),
@@ -3781,10 +3824,10 @@ enabled = true
         assert!(after_core.contains("args = [\"mcp\", \"--profile\", \"core\"]"));
 
         merge_toml_mcp_server(&cfg, "/usr/local/bin/ap", "deferred");
-        assert_eq!(extract_mcp_profile_from_toml(&cfg), Some("deferred"));
+        assert_eq!(configured(), Some("deferred"));
 
         assert!(remove_toml_mcp_server(&cfg));
-        assert_eq!(extract_mcp_profile_from_toml(&cfg), None);
+        assert_eq!(configured(), None);
         let after_rm = fs::read_to_string(&cfg).unwrap();
         assert!(!after_rm.contains("agent-primitives"));
         assert!(after_rm.contains("# user comment preserved"));
@@ -3810,7 +3853,7 @@ enabled = true
             r#"{"defaultProvider":"deepseek","defaultModel":"deepseek-flash","notices":{"cacheMisses":true}}"#,
         )
         .unwrap();
-        let r1 = inspect_pi_runtime(dir.path());
+        let r1 = inspect_pi_runtime(dir.path(), None);
         assert_eq!(r1["show_cache_miss_notices"], true);
         let recs1 = r1["recommendations"].as_array().unwrap();
         assert!(
@@ -3826,7 +3869,7 @@ enabled = true
             r#"{"defaultProvider":"deepseek","defaultModel":"deepseek-flash","showCacheMissNotices":true}"#,
         )
         .unwrap();
-        let r2 = inspect_pi_runtime(dir.path());
+        let r2 = inspect_pi_runtime(dir.path(), None);
         assert_eq!(r2["show_cache_miss_notices"], true);
 
         // Missing notice triggers v1.6.1 notices.cacheMisses recommendation
@@ -3835,7 +3878,7 @@ enabled = true
             r#"{"defaultProvider":"deepseek","defaultModel":"deepseek-flash"}"#,
         )
         .unwrap();
-        let r3 = inspect_pi_runtime(dir.path());
+        let r3 = inspect_pi_runtime(dir.path(), None);
         assert_eq!(r3["show_cache_miss_notices"], false);
         let recs3 = r3["recommendations"].as_array().unwrap();
         assert!(recs3

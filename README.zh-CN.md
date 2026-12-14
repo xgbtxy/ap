@@ -116,7 +116,7 @@ ap sieve run --compare git-compact -- git status --short --untracked-files=all
 
 ## 接入与文档
 
-命令行无需初始化。使用 MCP 时，可让客户端用参数 `mcp --profile core` 启动 ap。[查看两种接法](docs/PLAYBOOK.zh-CN.md)和[确认本机版本](docs/REPLAY.zh-CN.md#先确认正在运行哪个版本)。
+命令行无需初始化。使用 MCP 时，让客户端用参数 `mcp --profile core` 启动 ap。用一个文件里的随机码[确认 Agent 真的调用了 ap](docs/PLAYBOOK.zh-CN.md#怎么确认接上了)。另见 [DeepSeek Harness 接法](docs/PLAYBOOK.zh-CN.md#deepseek-harness)和[确认本机版本](docs/REPLAY.zh-CN.md#先确认正在运行哪个版本)。
 
 `ap init` 会写入文件。即使省略 `--with-mcp`，在项目中指定某个客户端或已有配置时也可能更新 MCP 配置。先查看 `ap init --help`，在空目录试用后再决定。
 

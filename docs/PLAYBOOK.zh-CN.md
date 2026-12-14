@@ -20,7 +20,7 @@ ap sieve run --compare builtin:cargo-pytest-sieve -- cargo test
 
 ## 选一个客户端接入 MCP
 
-[Codex](#codex) · [Antigravity](#antigravity) · [Pi + DeepSeek](#pi--deepseek)
+[Codex](#codex) · [Antigravity](#antigravity) · [Pi + DeepSeek](#pi--deepseek) · [DeepSeek Harness](#deepseek-harness)
 
 以下命令会写入所选客户端的用户配置。只运行自己需要的一组。如果已有名为 `ap` 的服务，先核对配置，避免覆盖。下文假设客户端能找到 `ap`。否则把 `--` 后的 `ap` 换成带引号的程序完整路径。连接后在项目里开新会话，文件路径按实际项目调整。
 
@@ -70,6 +70,32 @@ pi mcp list
 原文里应有 `backoff 8200ms exceeded cap 5000ms`。可以用 `ap sieve peek ID --lines 48:51` 自己核对。移除服务用 `pi mcp remove ap`。
 
 **实测范围。** Windows 上用 Codex CLI 0.177.3、Antigravity CLI 1.5.28、Pi 1.9.0 在临时配置中验证了添加、列出和移除。按三份配置分别通过标准输入输出直接回放了上述工具调用。Pi 还连接并列出了 11 个工具。这里没有调用模型或操作 IDE。[历史任务数据](BENCHMARKS.md)另有记录，其中 Pi 使用 `deepseek-flash`。
+
+### 怎么确认接上了
+
+1. **配置写对了吗？** 用本分支编译的 `ap doctor` 看 `MCP configured` 一行。接哪端就找哪端的 `codex=core`、`antigravity=core` 或 `pi=core`。v3.0.0 可能漏报叫 `ap` 的服务，先去客户端确认，避免重复添加。
+2. **客户端连上了吗？** 看客户端里的服务状态。如果只显示 `enabled`，开新会话，检查能否看到 `ap_read`。终端里的 `ap mcp --profile core --list-tools --json` 只能检查程序本身。
+3. **Agent 真用了吗？** 在临时项目里新建 `ap-check.txt`，写一个只有你知道的随机码。请 Agent **调用 ap_read 读取 ap-check.txt，只返回里面的随机码**。核对工具记录里确实用了 `ap_read`，再比对原文。单靠猜对或用 Shell 读出来不能证明接入成功。试完删除样本。
+
+`ap doctor --json` 检查默认用户配置里直接启动 `ap mcp` 的条目。`wired_mcp_count` 按客户端计数。看 `adapter_layers.wired_harnesses[].mcp_entries` 能发现重复配置，`adapter_layers.mcp_config_issues` 会标出禁用、无法读取或解析的配置。项目级配置、自定义配置目录和包装脚本请在客户端确认。仅用 MCP 无需安装 Pi 加速扩展。
+
+### DeepSeek Harness
+
+如果当前配置已有 [DSH 官方 MCP 客户端](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/mcp/mcp-client/README.md)，在 `cordis.yml` 的插件列表中加下面这一项。使用 [MCP Manager](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/mcp/mcp-manager/README.md) 时，在管理器里添加名为 `ap` 的服务，填入对应启动参数即可，不要重复添加插件。客户端找不到 `ap` 时，把 `command` 换成程序完整路径。
+
+```yaml
+- id: mcp-ap
+  name: '@deepseek-ai/dsh-mcp-client'
+  config:
+    serverName: ap
+    transport: stdio
+    command: ap
+    args: ['mcp', '--profile', 'core']
+```
+
+`ap doctor` 不检查 DSH 的配置。打开临时项目，按[上面的步骤](#怎么确认接上了)验一次，把工具名换成 `mcp__ap__ap_read`，文件用完整路径。开启按需加载时，先让 DSH 加载 ap 工具。断开时只移除自己添加的条目。
+
+在 Windows 隔离的 Cordis 环境里，`@deepseek-ai/dsh-mcp-client@0.3.0-rc.1` 分别挂载 ap v3.0.0 和本分支构建，两次都注册了 11 个 `core` 工具，实际读回中文和随机码，卸载后 11 个工具全部移除。验证范围是官方客户端插件，未启动桌面界面或调用模型。要查测试失败，`core` 也能直接调用 `ap_sieve`。`deferred` 起初只列出两个工具，可能需要先查找再调用。
 
 ### 通过 MCP 标准输入输出接入
 

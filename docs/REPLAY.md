@@ -167,8 +167,10 @@ Fallback reasons appear in the footer. Very small budgets can clip it. Marker ch
 
 | Variable | Explicit labels |
 |---|---|
-| AP_HARNESS | codex, pi, antigravity, claude-code, opencode, terminal |
+| AP_HARNESS | codex, pi, antigravity, dsh, claude-code, opencode, terminal |
 | AP_MODEL_FAMILY | gpt, gemini, claude, deepseek, local |
+
+Use `AP_HARNESS=pi` for Pi and `AP_HARNESS=dsh` for [DeepSeek Harness](PLAYBOOK.md#deepseek-harness). Set `AP_MODEL_FAMILY=deepseek` when that family is in use. The `dsh` label requires a source build on this branch. v3.0.0 groups it under `unattributed`. An MCP read or a peek at an existing archive can succeed without adding any rows. [Verify the call in the client](PLAYBOOK.md#check-the-connection).
 
 Set these in the appropriate launcher's child environment. Unknown or missing values are unattributed. The caller supplies these labels. They establish neither harness connectivity nor model quality. Only recorded exec and sieve events contribute. Legacy zero-byte sieve placeholders are excluded. The nonzero field counts recorded unsuccessful calls, which can include failing tests. mod_applied counts calls that returned a transformed result. Output bytes cover the digest and archive footer, excluding JSON wrapping. To roll back, omit --mod, --compare, --keep and the labels. Installed rule files remain inactive without selection.
 

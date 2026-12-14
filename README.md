@@ -116,7 +116,7 @@ Only explicitly selected filter and sieve tool rules run in this path. Harness m
 
 ## Integration and guides
 
-The CLI needs no initialization. For MCP, configure your client to launch ap with `mcp --profile core`. [Compare the two options](docs/PLAYBOOK.md) and [check the active build](docs/REPLAY.md#check-the-active-build).
+The CLI needs no initialization. For MCP, configure your client to launch ap with `mcp --profile core`. [Check that your agent actually used ap](docs/PLAYBOOK.md#check-the-connection) with a random code in one file. See [DeepSeek Harness setup](docs/PLAYBOOK.md#deepseek-harness) or [check the active build](docs/REPLAY.md#check-the-active-build).
 
 `ap init` writes files. In a project, selecting an agent or having existing client files can update MCP configuration even without `--with-mcp`. Read `ap init --help` and try it in an empty directory first.
 
