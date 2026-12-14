@@ -14,10 +14,13 @@
 
 ### 1.1 CLI 契约
 ```bash
-ap relay pack [--out .ap/RELAY.md] [--dir .] [--json]
+ap relay pack [--out .ap/RELAY.md | --watch FILE] [--dir .] [--json]
 ap relay show [--dir .] [--json]
-ap relay resume --to <antigravity|codex|pi|claude|opencode|clipboard> [--dir .] [--json]
+ap relay resume --to <antigravity|codex|pi|claude|opencode|clipboard> [--watch FILE] [--dir .] [--json]
 ```
+
+可选的 `--watch FILE` 只支持默认交接文件。打包时把工作区内一个不超过 16 MiB 的普通文件的相对路径和字节一起计算 BLAKE3 摘要，保存在 `watch_fingerprint` 及 Markdown 第二行。恢复时由调用方再次提供路径。缺少路径、文件不可读或摘要不符时，退出码为 1，不生成片段也不复制到剪贴板。`watch_verified: true` 仅代表该文件匹配。未设置时沿用原有流程。
+
 - **路径安全（`validate_safe_path`）**：拒绝空路径、父级目录穿越（`..`）以及任何符号链接路径/输出目录。
 - **字符上限（`RELAY_MD_MAX_CHARS = 1500`）**：`render_relay_markdown` 通过 `enforce_char_cap` 强制不超过 `1500` 字符（超出时截断并追加 `\n...[truncated]`）。
 
@@ -58,6 +61,8 @@ ap gain [--json] [--reset] [--since-hours <N>] [--home <DIR>]
 `ap sieve run|pipe --compare NAME [--keep TEXT]...` 将一次调用记为一条 sieve 事件。归档成功时附加可选的 `baseline_bytes`，表示同一次输入的默认摘要字节数。只有候选正文满足检查且含提示的完整结果严格更短时，才以 `mod:NAME` 返回它。普通调用及旧记录不需要此字段。原文和匹配条件不会复制到对照统计字段中。
 
 `ap gain --observed --json` 按调用方标注的宿主、模型家族、命令聚合。`compared` 是有默认字节数的 sieve 事件数，`selected` 是其中采纳候选的次数，`bytes_avoided` 是采纳时相对默认摘要少返回的总字节数。它们不参与费用推算。完整判断和回滚见[同一次命令，比较两种摘要](REPLAY.zh-CN.md#同一次命令比较两种摘要)。
+
+`mcp` 与 `rows` 分开，按已知的顶层工具名、宿主和模型家族汇总 `calls`、`failed`、`previews`、`elapsed_ms` 和 `returned_bytes`。只统计已落盘且带有成功状态的 MCP 事件。`previews` 是成功的直接 `ap_edit` 预览次数，包含在 `calls` 中。[复验一个编辑任务](REPLAY.zh-CN.md#预览一次中文改动再交接)。
 
 ## 3. 本地零遥测摩擦挖掘器（`ap mine`）
 

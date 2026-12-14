@@ -206,6 +206,9 @@ enum SubCmd {
         spec: Option<PathBuf>,
         #[arg(long)]
         unlink_spec: bool,
+        /// Validate and preview the staged bytes without writing files or running tests
+        #[arg(long, conflicts_with_all = ["unlink_spec","test","test_cmd","rollback_on_test_fail"])]
+        dry_run: bool,
         /// Require verified content-hashed `L:HH` line anchors on replace edits (fail-closed on stale hashes)
         #[arg(long)]
         hashline: bool,
@@ -333,10 +336,7 @@ fn format_lines(lines: &[&str], s_1idx: usize, e_1idx: usize, hashline: bool) ->
         .join("\n")
 }
 
-pub(crate) fn decode_source_bytes_with_encoding(
-    raw_b: &[u8],
-    label: &str,
-) -> Result<(String, &'static str, SourceEncoding), String> {
+fn decode_source_text(raw_b: &[u8], label: &str) -> Result<(String, SourceEncoding), String> {
     let (text, enc) = if let Some(rest) = raw_b.strip_prefix(b"\xEF\xBB\xBF") {
         (
             std::str::from_utf8(rest)
@@ -373,19 +373,103 @@ pub(crate) fn decode_source_bytes_with_encoding(
             SourceEncoding::Utf16BeBom,
         )
     } else {
+        if raw_b.contains(&0) {
+            return Err(format!(
+                "Canonical text encoding required for {label}: unexpected NUL without a UTF-16 BOM"
+            ));
+        }
         (
             std::str::from_utf8(raw_b)
-                .map_err(|e| format!("`{label}` is not valid UTF-8: {e}"))?
+                .map_err(|e| format!("{label} is not valid UTF-8: {e}. For legacy encodings such as GBK, confirm the encoding and convert a copy to UTF-8 before editing."))?
                 .to_string(),
             SourceEncoding::Utf8,
         )
     };
+    Ok((text, enc))
+}
+
+pub(crate) fn decode_source_bytes_with_encoding(
+    raw_b: &[u8],
+    label: &str,
+) -> Result<(String, &'static str, SourceEncoding), String> {
+    let (text, enc) = decode_source_text(raw_b, label)?;
     let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    Ok((
-        text.trim_start_matches('\u{FEFF}').replace("\r\n", "\n"),
-        nl,
-        enc,
-    ))
+    Ok((text.replace("\r\n", "\n"), nl, enc))
+}
+
+// An LF-normalized edit cannot tell which old separator belongs to an added
+// or deleted line. Keep each original separator by position or stop before writing.
+pub(crate) fn encode_edited_source(
+    original: &[u8],
+    content_lf: &str,
+    nl_sep: &str,
+    enc: SourceEncoding,
+) -> Result<Vec<u8>, String> {
+    if content_lf.contains('\0') {
+        return Err("NUL in edited source. Verify the text encoding before editing.".into());
+    }
+    if nl_sep == "\r\n" {
+        let (source, _) = decode_source_text(original, "source")?;
+        if source
+            .split_inclusive('\n')
+            .any(|s| s.ends_with('\n') && !s.ends_with("\r\n"))
+        {
+            if source.matches('\n').count() != content_lf.matches('\n').count()
+                || source.ends_with('\n') != content_lf.ends_with('\n')
+            {
+                return Err("mixed LF/CRLF: changing line count or final newline requires an explicit line-ending decision".into());
+            }
+            let mut out = String::with_capacity(content_lf.len());
+            for (old, new) in source
+                .split_inclusive('\n')
+                .zip(content_lf.split_inclusive('\n'))
+            {
+                if old.ends_with("\r\n") {
+                    out.push_str(new.strip_suffix('\n').unwrap_or(new));
+                    out.push_str("\r\n");
+                } else {
+                    out.push_str(new);
+                }
+            }
+            return Ok(encode_source_bytes(&out, "\n", enc));
+        }
+    }
+    Ok(encode_source_bytes(content_lf, nl_sep, enc))
+}
+
+fn preview_file(
+    path: &str,
+    before: Option<&[u8]>,
+    after: &[u8],
+) -> Result<serde_json::Value, String> {
+    let (old, _) = decode_source_text(before.unwrap_or_default(), path)?;
+    let (new, enc) = decode_source_text(after, path)?;
+    let lf = new.matches('\n').count();
+    let crlf = new.matches("\r\n").count();
+    let endings = match (lf, crlf) {
+        (0, _) => "none",
+        (_, 0) => "lf",
+        (n, m) if n == m => "crlf",
+        _ => "mixed",
+    };
+    let encoding = match enc {
+        SourceEncoding::Utf8 | SourceEncoding::Utf8Bom => "utf-8",
+        SourceEncoding::Utf16LeBom => "utf-16le",
+        SourceEncoding::Utf16BeBom => "utf-16be",
+    };
+    let first = (old != new).then(|| {
+        old.split_inclusive('\n')
+            .zip(new.split_inclusive('\n'))
+            .take_while(|(a, b)| a == b)
+            .count()
+            + 1
+    });
+    Ok(json!({
+        "path": path, "created": before.is_none(), "changed": before != Some(after),
+        "encoding": encoding, "bom": enc != SourceEncoding::Utf8,
+        "line_endings": endings, "first_changed_line": first,
+        "bytes_before": before.map_or(0, |v| v.len()), "bytes_after": after.len()
+    }))
 }
 
 pub(crate) fn decode_source_bytes_clean(
@@ -605,7 +689,16 @@ fn emit_check_human(payload: &CheckPayload) {
 }
 
 pub fn apply_spec_silent(cwd: &Path, raw_spec: &str) -> i32 {
-    apply_spec_inner(cwd, raw_spec, false, "", false, false, false, false)
+    apply_spec_inner(
+        cwd,
+        raw_spec,
+        false,
+        "",
+        false,
+        false,
+        ApplyMode::Silent,
+        false,
+    )
 }
 
 pub fn apply_spec_str(
@@ -643,7 +736,7 @@ pub fn apply_spec_str_ex(
         test_cmd_override,
         rollback_on_test_fail,
         as_json,
-        true,
+        ApplyMode::Apply,
         strict_hashline,
     )
 }
@@ -710,6 +803,13 @@ fn tx_path_key(p: &Path) -> String {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum ApplyMode {
+    Apply,
+    Silent,
+    Preview,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_spec_inner(
     cwd: &Path,
@@ -718,9 +818,10 @@ fn apply_spec_inner(
     test_cmd_override: &str,
     rollback_on_test_fail: bool,
     as_json: bool,
-    emit_stdout: bool,
+    mode: ApplyMode,
     strict_hashline: bool,
 ) -> i32 {
+    let dry_run = mode == ApplyMode::Preview;
     let t0 = Instant::now();
     let cwd_canon = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let ops = match parse_edit_spec(raw_spec) {
@@ -761,6 +862,9 @@ fn apply_spec_inner(
     let mut file_encodings: HashMap<PathBuf, SourceEncoding> = HashMap::new();
     let mut staged_bytes: HashMap<PathBuf, Vec<u8>> = HashMap::new();
     let mut applied_summary: Vec<serde_json::Value> = Vec::new();
+    let mut labels = Vec::new();
+    let mut preview = Vec::new();
+    let mut write_started = false;
 
     let tx_res: Result<(), String> = (|| {
         let mut idx = 0usize;
@@ -783,6 +887,7 @@ fn apply_spec_inner(
                     backups.insert(p.clone(), None);
                 }
                 touched_paths.push(p.clone());
+                labels.push(item.path.as_str());
             }
 
             let (cur_lf, nl_sep) = working_text.get(&p).cloned().unwrap();
@@ -1106,7 +1211,7 @@ fn apply_spec_inner(
             idx += 1;
         }
 
-        for p in &touched_paths {
+        for (p, label) in touched_paths.iter().zip(labels) {
             let (final_lf, nl_sep) = working_text.get(p).unwrap();
             let enc = file_encodings
                 .get(p)
@@ -1117,13 +1222,24 @@ fn apply_spec_inner(
             if !fname.ends_with(".d.ts") {
                 verify_syntax(final_lf, ext).map_err(|e| format!("in `{fname}`: {e}"))?;
             }
-            staged_bytes.insert(p.clone(), encode_source_bytes(final_lf, nl_sep, enc));
+            let original = backups[p].as_deref();
+            let staged = encode_edited_source(original.unwrap_or_default(), final_lf, nl_sep, enc)
+                .map_err(|err| format!("{label}: {err}"))?;
+            if dry_run {
+                preview.push(preview_file(label, original, &staged)?);
+            } else {
+                staged_bytes.insert(p.clone(), staged);
+            }
         }
 
+        if dry_run {
+            return Ok(());
+        }
         for p in &touched_paths {
             if let Some(parent) = p.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
+            write_started = true;
             write_file_atomic(p, staged_bytes.get(p).unwrap()).map_err(|e| e.to_string())?;
             if p.extension().and_then(|e| e.to_str()) == Some("py") {
                 purge_stale_pyc(p);
@@ -1133,19 +1249,54 @@ fn apply_spec_inner(
     })();
 
     if let Err(err) = tx_res {
-        restore_backups(&backups);
+        if write_started {
+            restore_backups(&backups);
+        }
         if as_json {
             println!(
                 "{}",
                 serde_json::to_string_pretty(
-                    &json!({"ok": false, "rolled_back": true, "error": err})
+                    &json!({"ok": false, "dry_run": dry_run, "rolled_back": !dry_run, "error": err})
                 )
                 .unwrap_or_default()
             );
         } else {
-            eprintln!("[splice apply] ABORTED & ROLLED BACK: {err}");
+            let status = if dry_run {
+                "PREVIEW FAILED"
+            } else {
+                "ABORTED & ROLLED BACK"
+            };
+            eprintln!("[splice apply] {status}: {err}");
         }
         return 1;
+    }
+
+    if dry_run {
+        if as_json {
+            println!(
+                "{}",
+                json!({"ok":true,"dry_run":true,"files_updated":0,"rolled_back":false,
+                "files":preview,"ops_planned":applied_summary.len()})
+            );
+        } else {
+            println!(
+                "[splice apply] PREVIEW: {} file(s), no writes or tests",
+                preview.len()
+            );
+            for file in preview {
+                println!(
+                    "  {}: {}{} {}, {} -> {} bytes, first changed line {}",
+                    file["path"].as_str().unwrap_or_default(),
+                    file["encoding"].as_str().unwrap_or_default(),
+                    if file["bom"] == true { " + BOM" } else { "" },
+                    file["line_endings"].as_str().unwrap_or_default(),
+                    file["bytes_before"],
+                    file["bytes_after"],
+                    file["first_changed_line"]
+                );
+            }
+        }
+        return 0;
     }
 
     let check_opt = if run_tests || !test_cmd_override.trim().is_empty() {
@@ -1187,7 +1338,7 @@ fn apply_spec_inner(
 
     let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
     let overall_ok = check_opt.as_ref().map(|c| c.ok).unwrap_or(true);
-    if !emit_stdout {
+    if mode == ApplyMode::Silent {
         return if overall_ok { 0 } else { 1 };
     }
     let blast_hits =
@@ -1213,7 +1364,7 @@ fn apply_spec_inner(
         println!("{}", serde_json::to_string_pretty(&obj).unwrap_or_default());
     } else {
         println!(
-            "[splice apply] OK — atomically updated {} file(s) ({} ops, UTF-8 & Tree-sitter AST verified) in {elapsed_ms} ms",
+            "[splice apply] OK — atomically updated {} file(s) ({} ops, encoding & Tree-sitter AST verified) in {elapsed_ms} ms",
             touched_paths.len(),
             applied_summary.len()
         );
@@ -1522,6 +1673,7 @@ pub fn run_cli(args: &[String]) -> i32 {
             b64,
             spec,
             unlink_spec,
+            dry_run,
             hashline,
             test,
             test_cmd,
@@ -1531,11 +1683,26 @@ pub fn run_cli(args: &[String]) -> i32 {
             let mut spec_file_to_unlink: Option<PathBuf> = None;
             let raw_spec = if stdin {
                 let mut s = String::new();
-                let _ = std::io::stdin().read_to_string(&mut s);
+                if let Err(e) = std::io::stdin().read_to_string(&mut s) {
+                    emit_err(
+                        as_json,
+                        &format!("[splice apply] cannot read UTF-8 spec from stdin: {e}"),
+                    );
+                    return 1;
+                }
                 s
             } else if let Some(b) = b64 {
                 match base64::engine::general_purpose::STANDARD.decode(b.trim()) {
-                    Ok(bytes) => String::from_utf8_lossy(&bytes).to_string(),
+                    Ok(bytes) => match String::from_utf8(bytes) {
+                        Ok(text) => text,
+                        Err(_) => {
+                            emit_err(
+                                as_json,
+                                "[splice apply] --b64 spec must contain valid UTF-8",
+                            );
+                            return 1;
+                        }
+                    },
                     Err(e) => {
                         emit_err(
                             as_json,
@@ -1552,12 +1719,18 @@ pub fn run_cli(args: &[String]) -> i32 {
                 } else {
                     sp
                 };
-                let Ok(s) = fs::read_to_string(&resolved) else {
-                    emit_err(
-                        as_json,
-                        &format!("[splice apply] spec file not found: {}", resolved.display()),
-                    );
-                    return 1;
+                let s = match fs::read_to_string(&resolved) {
+                    Ok(text) => text,
+                    Err(e) => {
+                        emit_err(
+                            as_json,
+                            &format!(
+                                "[splice apply] cannot read UTF-8 spec {}: {e}",
+                                resolved.display()
+                            ),
+                        );
+                        return 1;
+                    }
                 };
                 if unlink_spec {
                     spec_file_to_unlink = Some(resolved);
@@ -1571,13 +1744,18 @@ pub fn run_cli(args: &[String]) -> i32 {
                 return 2;
             };
 
-            let rc = apply_spec_str_ex(
+            let rc = apply_spec_inner(
                 &cwd,
                 &raw_spec,
                 test,
                 &test_cmd,
                 rollback_on_test_fail,
                 as_json,
+                if dry_run {
+                    ApplyMode::Preview
+                } else {
+                    ApplyMode::Apply
+                },
                 hashline,
             );
             if rc == 0 {

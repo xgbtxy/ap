@@ -14,10 +14,13 @@ Implemented in `src/relay.rs`. Generates a deterministic, path-safe handoff caps
 
 ### 1.1 CLI Contract
 ```bash
-ap relay pack [--out .ap/RELAY.md] [--dir .] [--json]
+ap relay pack [--out .ap/RELAY.md | --watch FILE] [--dir .] [--json]
 ap relay show [--dir .] [--json]
-ap relay resume --to <antigravity|codex|pi|claude|opencode|clipboard> [--dir .] [--json]
+ap relay resume --to <antigravity|codex|pi|claude|opencode|clipboard> [--watch FILE] [--dir .] [--json]
 ```
+
+Optional `--watch FILE` uses the default handoff location. Pack hashes one workspace-relative path and its file bytes (regular file, up to 16 MiB) with BLAKE3. The result appears in `watch_fingerprint` and the second Markdown line. The caller supplies the path again on resume. Omission, unreadable input or a mismatch returns exit 1 before rendering or copying a snippet. `watch_verified: true` covers only that file. Unwatched handoffs retain their existing flow.
+
 - **Path Safety (`validate_safe_path`)**: Rejects empty paths, parent traversal (`..`), and any symlink along the path or target directories.
 - **Character Cap (`RELAY_MD_MAX_CHARS = 1500`)**: `render_relay_markdown` enforces a strict `1500`-character ceiling via `enforce_char_cap` (appending `\n...[truncated]` if exceeded).
 
@@ -58,6 +61,8 @@ Combines local `stats.jsonl` savings (tail-bounded at `32 MiB` / `250,000` event
 `ap sieve run|pipe --compare NAME [--keep TEXT]...` records one sieve event per call. A successful archive adds optional `baseline_bytes` for the standard digest on this input. The candidate is returned as `mod:NAME` only if the body passes checks and the complete result including the footer is strictly shorter. Ordinary and historical records need no such field. Comparison metrics contain neither raw text nor match literals.
 
 `ap gain --observed --json` groups by caller-supplied harness, model family and command. `compared` counts sieve events with a baseline, `selected` counts accepted candidates within them and `bytes_avoided` sums the decrease from each corresponding standard digest. These metrics do not estimate billing. See [decisions and rollback](REPLAY.md#compare-two-digests-on-a-single-run).
+
+Separate from `rows`, `mcp` groups `calls`, `failed`, `previews`, `elapsed_ms` and `returned_bytes` by known top-level tool, harness and model family. Only persisted MCP events with an explicit outcome contribute. `previews` counts successful direct `ap_edit` previews within `calls`. [Replay an edit](REPLAY.md#preview-an-edit-and-hand-it-off).
 
 ## 3. Local Process-RSI Friction Miner (`ap mine`)
 

@@ -30,6 +30,9 @@ enum RelaySubCmd {
     Pack {
         #[arg(long, default_value = ".ap/RELAY.md")]
         out: String,
+        /// Pin one workspace-relative file. Supply the same path on resume.
+        #[arg(long, conflicts_with = "out")]
+        watch: Option<String>,
         #[arg(long, default_value = ".")]
         dir: String,
         #[arg(long)]
@@ -46,6 +49,9 @@ enum RelaySubCmd {
     Resume {
         #[arg(long, value_enum)]
         to: RelayTarget,
+        /// Check the file pinned by pack before rendering or copying a handoff
+        #[arg(long)]
+        watch: Option<String>,
         #[arg(long, default_value = ".")]
         dir: String,
         #[arg(long)]
@@ -93,6 +99,8 @@ pub struct RelayStatsSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelayPayload {
     pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_fingerprint: Option<String>,
     pub generated_at_epoch: u64,
     pub is_git: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -437,9 +445,76 @@ pub fn enforce_char_cap(text: &str, max_chars: usize) -> String {
     out
 }
 
+const WATCH_PREFIX: &str = "- Watch: ";
+
+// Both sides supply the path. Never open a path taken from relay text.
+fn watch_fingerprint(dir: &Path, name: &str) -> Result<String, String> {
+    const MAX_BYTES: u64 = 16 * 1024 * 1024;
+    let rel = Path::new(name);
+    if name.is_empty()
+        || name.chars().any(char::is_control)
+        || rel
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+        || rel
+            .components()
+            .any(|c| c.as_os_str().eq_ignore_ascii_case(".ap"))
+    {
+        return Err("--watch requires a workspace-relative file outside .ap".into());
+    }
+    let file = validate_subpath_under(dir, rel, "--watch")?;
+    let root = fs::canonicalize(dir).map_err(|_| "Cannot resolve workspace")?;
+    let canonical = fs::canonicalize(&file).map_err(|_| "Watched file is unavailable")?;
+    if !canonical.starts_with(root) || !canonical.is_file() {
+        return Err("Expected a regular file inside the workspace".into());
+    }
+    let mut bytes = Vec::new();
+    File::open(canonical)
+        .and_then(|f| f.take(MAX_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|_| "Cannot read watched file")?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err("Watched file exceeds 16 MiB".into());
+    }
+    let mut hash = blake3::Hasher::new();
+    for component in rel.components() {
+        if let Component::Normal(part) = component {
+            hash.update(part.as_encoded_bytes()).update(&[0]);
+        }
+    }
+    hash.update(&[0]).update(&bytes);
+    Ok(hash.finalize().to_hex().to_string())
+}
+
+fn verify_watch(dir: &Path, md: &str, watch: Option<&str>) -> Result<bool, String> {
+    let saved = md
+        .lines()
+        .nth(1)
+        .and_then(|row| row.strip_prefix(WATCH_PREFIX));
+    match (saved, watch) {
+        (None, None) => Ok(false),
+        (Some(_), None) => Err("Repeat --watch with the file used at pack time".into()),
+        (None, Some(_)) => Err("No watch recorded. Pack again with --watch".into()),
+        (Some(expected), Some(name)) => {
+            let actual = watch_fingerprint(dir, name)?;
+            if actual != expected {
+                return Err(
+                    "Watched path or bytes changed. Re-read the file and verify before repacking"
+                        .into(),
+                );
+            }
+            Ok(true)
+        }
+    }
+}
+
 pub fn render_relay_markdown(p: &RelayPayload) -> String {
     let mut lines = Vec::new();
     lines.push("# AP Relay".to_string());
+    if let Some(hash) = &p.watch_fingerprint {
+        lines.push(format!("{WATCH_PREFIX}{hash}"));
+    }
+    // Keep verification visible even when a long workspace summary hits the cap.
+    lines.push(format!("- Verify: `{}`", p.verify_cmd));
     if p.is_git {
         let br = p.git_branch.as_deref().unwrap_or("HEAD");
         let hd = p.git_head.as_deref().unwrap_or("unborn");
@@ -508,8 +583,6 @@ pub fn render_relay_markdown(p: &RelayPayload) -> String {
         "- Stats: calls={} errs={} heals={}",
         p.stats.total_calls, p.stats.error_count, p.stats.windows_heals
     ));
-    lines.push(format!("- Verify: `{}`", p.verify_cmd));
-
     let raw = lines.join("\n");
     enforce_char_cap(&raw, RELAY_MD_MAX_CHARS)
 }
@@ -518,6 +591,14 @@ pub fn pack_relay(
     dir: &Path,
     out_arg: &str,
 ) -> Result<(PathBuf, PathBuf, RelayPayload, String), String> {
+    pack_with_watch(dir, out_arg, None)
+}
+
+fn pack_with_watch(
+    dir: &Path,
+    out_arg: &str,
+    watch: Option<&str>,
+) -> Result<(PathBuf, PathBuf, RelayPayload, String), String> {
     validate_safe_path(dir, "--dir")?;
     if !dir.is_dir() {
         return Err(format!(
@@ -525,6 +606,7 @@ pub fn pack_relay(
             dir.display()
         ));
     }
+    let watch_fingerprint = watch.map(|name| watch_fingerprint(dir, name)).transpose()?;
     let out_md_path = resolve_under_dir(dir, out_arg)?;
     let ap_dir = validate_subpath_under(dir, Path::new(".ap"), ".ap")?;
     fs::create_dir_all(&ap_dir)
@@ -547,6 +629,7 @@ pub fn pack_relay(
 
     let mut payload = RelayPayload {
         schema_version: 1,
+        watch_fingerprint,
         generated_at_epoch,
         is_git,
         git_branch,
@@ -642,9 +725,14 @@ pub fn run_cli(args: &[String]) -> i32 {
     };
 
     match cli.subcmd {
-        RelaySubCmd::Pack { out, dir, json } => {
+        RelaySubCmd::Pack {
+            out,
+            dir,
+            json,
+            watch,
+        } => {
             let dir_path = Path::new(&dir);
-            match pack_relay(dir_path, &out) {
+            match pack_with_watch(dir_path, &out, watch.as_deref()) {
                 Ok((out_md, json_path, payload, _md)) => {
                     if json {
                         println!(
@@ -736,7 +824,12 @@ pub fn run_cli(args: &[String]) -> i32 {
                 }
             }
         }
-        RelaySubCmd::Resume { to, dir, json } => {
+        RelaySubCmd::Resume {
+            to,
+            dir,
+            json,
+            watch,
+        } => {
             let dir_path = Path::new(&dir);
             if let Err(e) = validate_safe_path(dir_path, "--dir") {
                 eprintln!("[ap relay] error: {e}");
@@ -763,6 +856,20 @@ pub fn run_cli(args: &[String]) -> i32 {
                     return 1;
                 }
             };
+            let watch_verified = match verify_watch(dir_path, &md, watch.as_deref()) {
+                Ok(result) => result,
+                Err(error) => {
+                    if json {
+                        println!(
+                            "{}",
+                            json!({"ok":false,"watch_verified":false,"error":error})
+                        );
+                    } else {
+                        eprintln!("[ap relay] {error}");
+                    }
+                    return 1;
+                }
+            };
             let snippet = render_resume_snippet(to, &md);
             let mut copied = false;
             let mut notice: Option<String> = None;
@@ -782,6 +889,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                     serde_json::to_string_pretty(&json!({
                         "ok": true,
                         "target": to.as_str(),
+                        "watch_verified": watch_verified,
                         "copied": copied,
                         "notice": notice,
                         "snippet": snippet,
@@ -841,6 +949,7 @@ mod tests {
     fn relay_pack_enforces_1500_char_hard_cap() {
         let payload = RelayPayload {
             schema_version: 1,
+            watch_fingerprint: None,
             generated_at_epoch: 0,
             is_git: true,
             git_branch: Some("main".to_string()),
@@ -873,6 +982,7 @@ mod tests {
             markdown_chars: 0,
         };
         let md = render_relay_markdown(&payload);
+        assert!(md.contains("Verify: `cargo test`"));
         assert!(
             md.chars().count() <= RELAY_MD_MAX_CHARS,
             "markdown exceeded cap: {}",

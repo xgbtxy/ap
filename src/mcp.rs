@@ -158,10 +158,11 @@ pub(crate) fn mcp_tools_schema() -> Value {
         },
         {
             "name": "ap_edit",
-            "description": "Atomically create/edit files in 1 call (zero quoting issues): cleans BOM/UTF-16LE, validates AST syntax pre-write & warns on untouched callers (`[BLAST RADIUS]`).",
+            "description": "Atomic AST-checked edits. To preview without writing, wrap the entire request in preview alone. Omit run_tests.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "preview": { "type": "object" },
                     "cwd": { "type": "string", "description": "Workspace directory (default: '.')" },
                     "writes": {
                         "type": "array",
@@ -2225,6 +2226,29 @@ fn dispatch_tool_call_inner(name: &str, args: &Value) -> (bool, String) {
             (true, out)
         }
         "ap_edit" => {
+            // The wrapper leaves no top-level writes for an older server to apply.
+            let preview = args.get("preview").is_some();
+            let args = if let Some(inner) = args.get("preview") {
+                if args.as_object().map_or(0, |m| m.len()) != 1
+                    || !inner.is_object()
+                    || inner.get("preview").is_some()
+                    || inner.get("run_tests").is_some()
+                {
+                    return (
+                        false,
+                        "Use preview alone with one edit request and no run_tests.".into(),
+                    );
+                }
+                inner
+            } else {
+                args
+            };
+            if args.get("dry_run").is_some() {
+                return (
+                    false,
+                    "Use the preview object alone for a read-only edit preview.".into(),
+                );
+            }
             let cwd = args.get("cwd").and_then(Value::as_str).unwrap_or(".");
             let run_tests = args
                 .get("run_tests")
@@ -2343,8 +2367,6 @@ fn dispatch_tool_call_inner(name: &str, args: &Value) -> (bool, String) {
                     touched_for_undo.push(p.to_string());
                 }
             }
-            let undo_snap =
-                crate::undo::record_pre_edit_snapshot(std::path::Path::new(cwd), &touched_for_undo);
             let n_ops = ops.len() as u32;
             let spec = json!({ "edits": ops }).to_string();
             let mut cli = vec![
@@ -2361,6 +2383,12 @@ fn dispatch_tool_call_inner(name: &str, args: &Value) -> (bool, String) {
             {
                 cli.push("--hashline".to_string());
             }
+            if preview {
+                cli.extend(["--dry-run".into(), "--json".into()]);
+                return run_self_captured(&cli, Some(&spec));
+            }
+            let undo_snap =
+                crate::undo::record_pre_edit_snapshot(std::path::Path::new(cwd), &touched_for_undo);
             if run_tests {
                 cli.push("--test".to_string());
             }
@@ -5992,7 +6020,11 @@ pub(crate) fn handle_rpc_request_with_session(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             if let Value::Object(ref mut map) = targs {
-                map.retain(|_, v| !v.is_null());
+                // A malformed preview must never turn into an ordinary write.
+                map.retain(|k, v| {
+                    !v.is_null()
+                        || (tname == "ap_edit" && matches!(k.as_str(), "preview" | "dry_run"))
+                });
             }
             sync_client_audit_snapshot(session);
             let t0 = std::time::Instant::now();
@@ -6009,10 +6041,12 @@ pub(crate) fn handle_rpc_request_with_session(
                     }
                 }
             }
-            let err_note = if ok {
-                None
+            // The client receives error details. Keep paths and source text out of stats.
+            let err_note = (!ok).then_some("tool error");
+            let event_name = if ok && tname == "ap_edit" && targs.get("preview").is_some() {
+                "ap_edit.preview"
             } else {
-                Some(text.lines().next().unwrap_or("tool error"))
+                tname
             };
             crate::stats::record_event_ex(
                 "mcp",
@@ -6020,7 +6054,7 @@ pub(crate) fn handle_rpc_request_with_session(
                 text.len() as u64,
                 0,
                 0,
-                tname,
+                event_name,
                 ok,
                 elapsed_ms,
                 err_note,

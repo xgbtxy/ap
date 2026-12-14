@@ -4,7 +4,7 @@ use crate::ast::{
 };
 use crate::check::{collect_check_payload, TestRunResult};
 use crate::{
-    decode_source_bytes_with_encoding, encode_source_bytes, purge_stale_pyc, write_file_atomic,
+    decode_source_bytes_with_encoding, encode_edited_source, purge_stale_pyc, write_file_atomic,
 };
 use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
@@ -275,7 +275,10 @@ pub fn rename_symbol_workspace(
             };
         }
 
-        let out_bytes = encode_source_bytes(&updated, nl_sep, enc);
+        let out_bytes = match encode_edited_source(&raw_b, &updated, nl_sep, enc) {
+            Ok(bytes) => bytes,
+            Err(e) => return mk_err(format!("{rel}: {e}")),
+        };
         staged.push((
             p,
             raw_b,

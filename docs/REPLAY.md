@@ -161,6 +161,49 @@ Choose either the first or third command for built-in or installed rules. Instal
 
 Fallback reasons appear in the footer. Very small budgets can clip it. Marker checks are heuristics and cannot cover every runner, language or custom format. The original here means the UTF-8 text received. Captured command output combines stdout followed by stderr as separate blocks. User logs can be private or truncated. Check archive location and contents and keep logs out of commits.
 
+## Preview an edit and hand it off
+
+Use a build from this branch for both the CLI and the MCP server. The published v3.0.0 lacks these options. Check that `ap_edit` advertises `preview` before trying it. **Never put `dry_run: true` beside top-level edits.** Older servers can ignore it and write the file.
+
+In a disposable project, create `报价.py` with this content. Use UTF-8 or UTF-16 with a BOM.
+
+```python
+# 商品报价
+price = 4800
+# 已复核
+```
+
+Save the following UTF-8 JSON as `change.json` in the same directory.
+
+```json
+[{"op":"replace","path":"报价.py","old":"4800","new":"4900"}]
+```
+
+```sh
+ap splice apply --spec change.json --dry-run --json
+```
+
+Expect `files_updated: 0` and `first_changed_line: 2`. Check the proposed encoding, BOM, line endings and byte counts in `files`. Preview stages the edit and checks syntax without writing targets, saving undo files or running tests. Normal local call statistics still apply. To make the change, review the request, then rerun without `--dry-run`. The apply step reads the current file again.
+
+For MCP, send this **entire argument object** to `ap_edit`. Older builds have no top-level changes to execute.
+
+```json
+{"preview":{"edits":[{"path":"报价.py","old":"4800","new":"4900"}]}}
+```
+
+To apply after review, send just the inner object as a separate call. A real run of the DSH client plugin read the file, previewed the edit, applied it and read it again. With UTF-8 BOM and mixed CRLF/LF only the requested digit changed. In an isolated journal `ap gain --observed --json` showed two `ap_read` calls, two `ap_edit` calls and one successful preview included in those four calls. This checks the tool path without a model.
+
+**Encoding limits.** UTF-8 with or without a BOM and UTF-16LE/BE with a BOM retain their encoding. Mixed LF/CRLF separators stay in their original positions. A change in newline count or final newline on a mixed file stops the transaction. If the bytes fail UTF-8 decoding, check for a legacy encoding such as GBK and convert a copy explicitly. Reading a file is insufficient evidence that it can be safely rewritten. There is no general encoding detector.
+
+**Switch clients.** Pack the current state after checking the file. At the next session, select one target such as `pi`, `codex` or `antigravity`.
+
+```sh
+ap relay pack --watch 报价.py
+ap relay resume --to pi --watch 报价.py --json
+```
+
+Both commands require the same workspace-relative path. Changing even one line ending blocks a watched resume with a nonzero exit and no snippet. Read and verify the current file before repacking. A match covers one file, up to 16 MiB, at the instant of the check. It does not lock the workspace, execute the suggested checks or start an agent. Review the local handoff before sharing it.
+
 ## Inspect actual use
 
 `ap gain --observed --since-hours 24 --json` reads the local ledger tail only, at most 32 MiB and 250,000 events, filtered by record time. It never backfills origin labels or converts bytes into revenue or retries. The original `ap gain` estimates are available separately.
@@ -170,9 +213,11 @@ Fallback reasons appear in the footer. Very small budgets can clip it. Marker ch
 | AP_HARNESS | codex, pi, antigravity, dsh, claude-code, opencode, terminal |
 | AP_MODEL_FAMILY | gpt, gemini, claude, deepseek, local |
 
-Use `AP_HARNESS=pi` for Pi and `AP_HARNESS=dsh` for [DeepSeek Harness](PLAYBOOK.md#deepseek-harness). Set `AP_MODEL_FAMILY=deepseek` when that family is in use. The `dsh` label requires a source build on this branch. v3.0.0 groups it under `unattributed`. An MCP read or a peek at an existing archive can succeed without adding any rows. [Verify the call in the client](PLAYBOOK.md#check-the-connection).
+Use `AP_HARNESS=pi` for Pi and `AP_HARNESS=dsh` for [DeepSeek Harness](PLAYBOOK.md#deepseek-harness). Set `AP_MODEL_FAMILY=deepseek` when that family is in use. The `dsh` label requires a source build on this branch. v3.0.0 groups it under `unattributed`. [Verify the call in the client](PLAYBOOK.md#check-the-connection).
 
-Set these in the appropriate launcher's child environment. Unknown or missing values are unattributed. The caller supplies these labels. They establish neither harness connectivity nor model quality. Only recorded exec and sieve events contribute. Legacy zero-byte sieve placeholders are excluded. The nonzero field counts recorded unsuccessful calls, which can include failing tests. mod_applied counts calls that returned a transformed result. Output bytes cover the digest and archive footer, excluding JSON wrapping. To roll back, omit --mod, --compare, --keep and the labels. Installed rule files remain inactive without selection.
+Set these in the appropriate launcher's child environment. Unknown or missing values are unattributed. The caller supplies these labels. They establish neither harness connectivity nor model quality. Only recorded exec and sieve events contribute to `rows`. Legacy zero-byte sieve placeholders are excluded. The nonzero field counts recorded unsuccessful calls, which can include failing tests. mod_applied counts calls that returned a transformed result. Output bytes cover the digest and archive footer, excluding JSON wrapping. To roll back, omit --mod, --compare, --keep and the labels. Installed rule files remain inactive without selection.
+
+The separate `mcp` table groups recorded top-level ap tool calls by harness, model family and tool. `calls` includes failures and previews. `failed` counts failures and `previews` counts successful direct `ap_edit` previews. `elapsed_ms` sums server processing time and `returned_bytes` sums response text bytes. An `ap_call` dispatch counts once under its outer name. Do not add this table to `rows`. To isolate a task, point its MCP server and reporting CLI at the same fresh `AP_HOME` outside the repository. Measure task time, acceptance and other host tools separately.
 
 ## Maintainer checks
 

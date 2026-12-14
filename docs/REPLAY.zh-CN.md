@@ -161,6 +161,49 @@ ap sieve run --mod cargo-pytest-sieve -- cargo test
 
 回退提示位于摘要页脚。极小预算可以截断页脚。保护标记是启发式规则，无法涵盖所有测试框架、语言或自定义日志。原文保真范围是接收的 UTF-8 文本，命令的标准输出与错误输出按捕获顺序分块合并。普通用户输入可能被截断或含隐私，回读前检查目录和内容，不把日志带入提交。
 
+## 预览一次中文改动再交接
+
+命令行和 MCP 服务都使用本分支的构建。已发布的 v3.0.0 没有这些选项，先确认 `ap_edit` 的工具说明里有 `preview`。**切勿把 `dry_run: true` 和顶层编辑指令放在一起**，旧版会忽略该字段并实际写入。
+
+在临时项目新建 `报价.py`，用 UTF-8 或带 BOM 的 UTF-16 保存。
+
+```python
+# 商品报价
+price = 4800
+# 已复核
+```
+
+把下面这行 JSON 以 UTF-8 保存为同目录的 `change.json`。
+
+```json
+[{"op":"replace","path":"报价.py","old":"4800","new":"4900"}]
+```
+
+```sh
+ap splice apply --spec change.json --dry-run --json
+```
+
+预期 `files_updated: 0`、`first_changed_line: 2`。在 `files` 里核对预计写入的编码、BOM、换行和字节数。预览会在内存中应用改动并检查语法，不写目标文件、不建撤销快照、不运行测试。正常的本地调用统计仍会记录。确认后去掉 `--dry-run` 再执行，实际写入前会重新读取当前文件。
+
+走 MCP 时，把下面这个**完整参数对象**交给 `ap_edit`。即使发给旧版，顶层也没有可供执行的编辑操作。
+
+```json
+{"preview":{"edits":[{"path":"报价.py","old":"4800","new":"4900"}]}}
+```
+
+确认修改后，再把 `preview` 里面的对象单独发给 `ap_edit`。用 DSH 官方客户端插件实测，依次读取、预览、写入、回读，带 BOM 的 UTF-8 文件混用 CRLF 和 LF 时也只改了目标数字。隔离统计目录的 `ap gain --observed --json` 显示 `ap_read` 和 `ap_edit` 各 2 次，其中含 1 次成功预览，共 4 次。这里没有调用模型。
+
+**编码范围。** UTF-8（可带 BOM）和带 BOM 的 UTF-16LE/BE 保留原编码。混合换行按原位置保留。如果换行数量或末尾换行状态改变，混合换行文件会中止整批编辑。遇到非 UTF-8 字节时，先核实是否为 GBK 等编码，按需转换副本。能读取不代表能安全写回，工具无法自动判定所有编码。
+
+**切换客户端。** 核对完文件再打包，下个会话按需选 `pi`、`codex` 或 `antigravity`。
+
+```sh
+ap relay pack --watch 报价.py
+ap relay resume --to pi --watch 报价.py --json
+```
+
+两次都传同一个工作区相对路径。哪怕只改了换行，也会以非零退出码停止恢复，不输出交接片段。先复核当前文件再重新打包。该检查只核实这一刻的一份文件，大小上限 16 MiB。它不会锁住工作区、执行建议的验收命令或启动 Agent。分享交接内容前请先检查。
+
 ## 核对真实使用
 
 `ap gain --observed --since-hours 24 --json` 仅读取本地统计尾部，最多 32 MiB、250,000 条事件，按记录时间筛选。不给历史会话补标签，不把字节换算成收入或重试次数。保留旧的 `ap gain` 估算报表，两种口径分别查看。
@@ -170,9 +213,11 @@ ap sieve run --mod cargo-pytest-sieve -- cargo test
 | AP_HARNESS | codex、pi、antigravity、dsh、claude-code、opencode、terminal |
 | AP_MODEL_FAMILY | gpt、gemini、claude、deepseek、local |
 
-Pi 使用 `AP_HARNESS=pi`，[DeepSeek Harness](PLAYBOOK.zh-CN.md#deepseek-harness) 使用 `AP_HARNESS=dsh`。实际使用 DeepSeek 模型时再设 `AP_MODEL_FAMILY=deepseek`。`dsh` 标签需要本分支源码构建，v3.0.0 会将其归为 `unattributed`。通过 MCP 读文件或回看归档即使成功，也可能没有新增统计行。请在[客户端核对工具调用](PLAYBOOK.zh-CN.md#怎么确认接上了)。
+Pi 使用 `AP_HARNESS=pi`，[DeepSeek Harness](PLAYBOOK.zh-CN.md#deepseek-harness) 使用 `AP_HARNESS=dsh`。实际使用 DeepSeek 模型时再设 `AP_MODEL_FAMILY=deepseek`。`dsh` 标签需要本分支源码构建，v3.0.0 会将其归为 `unattributed`。请在[客户端核对工具调用](PLAYBOOK.zh-CN.md#怎么确认接上了)。
 
-请在对应启动器的子进程中设置。未知或缺省值归入 unattributed。标签由调用方提供，不证明宿主已接入，更不证明某个模型表现更好。记录只覆盖实际写入统计的 exec 和 sieve 事件。旧的零字节 sieve 占位记录不纳入。nonzero 表示被记录为不成功的调用，可包含真实测试失败。mod_applied 只统计明确输出了变换结果的调用。输出字节记录正文及其归档提示，不含 JSON 封装。回滚时去掉 --mod、--compare、--keep 和标签即可，已有安装在未指定时不会启用。
+请在对应启动器的子进程中设置。未知或缺省值归入 unattributed。标签由调用方提供，不证明宿主已接入，更不证明某个模型表现更好。`rows` 只覆盖实际写入统计的 exec 和 sieve 事件。旧的零字节 sieve 占位记录不纳入。nonzero 表示被记录为不成功的调用，可包含真实测试失败。mod_applied 只统计明确输出了变换结果的调用。输出字节记录正文及其归档提示，不含 JSON 封装。回滚时去掉 --mod、--compare、--keep 和标签即可，已有安装在未指定时不会启用。
+
+`mcp` 单独列出 ap 服务已记录的顶层工具调用，按宿主、模型家族和工具分组。`calls` 包含失败调用和预览，`failed` 是其中失败的次数，`previews` 只算成功的直接 `ap_edit` 预览。`elapsed_ms` 累加服务端处理时间，`returned_bytes` 累加返回的文本字节。`ap_call` 只计一次外层调用。不要把这张表与 `rows` 相加。要单独验一项任务，为该任务的 MCP 服务和统计命令设置同一个空的 `AP_HOME` 目录，放在版本库外。任务总耗时、验收和宿主其他工具仍需分别核对。
 
 ## 给维护者的复验路径
 
