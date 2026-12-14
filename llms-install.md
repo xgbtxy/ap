@@ -2,6 +2,8 @@
 
 ap is a local CLI and MCP server for coding agents. It can read documents, trace callers and retrieve the original lines behind a test failure. The registry name is `io.github.xgbtxy/ap`. See the [English](docs/PLAYBOOK.md) or [Chinese](docs/PLAYBOOK.zh-CN.md) guide for terminal use and optional setup.
 
+For client-specific commands and a first task, see [Codex](docs/PLAYBOOK.md#codex), [Antigravity](docs/PLAYBOOK.md#antigravity) or [Pi + DeepSeek](docs/PLAYBOOK.md#pi--deepseek). Use one connection method. Confirm an existing server named `ap` before changing its configuration.
+
 ## 1. Choose the executable or the container
 
 - **Native.** Download the [v3.0.0 archive](https://github.com/xgbtxy/ap/releases/tag/v3.0.0) for your operating system and architecture. Check it against `SHA256SUMS` and unpack it. The same executable provides the CLI and MCP. Package managers can lag behind the release.

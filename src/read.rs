@@ -212,13 +212,44 @@ fn xre() -> &'static XmlRegexes {
 }
 
 fn unescape_xml(s: &str) -> String {
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&#10;", "\n")
-        .replace("&#13;", "")
-        .replace("&amp;", "&")
+    if !s.contains('&') {
+        return s.to_owned();
+    }
+    // Spreadsheet writers may store every non-ASCII letter as a reference.
+    // Match the input once so an escaped literal such as &amp;#65; stays literal.
+    static ENTITY: OnceLock<Regex> = OnceLock::new();
+    let entity = ENTITY.get_or_init(|| {
+        Regex::new(r"&(?:lt|gt|quot|apos|amp|#(?:[0-9]+|x[0-9a-fA-F]+));").unwrap()
+    });
+    let mut out = String::with_capacity(s.len());
+    let mut start = 0;
+    for m in entity.find_iter(s) {
+        out.push_str(&s[start..m.start()]);
+        let name = &s[m.start() + 1..m.end() - 1];
+        let decoded = match name {
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "amp" => Some('&'),
+            _ => {
+                let value = match name.strip_prefix("#x") {
+                    Some(hex) => u32::from_str_radix(hex, 16),
+                    None => name[1..].parse(),
+                };
+                value.ok().and_then(char::from_u32)
+            }
+        };
+        match decoded {
+            Some('\r') => {} // Preserve the existing CRLF normalization.
+            Some(c @ ('\t' | '\n')) => out.push(c),
+            Some(c) if !c.is_control() && !matches!(c, '\u{fffe}' | '\u{ffff}') => out.push(c),
+            _ => out.push_str(m.as_str()),
+        }
+        start = m.end();
+    }
+    out.push_str(&s[start..]);
+    out
 }
 
 pub fn decode_any_bytes(raw: &[u8]) -> (String, &'static str, u32) {
@@ -2921,6 +2952,44 @@ fn read_single_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn office_xml_character_references_decode_once() {
+        assert_eq!(
+            unescape_xml("&#31034;&#20363;&#35774;&#22791; &#x1F4C8;"),
+            "示例设备 📈"
+        );
+        assert_eq!(
+            unescape_xml("&amp;#31034; &#38;lt; &#x26;amp; &lt;&gt;&quot;&apos;"),
+            "&#31034; &lt; &amp; <>\"'"
+        );
+        assert_eq!(unescape_xml("a&#13;&#10;b&#x9;c"), "a\nb\tc");
+        let invalid = "&#; &#x; &#xD800; &#0; &#x1b; &#xFFFE; &#1114112; &#99999999999; &#65";
+        assert_eq!(unescape_xml(invalid), invalid);
+    }
+
+    #[test]
+    fn xlsx_decodes_numeric_references_in_inline_and_shared_strings() {
+        use std::io::Write;
+        use zip::{write::SimpleFileOptions, ZipWriter};
+
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = SimpleFileOptions::default();
+        zip.start_file("xl/sharedStrings.xml", opts).unwrap();
+        zip.write_all(b"<sst><si><t>&#x62A5;&#20215;</t></si></sst>")
+            .unwrap();
+        zip.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+        zip.write_all(
+            br#"<worksheet><sheetData><row r="1">
+            <c r="A1" t="inlineStr"><is><t>&#31034;&#20363;&#35774;&#22791;</t></is></c>
+            <c r="B1" t="s"><v>0</v></c><c r="C1"><v>5200</v></c>
+        </row></sheetData></worksheet>"#,
+        )
+        .unwrap();
+        let bytes = zip.finish().unwrap().into_inner();
+        let sheets = extract_xlsx_sheets_raw(&bytes).unwrap();
+        assert_eq!(sheets[0].1[0], ["示例设备", "报价", "5200"]);
+    }
 
     #[test]
     fn read_cli_start_end_synthesis_validation_and_lines_compat() {

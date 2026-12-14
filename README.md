@@ -2,12 +2,13 @@
 
 **English** · [简体中文](README.zh-CN.md) · [Download v3.0.0](https://github.com/xgbtxy/ap/releases/tag/v3.0.0) · [Measurements](docs/BENCHMARKS.md) · [Process RSI](#make-the-improvement-reusable)
 
-**ap is a local toolkit for coding agents like Codex, Pi and OpenCode.**<br>
-Agents call ap (Agent Primitives) through the CLI or MCP to read fewer files, skip one-off scripts and avoid test reruns.
+**Help coding agents read fewer files, skip one-off scripts and avoid test reruns.** ap (Agent Primitives) is a local CLI and MCP server. Pick your agent for setup and a first task.
 
-Ask your agent to fix two failing tests. The last 655 bytes of the sample log show a Python request returning 503 but miss a Rust retry delay that exceeded its limit. In the same 655 bytes, ap's built-in rule also shows the delay (8.2 seconds) and the cap (5 seconds). The agent can fetch nearby lines from the original log. No custom rules needed.
+- **[Codex](docs/PLAYBOOK.md#codex)** · On one app build, tool calls fell **from 23 to 9**. Codex passed the same 6/6 checks 100.7 seconds sooner.
+- **[Antigravity](docs/PLAYBOOK.md#antigravity)** · Compare a Word budget with an Excel quote in one `ap_read` call, without writing a parser.
+- **[Pi + DeepSeek](docs/PLAYBOOK.md#pi--deepseek)** · One full-stack upgrade went from **483 to 271.5 seconds**. Both runs passed 8/8 checks.
 
-**Across 15 historical Windows comparisons, the median reduction in task time was 15.8%.** In one app build, Codex went from 23 tool calls to 9 and passed the same six checks 100.7 seconds sooner.
+Across [15 historical Windows comparisons](docs/BENCHMARKS.md), the median reduction in task time was **15.8%**. The Antigravity example is a local tool check with no timing claim.
 
 [Download, unpack and try it offline](#try-it-with-my-agent) · No API key or agent configuration changes required.<br>
 PowerShell · `.\ap.exe demo`<br>
@@ -22,7 +23,7 @@ macOS / Linux · `./ap demo`
 | Codex · Refactor across 14 files | 151.6 → 96.6 s | **55 s** | 7/7 → 7/7 |
 | Codex · Read Word, Excel and a GBK CSV | 70.5 → 46.5 s | **24 s** | 5/5 → 5/5 |
 | Codex · Upgrade a full-stack app | 333.6 → 294.3 s | **39.3 s** | 8/8 → 8/8 |
-| Pi · Upgrade a full-stack app | 483 → 271.5 s | **211.5 s** | 8/8 → 8/8 |
+| Pi + DeepSeek · Upgrade a full-stack app | 483 → 271.5 s | **211.5 s** | 8/8 → 8/8 |
 | OpenCode · Build from a one-sentence brief | 430.2 → 182.4 s | **247.8 s** | 7/8 → 8/8 |
 
 - **Do fewer calls save as much time?** On the Codex full-stack upgrade, calls dropped from 24 to 11 while elapsed time fell by 11.8%.
@@ -42,7 +43,7 @@ In the unpacked directory run this in PowerShell. On Linux or macOS use `./ap de
 .\ap.exe demo
 ```
 
-The [67-line fixture](mods/tools/cargo-pytest-sieve/fixtures/before.txt) contains a Rust failure and a Python failure. The original is 2,641 bytes. The standard digest is 762 bytes. The Cargo / pytest rule returns **655 bytes, 75.2% less than the original**. Both digests retain both test names, the source location and the assertion. Both archives match the original byte for byte. Output size alone cannot predict cost or task time.
+The [67-line fixture](mods/tools/cargo-pytest-sieve/fixtures/before.txt) contains a Rust failure and a Python failure. The original is 2,641 bytes. The standard digest is 762 bytes. The Cargo / pytest rule returns **655 bytes, 75.2% less than the original**. The last 655 bytes show the Python 503 response but miss a Rust retry delay of 8.2 seconds against a 5-second cap. Both digests show both failures. Both archives match the original byte for byte. Output size alone cannot predict cost or task time.
 
 **What if the error changes?** The v3.0.0 rule can mistake a Rust panic message starting with `Checking` for build progress. On that release, start with the default digest and check the archive if needed. Main adds a guard for this case. Run `cargo run --locked --bin ap -- demo` from source for the equal-byte comparison or [test two builds against the same repair criteria](docs/REPLAY.md#check-the-fix-before-comparing-speed).
 
@@ -100,7 +101,7 @@ We call this approach **process RSI (recursive self-improvement)**. Turn rework 
 | Layer | Where to start | How to check it |
 |---|---|---|
 | Execution | Run a command with `ap exec`, map code with `ap atlas`, restore edits with snapshots using `ap undo` | [Read a UTF-8 file in Windows PowerShell](docs/REPLAY.md#read-a-utf-8-file-in-windows-powershell) and check both content and exit code |
-| Harness × model | Start with `ap mcp --profile core`. Explore [Codex](mods/harnesses/codex/), [Pi](docs/PI_RUNTIME.md), [Antigravity](mods/harnesses/antigravity/), [other harnesses](mods/harnesses/) and [model presets](mods/packs/) | Set `AP_HARNESS` and `AP_MODEL_FAMILY` in your launcher. `ap gain --observed` groups recorded calls by these caller-supplied labels |
+| Harness × model | Start with `ap mcp --profile core`. Explore [Codex](mods/harnesses/codex/), [Antigravity](mods/harnesses/antigravity/), [Pi](docs/PI_RUNTIME.md) + [DeepSeek](mods/packs/deepseek/), [other harnesses](mods/harnesses/) and [model presets](mods/packs/) | Set `AP_HARNESS` and `AP_MODEL_FAMILY` in your launcher. `ap gain --observed` groups recorded calls by these caller-supplied labels |
 | Everyday tools | Write a [tool rule](mods/tools/) for Git, a build or your team's CLI. Exercise positive and negative cases with `ap mod verify` | Use `--compare` and check how often the rule wins and how many extra bytes it saves. Omit the flag to turn it off |
 
 **Want to contribute?** Start with synthetic input, evidence that must survive and a similar case that should stay untouched. Try the [Git rule](mods/tools/git-compact/) from a source checkout. Installation writes to the current directory's `.ap` folder and leaves normal Git commands alone.
