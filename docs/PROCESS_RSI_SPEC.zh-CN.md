@@ -64,6 +64,10 @@ ap gain [--json] [--reset] [--since-hours <N>] [--home <DIR>]
 
 `mcp` 与 `rows` 分开，按已知的顶层工具名、宿主和模型家族汇总 `calls`、`failed`、`previews`、`elapsed_ms` 和 `returned_bytes`。只统计已落盘且带有成功状态的 MCP 事件。`previews` 是成功的直接 `ap_edit` 预览次数，包含在 `calls` 中。[复验一个编辑任务](REPLAY.zh-CN.md#预览一次中文改动再交接)。
 
+本分支的 `timings` 按显式来源标签、命令或工具名汇总 `exec`、sieve 操作和已知顶层 MCP 工具。它与另两张表有重叠。只统计同时有 `ms` 和 `ok` 的记录，0 毫秒有效。分位数采用最近秩。`nonzero` 表示未成功次数，`slow_nonzero` 表示其中达到 `slow` 门槛的次数，含恰好等于 `slow_ms` 的记录，门槛目前为 30000 毫秒。旧记录中占位字节不影响耗时统计。
+
+已测量的 sieve 摘要新增 `sieve_timing.action`（`run` 或 `pipe`），仅 `run` 记录 `capture_ms`。`breakdown` 只统计有完整分段且采集时间不超过总耗时的记录。每条记录将耗时减去采集时间，累加到 `processing_ms`，不含写统计日志和最终打印。缺少分段时省略该字段。[复验一次运行](REPLAY.zh-CN.md#时间花在哪了)。
+
 ## 3. 本地零遥测摩擦挖掘器（`ap mine`）
 
 实现位于 `src/mine.rs`。

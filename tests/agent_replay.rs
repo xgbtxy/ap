@@ -737,6 +737,195 @@ fn pytest_parametrized_failures_count_once_and_unrelated_prose_stays_generic() {
 }
 
 #[test]
+fn mcp_discovery_distinguishes_static_resources_from_templates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut server = command(tmp.path())
+        .args(["mcp", "--profile", "core"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let requests = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"resources/list"}
+{"jsonrpc":"2.0","id":"templates","method":"resources/templates/list","params":{}}
+{"jsonrpc":"2.0","id":3,"method":"resources/templates/list"}
+{"jsonrpc":"2.0","id":4,"method":"resources/unknown"}
+{"jsonrpc":"2.0","id":5,"method":"ping"}
+"#;
+    server.stdin.take().unwrap().write_all(requests).unwrap();
+    let out = server.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let replies = serde_json::Deserializer::from_slice(&out.stdout)
+        .into_iter::<Value>()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(replies.len(), 6);
+    assert!(replies[0]["result"]["capabilities"]["resources"].is_object());
+    assert_eq!(
+        replies[1]["result"]["resources"].as_array().unwrap().len(),
+        3
+    );
+    for (reply, id) in replies[2..4]
+        .iter()
+        .zip([Value::from("templates"), Value::from(3)])
+    {
+        assert_eq!(
+            reply,
+            &serde_json::json!({
+                "jsonrpc":"2.0", "id":id, "result":{"resourceTemplates":[]}
+            })
+        );
+    }
+    assert_eq!(replies[4]["error"]["code"], -32601);
+    assert_eq!(replies[5]["result"], serde_json::json!({}));
+}
+
+#[test]
+fn observed_timings_keep_legacy_waits_out_of_byte_savings() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let event = |kind: &str, note: &str, ms: u64| {
+        json!({
+            "ts":ts,"kind":kind,"note":note,"raw_bytes":0,"out_bytes":0,
+            "guards":0,"win_heals":0,"ok":ms!=60_000,"ms":ms
+        })
+    };
+    let mut events: Vec<_> = (0..18)
+        .chain([30_000, 60_000])
+        .map(|ms| event("sieve", "run", ms))
+        .collect();
+    let mut legacy = event("sieve", "passthrough", 6);
+    legacy["raw_bytes"] = json!(100);
+    let mut edit = event("mcp", "ap_edit.preview", 0);
+    edit["harness"] = json!("codex");
+    let mut untimed = edit.clone();
+    untimed.as_object_mut().unwrap().remove("ms");
+    let mut unknown_outcome = event("sieve", "run", 70_000);
+    unknown_outcome.as_object_mut().unwrap().remove("ok");
+    let mut expired = event("sieve", "run", 90_000);
+    expired["ts"] = json!(ts - 7200);
+    let mut other = event("exec", "private-marker", 1);
+    other["harness"] = json!("private-marker");
+    other["model_family"] = json!("private-marker");
+    events.extend([
+        legacy,
+        edit,
+        untimed,
+        unknown_outcome,
+        expired,
+        other,
+        event("mcp", "private-marker", 42),
+        event("sieve", "private-marker", 33),
+    ]);
+    std::fs::create_dir(d.join("stats")).unwrap();
+    let data = events
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(d.join("stats/stats.jsonl"), data).unwrap();
+    let report = json(
+        command(d)
+            .args(["gain", "--observed", "--since-hours", "1", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert!(!report.to_string().contains("private-marker"));
+    let rows = report["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows.iter().find(|r| r["command"] == "sieve").unwrap()["calls"],
+        1
+    );
+    assert_eq!(report["mcp"][0]["calls"], 2);
+    let timings = report["timings"].as_array().unwrap();
+    assert_eq!(timings.len(), 4);
+    let run = timings
+        .iter()
+        .find(|r| r["command"] == "sieve run")
+        .unwrap();
+    assert_eq!(run["harness"], "unattributed");
+    assert_eq!(run["calls"], 20);
+    assert_eq!(run["p50_ms"], 9);
+    assert_eq!(run["p95_ms"], 30_000);
+    assert_eq!(run["slow"], 2);
+    assert_eq!(run["slow_nonzero"], 1);
+    assert_eq!(run["nonzero"], 1);
+    assert!(run.get("breakdown").is_none());
+    let edit = timings.iter().find(|r| r["command"] == "ap_edit").unwrap();
+    assert_eq!(edit["calls"], 1);
+    assert_eq!(edit["p95_ms"], 0);
+    assert_eq!(edit["harness"], "codex");
+    assert!(timings.iter().any(|r| r["command"] == "sieve"));
+    let human = command(d)
+        .args(["gain", "--observed", "--since-hours", "1"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(human.stdout).unwrap();
+    assert!(text.contains("sieve run") && text.contains("30000") && text.contains("AP_HARNESS"));
+    assert!(!text.contains("private-marker"));
+}
+
+#[test]
+fn observed_separates_sieve_capture_from_processing_without_storing_arguments() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let first = pipe(d, &[], b"example");
+    let id = first["id"].as_str().unwrap();
+    assert!(command(d)
+        .args(["sieve", "peek", id])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let o = command(d)
+        .args([
+            "sieve",
+            "run",
+            "--json",
+            "--",
+            env!("CARGO_BIN_EXE_ap"),
+            "unrecognized-private-marker",
+        ])
+        .env("AP_HARNESS", "pi")
+        .env("AP_MODEL_FAMILY", "deepseek")
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    let result: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_ne!(result["exit_code"], 0);
+    let journal = std::fs::read_to_string(d.join("stats/stats.jsonl")).unwrap();
+    assert!(!journal.contains("unrecognized-private-marker"));
+    let report = json(
+        command(d)
+            .args(["gain", "--observed", "--json"])
+            .output()
+            .unwrap(),
+    );
+    let rows = report["timings"].as_array().unwrap();
+    let run = rows.iter().find(|r| r["command"] == "sieve run").unwrap();
+    assert_eq!(run["model_family"], "deepseek");
+    assert_eq!(run["nonzero"], 1);
+    let parts = &run["breakdown"];
+    assert_eq!(parts["calls"], 1);
+    assert_eq!(
+        parts["capture_ms"].as_u64().unwrap() + parts["processing_ms"].as_u64().unwrap(),
+        run["p50_ms"].as_u64().unwrap()
+    );
+    for name in ["sieve pipe", "sieve peek"] {
+        let row = rows.iter().find(|r| r["command"] == name).unwrap();
+        assert_eq!(row["calls"], 1);
+        assert!(row.get("breakdown").is_none());
+    }
+}
+
+#[test]
 fn observed_groups_only_explicit_dsh_activity() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();

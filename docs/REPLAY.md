@@ -219,6 +219,21 @@ Set these in the appropriate launcher's child environment. Unknown or missing va
 
 The separate `mcp` table groups recorded top-level ap tool calls by harness, model family and tool. `calls` includes failures and previews. `failed` counts failures and `previews` counts successful direct `ap_edit` previews. `elapsed_ms` sums server processing time and `returned_bytes` sums response text bytes. An `ap_call` dispatch counts once under its outer name. Do not add this table to `rows`. To isolate a task, point its MCP server and reporting CLI at the same fresh `AP_HOME` outside the repository. Measure task time, acceptance and other host tools separately.
 
+## Where did the time go?
+
+Build from this branch for `timings`. Start in a scratch directory. For a real project replace `ap --version` with its test command.
+
+```sh
+ap sieve run -- ap --version
+ap gain --observed --since-hours 1 --json
+```
+
+Find `sieve run` in `timings`. Check `calls` before reading p50 or p95. A single call has identical percentiles. `slow` counts calls taking at least 30 seconds. `slow_nonzero` counts unsuccessful calls in that subset, including failed tests.
+
+For runs with phase data, `breakdown.capture_ms` totals time launching the command and collecting its output. `processing_ms` totals the remaining time through digest creation, including setup and archiving. Compare those two totals over `breakdown.calls`. If capture dominates, start with the command. If processing dominates, try the same non-sensitive output through `ap sieve pipe` and check archive time separately.
+
+Older records may contribute timings without contributing bytes or a breakdown. A plain `sieve` row means the original action is unknown. A tool name such as `ap_read` measures server work only. Never add these counts to `mcp` or `rows`. [Set client labels](PLAYBOOK.md#label-calls-by-client) for future calls. Unlabelled history stays `unattributed`.
+
 ## Maintainer checks
 
 ```sh

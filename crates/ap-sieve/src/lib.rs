@@ -4396,6 +4396,32 @@ pub fn run_cli_with(
     load: fn(&str) -> Result<ToolFilter, String>,
     mut observe: impl FnMut(&SieveResult),
 ) -> i32 {
+    run_cli_with_timing(args, load, |result, _| observe(result))
+}
+
+// Reuse the captured buffer, including for stderr-only commands. The separator
+// also prevents UTF-8 sequences from spanning the two independent streams.
+fn join_output(mut stdout: Vec<u8>, stderr: Vec<u8>) -> Vec<u8> {
+    if stdout.is_empty() {
+        return stderr;
+    }
+    if !stderr.is_empty() {
+        let separate = !stdout.ends_with(b"\n");
+        stdout.reserve_exact(stderr.len() + usize::from(separate));
+        if separate {
+            stdout.push(b'\n');
+        }
+        stdout.extend_from_slice(&stderr);
+    }
+    stdout
+}
+
+/// As in `run_cli_with`, with the wait for command output (None for stdin).
+pub fn run_cli_with_timing(
+    args: &[String],
+    load: fn(&str) -> Result<ToolFilter, String>,
+    mut observe: impl FnMut(&SieveResult, Option<Duration>),
+) -> i32 {
     let norm_args = normalize_sieve_cli_args(args);
     let cli = match Cli::try_parse_from(&norm_args) {
         Ok(c) => c,
@@ -4468,15 +4494,10 @@ pub fn run_cli_with(
                     return 127;
                 }
             };
-            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let mut combined = String::from_utf8_lossy(&out.stdout).to_string();
-            let stderr_s = String::from_utf8_lossy(&out.stderr);
-            if !stderr_s.is_empty() {
-                if !combined.is_empty() && !combined.ends_with('\n') {
-                    combined.push('\n');
-                }
-                combined.push_str(&stderr_s);
-            }
+            let capture = t0.elapsed();
+            let elapsed_ms = capture.as_secs_f64() * 1000.0;
+            let bytes = join_output(out.stdout, out.stderr);
+            let combined = String::from_utf8_lossy(&bytes);
             let code = out.status.code().unwrap_or(1);
             let label = clean_cmd
                 .iter()
@@ -4485,7 +4506,7 @@ pub fn run_cli_with(
                 .collect::<Vec<_>>()
                 .join(" ");
             let res = plan.digest(&store, &combined, &label, code, elapsed_ms, inline_budget);
-            observe(&res);
+            observe(&res, Some(capture));
             print_digest(&res, as_json);
             code
         }
@@ -4561,7 +4582,7 @@ pub fn run_cli_with(
                 }
             }
             let res = plan.digest(&store, &raw, &label, 0, 0.0, inline_budget);
-            observe(&res);
+            observe(&res, None);
             print_digest(&res, as_json);
             0
         }
@@ -5015,6 +5036,21 @@ pub fn run_cli_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_output_reuses_single_streams_and_preserves_lossy_boundaries() {
+        let bytes = vec![b'a'; 8192];
+        let ptr = bytes.as_ptr();
+        let out = join_output(bytes, Vec::new());
+        assert_eq!(out.as_ptr(), ptr);
+        let out = join_output(Vec::new(), out);
+        assert_eq!(out.as_ptr(), ptr);
+        assert_eq!(join_output(b"a\r\n".to_vec(), b"b".to_vec()), b"a\r\nb");
+        assert_eq!(join_output(b"a".to_vec(), b"b".to_vec()), b"a\nb");
+        assert_eq!(join_output(Vec::new(), Vec::new()), b"");
+        let malformed = join_output(vec![0xc3], vec![0xa9]);
+        assert_eq!(String::from_utf8_lossy(&malformed), "\u{fffd}\n\u{fffd}");
+    }
 
     #[test]
     fn pytest_footer_counts_errors_separately_in_quiet_and_verbose_runs() {

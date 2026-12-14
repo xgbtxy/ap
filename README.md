@@ -69,7 +69,7 @@ Real commands retain their normal side effects, including file writes and networ
 ## Measure the difference on your project
 
 - **Task outcome.** Start with two clean copies of the same project. Keep the model, prompt and acceptance checks fixed. Compare checks first, then total time, tool calls and reruns. Repeat in alternating order to reduce cache and run-order effects.
-- **Log output.** `ap gain --observed --since-hours 24` shows how often the shorter candidate was selected in recorded comparisons and how many bytes it saved over the standard digest. Get whole-task time and total tool calls from your agent's own records.
+- **Log output.** `ap gain --observed --since-hours 24` shows how often the shorter candidate was selected in recorded comparisons and how many bytes it saved over the standard digest. Get whole-task time and total tool calls from your agent's own records. On a build from this branch [check p95 and split command wait from digest processing](docs/REPLAY.md#where-did-the-time-go).
 - **Check what your agent used.** [Preview an edit, read it back and hand it off](docs/REPLAY.md#preview-an-edit-and-hand-it-off) on a build from this branch. The `mcp` table in `ap gain --observed --json` shows calls, failures and successful previews per tool.
 
 <details>

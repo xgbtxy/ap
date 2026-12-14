@@ -79,6 +79,20 @@ pi mcp list
 
 `ap doctor --json` 检查默认用户配置里直接启动 `ap mcp` 的条目。`wired_mcp_count` 按客户端计数。看 `adapter_layers.wired_harnesses[].mcp_entries` 能发现重复配置，`adapter_layers.mcp_config_issues` 会标出禁用、无法读取或解析的配置。项目级配置、自定义配置目录和包装脚本请在客户端确认。仅用 MCP 无需安装 Pi 加速扩展。
 
+### 按客户端标记调用
+
+想看哪一端在用 ap，首次添加服务时可用下面对应的**一行**替换前面的添加命令。已有 `ap` 的话，把相同的环境变量写到已有服务里，避免重复注册。Pi 经常换模型就省掉第二个标签。设置标签不会切换模型。
+
+```sh
+codex mcp add ap --env AP_HARNESS=codex -- ap mcp --profile core
+agy mcp add --env AP_HARNESS=antigravity ap -- ap mcp --profile core
+pi mcp add ap --env AP_HARNESS=pi --env AP_MODEL_FAMILY=deepseek -- ap mcp --profile core
+```
+
+重启服务，调用一次真实工具，然后[查看耗时](REPLAY.zh-CN.md#时间花在哪了)。这些变量只传给 MCP 服务。另行启动的 ap 命令需要在各自的启动器里设置。要撤销，移除变量并重启服务。
+
+用本分支构建的 `core` 接入 Codex app-server，可列出 11 个工具、3 个固定资源和 0 个模板。`resourceTemplates` 为空是正常结果。如果 `resources/templates/list` 返回 `-32601`，先检查客户端启动的是哪份 ap。资源发现请求不计入工具调用。
+
 ### DeepSeek Harness
 
 如果当前配置已有 [DSH 官方 MCP 客户端](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/mcp/mcp-client/README.md)，在 `cordis.yml` 的插件列表中加下面这一项。使用 [MCP Manager](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/mcp/mcp-manager/README.md) 时，在管理器里添加名为 `ap` 的服务，填入对应启动参数即可，不要重复添加插件。客户端找不到 `ap` 时，把 `command` 换成程序完整路径。
