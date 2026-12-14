@@ -2,7 +2,7 @@
 
 [English](./PLAYBOOK.md) · [简体中文](./PLAYBOOK.zh-CN.md) · [Home](../README.md) · [Replay guide](./REPLAY.md) · [Architecture](./ARCHITECTURE.md)
 
-**ap (Agent Primitives) is a local CLI and MCP server.** An agent can call it to find callers, read documents or inspect a failed test. Start with the [latest archive for your platform](https://github.com/xgbtxy/ap/releases/latest) and check `SHA256SUMS`. The CLI and MCP server use the same executable.
+**ap (Agent Primitives) is a local CLI and MCP server.** An agent can call it to find callers, read documents or inspect a failed test. Start with the [v3.0.1 archive for your platform](https://github.com/xgbtxy/ap/releases/tag/v3.0.1) and check `SHA256SUMS`. The CLI and MCP server use the same executable.
 
 ## 1. Try a task before changing any settings
 

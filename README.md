@@ -4,7 +4,7 @@
 
 **Run your tests once.** ap is a local CLI and MCP server. It gives your agent the errors first and saves the full log. The agent can fetch nearby lines without rerunning the suite.
 
-**[Download ap](#try-it-with-my-agent)** and unpack it. Try the demo offline without an API key or agent setup.<br>
+**[Download v3.0.1](#try-it-with-my-agent)** and unpack it. Try the demo offline without an API key or agent setup.<br>
 PowerShell · `.\ap.exe demo`<br>
 macOS / Linux · `./ap demo`
 
@@ -16,9 +16,9 @@ The [sample log](mods/tools/cargo-pytest-sieve/fixtures/before.txt) has two fail
 
 ## Try it with my agent
 
-Unpack the [latest release](https://github.com/xgbtxy/ap/releases/latest) for your platform. The single executable runs without Rust.
+Unpack the [v3.0.1 release](https://github.com/xgbtxy/ap/releases/tag/v3.0.1) for your platform. The single executable runs without Rust.
 
-[Windows x64](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-pc-windows-msvc.zip) · Linux [x64](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-unknown-linux-musl.tar.gz) / [ARM64](https://github.com/xgbtxy/ap/releases/latest/download/ap-aarch64-unknown-linux-gnu.tar.gz) · macOS [Apple Silicon](https://github.com/xgbtxy/ap/releases/latest/download/ap-aarch64-apple-darwin.tar.gz) / [Intel](https://github.com/xgbtxy/ap/releases/latest/download/ap-x86_64-apple-darwin.tar.gz) · [SHA256SUMS](https://github.com/xgbtxy/ap/releases/latest/download/SHA256SUMS)
+[Windows x64](https://github.com/xgbtxy/ap/releases/download/v3.0.1/ap-x86_64-pc-windows-msvc.zip) · Linux [x64](https://github.com/xgbtxy/ap/releases/download/v3.0.1/ap-x86_64-unknown-linux-musl.tar.gz) / [ARM64](https://github.com/xgbtxy/ap/releases/download/v3.0.1/ap-aarch64-unknown-linux-gnu.tar.gz) · macOS [Apple Silicon](https://github.com/xgbtxy/ap/releases/download/v3.0.1/ap-aarch64-apple-darwin.tar.gz) / [Intel](https://github.com/xgbtxy/ap/releases/download/v3.0.1/ap-x86_64-apple-darwin.tar.gz) · [SHA256SUMS](https://github.com/xgbtxy/ap/releases/download/v3.0.1/SHA256SUMS)
 
 The demo uses a built-in log and removes its temporary archives. To try a real project, put `ap` on your shell's PATH or use its full path. Give your agent the command for your project.
 
