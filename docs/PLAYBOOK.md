@@ -18,6 +18,59 @@ ap sieve run --compare builtin:cargo-pytest-sieve -- cargo test
 
 A failing test still produces a nonzero exit code. Look for a test name, the error and the archive ID. For a diagnostic marked `L110`, use `ap sieve peek ID --lines 103:118` with the returned ID. Adjust the range for your log. `L110` refers to the original log, not a source file. A short log can pass through unchanged. The command runs real tests and stores their output locally. Keep `SIEVE_HOME` outside version control.
 
+## Connect one MCP client
+
+[Codex](#codex) · [Antigravity](#antigravity) · [Pi + DeepSeek](#pi--deepseek)
+
+Run only the block for your client. It writes user settings. Check for an existing server named `ap` before adding one to avoid overwriting it. If the client cannot find `ap`, replace the `ap` after `--` with the quoted full path to the executable. Start a new session in your project and adapt the filenames.
+
+### Codex
+
+Check that [Codex CLI](https://developers.openai.com/codex/mcp/) has no user entry called `ap`, then add the server and check the list. If needed, replace `ap` after `--` with its full path.
+
+```sh
+codex mcp add ap -- ap mcp --profile core
+codex mcp list
+```
+
+> I plan to add a parameter to calculate_total. Use ap_search to find the definition and possible call sites. Leave the files unchanged.
+
+One search in a two-file example found the definition in `total.py` and a call in `cart.py`. Check that the text matches refer to the same function. To remove the new entry, run `codex mcp remove ap`.
+
+### Antigravity
+
+Check that [Antigravity CLI](https://antigravity.google/docs/mcp/) has no user entry called `ap`, then add the server and look for `enabled`. If needed, replace `ap` after `--` with its full path.
+
+```sh
+agy mcp add ap -- ap mcp --profile core
+agy mcp list
+```
+
+If you only use the IDE, open **MCP Servers → Manage MCP Servers → View raw config** in the agent sidebar. Merge the `ap` entry from the [JSON below](#use-mcp-over-stdio). Choose one setup method.
+
+> Read brief.docx and quote.xlsx together in one ap_read call. Give me the budget cap, the quote and the difference. Name the source file for each amount.
+
+In a local example, passing both filenames in `targets` returned the 5,000 yuan Word budget and 5,200 yuan Excel quote in one call. The agent should report 200 yuan over budget. v3.0.0 can show numeric character references in place of Chinese text in some spreadsheets. Main fixes this. To disconnect, use `agy mcp remove ap` or delete only the entry you added manually.
+
+### Pi + DeepSeek
+
+In Pi, use `/model` to choose a [DeepSeek model](https://docs.pi.dev/latest/providers) you have set up. Adding ap leaves the model selection alone and requires no Pi patches.
+
+Check that [Pi](https://docs.pi.dev/latest/mcp) has no user entry called `ap` before you add one. If needed, replace `ap` after `--` with its full path. `pi mcp list` connects to enabled servers. Check that `ap` is connected and offers `ap_sieve`.
+
+```sh
+pi mcp add ap -- ap mcp --profile core
+pi mcp list
+```
+
+Run `ap demo --sample | ap sieve pipe --json` on the same computer. Replace `ID` below with the returned `id`. Use the same local archive directory in the terminal and Pi.
+
+> Use ap_sieve with the peek action to read lines 48 through 51 of archive ID. Report the Rust retry delay and its cap without running the tests again.
+
+Look for `backoff 8200ms exceeded cap 5000ms`. Verify it yourself with `ap sieve peek ID --lines 48:51`. Remove the server with `pi mcp remove ap`.
+
+**What we checked.** We added, listed and removed the server in disposable Windows profiles using Codex CLI 0.177.3, Antigravity CLI 1.5.28 and Pi 1.9.0. We replayed the tool calls above directly over stdio with each saved configuration. Pi also connected and listed 11 tools. No model or IDE session was involved. The [historical task comparisons](BENCHMARKS.md) include separate Pi runs with `deepseek-flash`.
+
 ### Use MCP over stdio
 
 Set your client's command to the path of the executable. Pass `mcp`, `--profile` and `core` as three arguments. For a client that uses `mcpServers` JSON and can find `ap` on PATH, the entry looks like this.

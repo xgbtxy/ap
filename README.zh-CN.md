@@ -2,12 +2,13 @@
 
 [English](README.md) · **简体中文** · [下载 v3.0.0](https://github.com/xgbtxy/ap/releases/tag/v3.0.0) · [实测](docs/BENCHMARKS.md) · [过程 RSI](#让下一次任务也受益)
 
-**ap 是给 Codex、Pi、OpenCode 等编程 Agent 用的本地工具箱。**<br>
-Agent 通过命令行（CLI）或 MCP 调用 ap（Agent Primitives），可以少翻文件、少写临时脚本、少重跑测试。
+**让编程 Agent 少翻文件、少写脚本、少重跑测试。** ap（Agent Primitives）是本地工具箱，支持命令行（CLI）和 MCP。点你用的 Agent，查看接入命令和第一条任务。
 
-比如让 Agent 修两个没过的测试。只看示例日志的最后 655 字节，它能看到 Python 请求返回了 503，却看不到 Rust 的重试等待时间超限。用 ap 的内置规则，同样 655 字节，还能看到等了 8.2 秒、上限是 5 秒。需要上下文就按行回读，不用自己写规则。
+- **[Codex](docs/PLAYBOOK.zh-CN.md#codex)** · 从零开发同一个应用，工具调用从 **23 次降到 9 次**，少等 100.7 秒，两次验收均为 6/6。
+- **[Antigravity](docs/PLAYBOOK.zh-CN.md#antigravity)** · 核对预算时，一次 `ap_read` 就能读出 Word 的预算和 Excel 的报价，省去写解析脚本。
+- **[Pi + DeepSeek](docs/PLAYBOOK.zh-CN.md#pi--deepseek)** · 一次全栈升级从 **483 秒缩短到 271.5 秒**，两次验收均为 8/8。
 
-**15 组 Windows 历史对照中，任务耗时降幅的中位数是 15.8%。** 其中一次，Codex 从零开发应用，工具调用从 23 次降到 9 次，提前 100.7 秒通过同样的 6 项验收。
+[15 组 Windows 历史对照](docs/BENCHMARKS.md)的任务耗时降幅中位数为 **15.8%**。Antigravity 示例验证了本地工具调用，未计时。
 
 [下载解压，离线试一次](#让我的-agent-试一次) · 无需 API Key，不改 Agent 配置。<br>
 PowerShell　`.\ap.exe demo --zh`<br>
@@ -22,7 +23,7 @@ macOS / Linux　`./ap demo --zh`
 | Codex · 跨 14 个文件重构 | 151.6 → 96.6 秒 | **55 秒** | 7/7 → 7/7 |
 | Codex · 读 Word、Excel 和 GBK CSV | 70.5 → 46.5 秒 | **24 秒** | 5/5 → 5/5 |
 | Codex · 升级全栈项目 | 333.6 → 294.3 秒 | **39.3 秒** | 8/8 → 8/8 |
-| Pi · 升级全栈项目 | 483 → 271.5 秒 | **211.5 秒** | 8/8 → 8/8 |
+| Pi + DeepSeek · 升级全栈项目 | 483 → 271.5 秒 | **211.5 秒** | 8/8 → 8/8 |
 | OpenCode · 按一句话需求开发 | 430.2 → 182.4 秒 | **247.8 秒** | 7/8 → 8/8 |
 
 - **少调几次工具，能快多少？** Codex 升级全栈项目时，调用从 24 次降到 11 次，耗时缩短了 11.8%。
@@ -42,7 +43,7 @@ macOS / Linux　`./ap demo --zh`
 .\ap.exe demo --zh
 ```
 
-[内置的 67 行测试日志](mods/tools/cargo-pytest-sieve/fixtures/before.txt)里，Rust 和 Python 各失败一次。原文 2,641 字节，默认摘要 762 字节，选用 Cargo / pytest 规则后 **655 字节，较原文少 75.2%**。两个失败名、源码位置和断言都保留，两个归档都与原文逐字节一致。这里测的是输出大小，不能据此换算模型费用或任务耗时。
+[内置的 67 行测试日志](mods/tools/cargo-pytest-sieve/fixtures/before.txt)里，Rust 和 Python 各失败一次。原文 2,641 字节，默认摘要 762 字节，选用 Cargo / pytest 规则后 **655 字节，较原文少 75.2%**。只看最后 655 字节能看到 Python 返回了 503，漏掉了 Rust 重试等了 8.2 秒、上限为 5 秒。两份摘要都保留了两处报错，两个归档都与原文逐字节一致。这里测的是输出大小，不能据此换算模型费用或任务耗时。
 
 **换个报错，原因还在吗？** v3.0.0 的规则可能把 `Checking` 开头的 Rust 报错当成编译进度。用正式版时可先用默认摘要，必要时回读原文。主干增加了这项保护。用 `cargo run --locked --bin ap -- demo --zh` 还能查看相同字节上限下的截取对照。想检验修复效果，可[对两份程序跑同一组验收](docs/REPLAY.zh-CN.md#先验收修复再比速度)。
 
@@ -100,7 +101,7 @@ ap demo --sample | ap sieve pipe --compare builtin:cargo-pytest-sieve --keep "Co
 | 层次 | 可以动手的地方 | 如何确认有用 |
 |---|---|---|
 | 执行基础 | `ap exec` 运行命令，`ap atlas` 看代码结构，`ap undo` 恢复有快照的编辑 | [让 Windows PowerShell 读中文文件](docs/REPLAY.zh-CN.md#在-windows-powershell-里读取-utf-8-文件)，对照原字和退出码 |
-| 宿主（Harness）× 模型 | 选择 [Codex](mods/harnesses/codex/)、[Pi](docs/PI_RUNTIME.zh-CN.md)、[Antigravity](mods/harnesses/antigravity/) 等[宿主接法](mods/harnesses/)和[模型配置模板](mods/packs/)，从 `ap mcp --profile core` 开始 | 在启动器里标记 `AP_HARNESS` 和 `AP_MODEL_FAMILY`，用 `ap gain --observed` 查看真正经过 ap 的调用。标签由调用方提供 |
+| 宿主（Harness）× 模型 | 选择 [Codex](mods/harnesses/codex/)、[Antigravity](mods/harnesses/antigravity/)、[Pi](docs/PI_RUNTIME.zh-CN.md) + [DeepSeek](mods/packs/deepseek/) 等[宿主接法](mods/harnesses/)和[模型配置模板](mods/packs/)，从 `ap mcp --profile core` 开始 | 在启动器里标记 `AP_HARNESS` 和 `AP_MODEL_FAMILY`，用 `ap gain --observed` 查看真正经过 ap 的调用。标签由调用方提供 |
 | 日常工具二开 | 为 Git、构建或团队 CLI 写[工具规则](mods/tools/)，用 `ap mod verify` 跑正反样本 | 用 `--compare` 看它在你的工作里被选中了几次，多省了多少字节。下次省略参数即可停用 |
 
 **想贡献一个改进？** 先给出一段合成输入、必须留下的证据和一个不该改写的反例。可以从 [Git 规则](mods/tools/git-compact/) 入手，在源码目录运行以下命令。安装会在当前目录的 `.ap` 下写入文件，不自动接管 Git。

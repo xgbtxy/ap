@@ -18,6 +18,59 @@ ap sieve run --compare builtin:cargo-pytest-sieve -- cargo test
 
 测试失败时，命令仍返回非零退出码。先看失败用例、报错和归档 ID。比如摘要里有 `L110`，可把实际 ID 代入 `ap sieve peek ID --lines 103:118` 查看前后几行。这里的 `L110` 指原始日志的第 110 行，和源码行号分开看。请按实际行号调整范围。短日志可能原样返回。真实测试会执行，原始输出会在本地归档。请把 `SIEVE_HOME` 设在版本库之外。
 
+## 选一个客户端接入 MCP
+
+[Codex](#codex) · [Antigravity](#antigravity) · [Pi + DeepSeek](#pi--deepseek)
+
+以下命令会写入所选客户端的用户配置。只运行自己需要的一组。如果已有名为 `ap` 的服务，先核对配置，避免覆盖。下文假设客户端能找到 `ap`。否则把 `--` 后的 `ap` 换成带引号的程序完整路径。连接后在项目里开新会话，文件路径按实际项目调整。
+
+### Codex
+
+确认 [Codex CLI](https://developers.openai.com/codex/mcp/) 的用户配置中还没有 `ap`，再添加服务并检查列表。若 `ap` 不在 PATH 中，请把 `--` 后的 `ap` 换成程序完整路径。
+
+```sh
+codex mcp add ap -- ap mcp --profile core
+codex mcp list
+```
+
+> 准备给 calculate_total 加一个参数。先用 ap_search 搜索函数名，列出定义和可能要跟着改的调用位置，先别改文件。
+
+在两份示例源码中，一次搜索就找到了 `total.py` 的定义和 `cart.py` 的调用。文本命中还要核对是否指向同一个函数。移除刚添加的服务用 `codex mcp remove ap`。
+
+### Antigravity
+
+确认 [Antigravity CLI](https://antigravity.google/docs/mcp/) 用户配置中还没有 `ap`，再添加服务并检查是否显示 `enabled`。若 `ap` 不在 PATH 中，请把 `--` 后的 `ap` 换成程序完整路径。
+
+```sh
+agy mcp add ap -- ap mcp --profile core
+agy mcp list
+```
+
+只用 IDE 时，打开 Agent 侧栏的 **MCP Servers → Manage MCP Servers → View raw config**，合并[下方 JSON](#通过-mcp-标准输入输出接入)的 `ap` 条目。两种接法选一种即可。
+
+> 用一次 ap_read 同时读 brief.docx 和 quote.xlsx，列出预算上限、报价和差额，标出各自的文件来源。
+
+本地示例中，`targets` 传入这两个文件名后，工具一次返回 Word 中的 5000 元和 Excel 中的 5200 元。报价超出 200 元，可据此核对 Agent 的回答。v3.0.0 读部分表格时会把中文显示成数字字符引用，主干已修复。断开时用 `agy mcp remove ap`，手动配置的只删除新加的条目。
+
+### Pi + DeepSeek
+
+在 Pi 会话里用 `/model` 选择已配置的 [DeepSeek 模型](https://docs.pi.dev/latest/providers)。接入 ap 不会替你切换模型，也无需给 Pi 打补丁。
+
+确认 [Pi](https://docs.pi.dev/latest/mcp) 用户配置中还没有 `ap`，再添加服务。若 `ap` 不在 PATH 中，请把 `--` 后的 `ap` 换成程序完整路径。`pi mcp list` 会连接已启用的服务，检查 `ap` 是否已连接，工具列表里是否有 `ap_sieve`。
+
+```sh
+pi mcp add ap -- ap mcp --profile core
+pi mcp list
+```
+
+先在同一台机器上运行 `ap demo --sample | ap sieve pipe --json`，从输出中复制真实的 `id` 替换下方的 `ID`。Pi 和终端需要使用同一个本地归档目录。
+
+> 用 ap_sieve 的 peek 读取归档 ID 的第 48 到 51 行。告诉我 Rust 重试等了多久、上限是多少，不要重新跑测试。
+
+原文里应有 `backoff 8200ms exceeded cap 5000ms`。可以用 `ap sieve peek ID --lines 48:51` 自己核对。移除服务用 `pi mcp remove ap`。
+
+**实测范围。** Windows 上用 Codex CLI 0.177.3、Antigravity CLI 1.5.28、Pi 1.9.0 在临时配置中验证了添加、列出和移除。按三份配置分别通过标准输入输出直接回放了上述工具调用。Pi 还连接并列出了 11 个工具。这里没有调用模型或操作 IDE。[历史任务数据](BENCHMARKS.md)另有记录，其中 Pi 使用 `deepseek-flash`。
+
 ### 通过 MCP 标准输入输出接入
 
 在客户端把启动命令设为程序路径，依次传入 `mcp`、`--profile`、`core` 三个参数。如果客户端使用 `mcpServers` 格式且能在 PATH 中找到 `ap`，配置如下。
