@@ -1,58 +1,45 @@
-# Installing `ap` (Agent Primitives) MCP Server
+# Connect Agent Primitives (ap) to an MCP client
 
-`ap` is a zero-dependency, single-binary Rust CLI and 38-tool Model Context Protocol (MCP) stdio server (`io.github.xgbtxy/ap`) providing native 10-language AST reading/editing (Python, TypeScript, JavaScript, Rust, Go, C, C++20, Solidity, Vyper, Move), SQLite FTS5 log compression, headless CDP QA, and Win32 Job Object sandboxing. It runs 100% locally with **zero API keys required**.
+ap is a local CLI and MCP server for coding agents. It can read documents, trace callers and retrieve the original lines behind a test failure. The registry name is `io.github.xgbtxy/ap`. See the [English](docs/PLAYBOOK.md) or [Chinese](docs/PLAYBOOK.zh-CN.md) guide for terminal use and optional setup.
 
-## Step 1 — Install Binary (Choose One)
+## 1. Choose the executable or the container
 
-### Windows (PowerShell)
-```powershell
-# Recommended (Scoop, SHA-256 verified):
-scoop install https://raw.githubusercontent.com/xgbtxy/ap/main/packaging/scoop/ap.json
+- **Native.** Download the [v3.0.0 archive](https://github.com/xgbtxy/ap/releases/tag/v3.0.0) for your operating system and architecture. Check it against `SHA256SUMS` and unpack it. The same executable provides the CLI and MCP. Package managers can lag behind the release.
+- **Container.** With Docker available, pull `ghcr.io/xgbtxy/ap:3.0.0`. Its entrypoint already starts `ap mcp`. Pass only the profile arguments after the image name.
 
-# Or quick one-liner:
-curl.exe -fsSL https://raw.githubusercontent.com/xgbtxy/ap/main/install.ps1 | iex
-```
+## 2. Check the native executable
 
-### macOS / Linux
-```bash
-# Recommended (Homebrew, SHA-256 verified):
-brew install --formula https://raw.githubusercontent.com/xgbtxy/ap/main/packaging/homebrew/ap.rb
+Use its full path if `ap` is not on PATH. In the unpacked directory, use `.\ap.exe` in PowerShell or `./ap` on macOS or Linux in place of `ap`.
 
-# Or quick one-liner:
-curl -fsSL https://raw.githubusercontent.com/xgbtxy/ap/main/install.sh | sh
-```
-
-### Docker / Multi-Arch OCI (`linux/amd64` + `linux/arm64`)
-```bash
-docker pull ghcr.io/xgbtxy/ap:2.106.0
-```
-
-## Step 2 — Verify Installation
-
-Run both commands and confirm exit code `0`:
-```bash
+```sh
 ap --version
-ap doctor
+ap demo
+ap mcp --profile core --list-tools --json
 ```
 
-## Step 3 — Configure Cline (`cline_mcp_settings.json`)
+Expect version `3.0.0`, two failures in the offline sample and an `ap_read` entry in the tool list. These commands require no agent configuration. You can skip this step for Docker.
 
-Add `ap` to your Cline MCP configuration file (`cline_mcp_settings.json`):
+## 3. Configure one MCP server
 
-### Option A: Native Local Binary (Fastest, Recommended)
+For clients using `mcpServers`, merge **one** entry into the existing JSON. Use the full path for `command` if the client cannot find the executable. Manual configuration needs no `ap init`.
+
+### Native
+
 ```json
 {
   "mcpServers": {
     "ap": {
       "command": "ap",
-      "args": ["mcp"],
-      "disabled": false
+      "args": ["mcp", "--profile", "core"]
     }
   }
 }
 ```
 
-### Option B: Docker OCI Container (Sandboxed Read-Only Workspace)
+### Docker with a read-only project mount
+
+Replace `PROJECT_PATH` with the absolute path to the project you want to share. Inside the container, files appear under `/workspace`. Tools that write to that mount will fail.
+
 ```json
 {
   "mcpServers": {
@@ -63,15 +50,16 @@ Add `ap` to your Cline MCP configuration file (`cline_mcp_settings.json`):
         "-i",
         "--rm",
         "-v",
-        "${workspaceFolder}:/workspace:ro",
-        "ghcr.io/xgbtxy/ap:latest"
-      ],
-      "disabled": false
+        "PROJECT_PATH:/workspace:ro",
+        "ghcr.io/xgbtxy/ap:3.0.0",
+        "--profile",
+        "core"
+      ]
     }
   }
 }
 ```
 
-## Step 4 — Smoke Test
+## 4. Confirm the connection
 
-In Cline, verify the server is connected and responsive by invoking `ap_orient` on the current workspace directory (or checking that all 38 tools are listed under the `ap` server entry).
+Restart the client. Look for `ap_read` and ask the agent to read a known file in the project. Check that the contents match. Tool counts vary by profile. Removing the entry you added disconnects the server.

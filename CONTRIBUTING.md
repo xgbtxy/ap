@@ -58,7 +58,7 @@ Step 2 · Local Friction Analysis & Source Mapping:
 
 Step 3 · Pure-Rust Craft & Invariants (`AGENTS.md`):
 - Zero external runtime prerequisites; avoid new Cargo dependencies unless strictly justified.
-- Preserve 0 sibling dependencies across all 7 crates under `crates/ap-*`.
+- Preserve 0 sibling dependencies across all crates under `crates/ap-*`.
 - Use `OnceLock` for regexes (never `Regex::new` inside hot loops); enforce rules in deterministic code.
 - Update `src/mcp.rs` (incl. `outputSchema`) if CLI flags/commands change, keep EN & zh-CN docs aligned, and preserve the `skills/*/SKILL.md` frontmatter token budget.
 
@@ -101,8 +101,8 @@ Because [`.github/PULL_REQUEST_TEMPLATE.md`](./.github/PULL_REQUEST_TEMPLATE.md)
 | [`src/search.rs`](./src/search.rs) · [`src/query.rs`](./src/query.rs) | Multi-core regex/archive search & zero-dependency SQL over SQLite/Excel/CSV/JSON |
 | [`src/exec.rs`](./src/exec.rs) · [`src/win_job.rs`](./src/win_job.rs) | Cross-platform shell auto-healer, UTF-8 lock, fast `grep` rewrite & Win32 Job Object orphan cleanup |
 | [`src/audit.rs`](./src/audit.rs) · [`src/stats.rs`](./src/stats.rs) | 100% offline zero-PII friction auditor (`ap audit --maintainer`) & local efficiency ledger |
-| [`src/mcp.rs`](./src/mcp.rs) · [`src/install.rs`](./src/install.rs) · [`src/pi_patch.rs`](./src/pi_patch.rs) | MCP 2025-06-18 36-tool stdio server, 15+ agent auto-wiring & 11-patch Pi v1.5+ runtime patcher |
-| [`crates/ap-atlas`](./crates/ap-atlas) · [`ap-splice`](./crates/ap-splice) · [`ap-probe`](./crates/ap-probe) · [`ap-sieve`](./crates/ap-sieve) · [`ap-guard`](./crates/ap-guard) · [`ap-recall`](./crates/ap-recall) · [`ap-baton`](./crates/ap-baton) | 7 zero-coupling isolated Rust crates (structural map / AST editing / HTTP·WS·UI·runtime probes / FTS5 log sieve / anti-slop guard / micro-recall / compaction baton) |
+| [`src/mcp.rs`](./src/mcp.rs) · [`src/install.rs`](./src/install.rs) · [`src/pi_patch.rs`](./src/pi_patch.rs) | MCP server, client setup and Pi runtime integration. Check the current tool list with `ap mcp --profile core --list-tools --json` |
+| [`crates/ap-atlas`](./crates/ap-atlas) · [`ap-splice`](./crates/ap-splice) · [`ap-probe`](./crates/ap-probe) · [`ap-sieve`](./crates/ap-sieve) · [`ap-guard`](./crates/ap-guard) · [`ap-recall`](./crates/ap-recall) · [`ap-baton`](./crates/ap-baton) | Seven core crates (structural map / AST editing / HTTP·WS·UI·runtime probes / FTS5 log sieve / anti-slop guard / micro-recall / compaction baton) |
 
 ---
 

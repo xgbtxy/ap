@@ -13,6 +13,8 @@
 
 ---
 
+提交前请阅读[英文版的 DCO 与社区规范](./CONTRIBUTING.md#developer-certificate-of-origin-dco--community-standards)。贡献者需理解并亲自确认 [DCO 1.1](https://developercertificate.org/)，使用 `git commit -s` 添加 `Signed-off-by`。另见[行为准则](./CODE_OF_CONDUCT.md)和[安全问题报告流程](./SECURITY.md)。
+
 ## 隐私底线与防误用约定（贡献前必读）
 
 1. **只观察“过程问题”，严禁泄露业务内容**：
@@ -58,7 +60,7 @@ Step 2 · 本地过程摩擦剖析 + 源码映射：
 
 Step 3 · 纯 Rust 实现与架构铁律遵守（`AGENTS.md`）：
 - 零新增外部运行时依赖，非必要不增 Cargo 依赖；
-- `crates/ap-*` 7 个子 crate 之间保持 0 兄弟依赖（物理隔离）；
+- `crates/ap-*` 各子 crate 之间保持 0 兄弟依赖（物理隔离）；
 - 热循环禁用 `Regex::new`（用 `OnceLock`）；不做纯 Prompt 堆砌；
 - CLI 参数/子命令若有变动，同步更新 `src/mcp.rs`（含 `outputSchema`）与中英文文档（`*.md` & `*.zh-CN.md`），不擅自撑大 `skills/*/SKILL.md` 前导词预算。
 
@@ -87,7 +89,7 @@ Step 4 · 真实实践测试（Before vs After）与门禁验收：
 
 所有 PR 模板（[`.github/PULL_REQUEST_TEMPLATE.md`](./.github/PULL_REQUEST_TEMPLATE.md)）已强制要求提交方写出「**精确改动地图（`文件:符号/行号` + 改前/改后/原因）+ 实测对照表**」。审阅者只需 4 步即可拍板合入：
 
-1. 看 **「第 1 段 + 第 3 段改动地图」**：30 秒确认改动范围是否克制、是否守住 7 个子 crate 零耦合与零外部依赖边界。
+1. 看 **「第 1 段 + 第 3 段改动地图」**：30 秒确认改动范围是否克制、是否守住子 crate 零耦合与零外部依赖边界。
 2. 看 **「第 4 段 Before vs After 实测表」**：核验是否真有真实实践场景量化收益，而不只是形式单测；确认 GitHub Actions 三平台 CI 全绿。
 3. 抽查地图列出的 `文件:行号` 与 **「第 5 段回滚路径」**：重点看跨平台边界（Windows/macOS/Linux）及是否可能误伤破坏性护栏。
 4. 看 **「第 6 段隐私与防误用自检」**：确认 0 私人数据与 0 越界能力后即可合并。
@@ -102,5 +104,5 @@ Step 4 · 真实实践测试（Before vs After）与门禁验收：
 | [`src/search.rs`](./src/search.rs) · [`src/query.rs`](./src/query.rs) | 多核并发正则/归档检索与零依赖 SQLite/Excel/CSV 精确 SQL 查询 |
 | [`src/exec.rs`](./src/exec.rs) · [`src/win_job.rs`](./src/win_job.rs) | 跨平台 Shell 自动纠偏、UTF-8 锁死、慢 `grep` 改写与 Win32 Job Object 孤儿进程清理 |
 | [`src/audit.rs`](./src/audit.rs) · [`src/stats.rs`](./src/stats.rs) | 100% 本地零隐私摩擦审计器（`ap audit --maintainer`）与离线提效账本 |
-| [`src/mcp.rs`](./src/mcp.rs) · [`src/install.rs`](./src/install.rs) · [`src/pi_patch.rs`](./src/pi_patch.rs) | MCP 2025-06-18 36 工具服务器、15+ 智能体一键接线与 Pi v1.5+ 11 项运行时补丁器 |
-| [`crates/ap-atlas`](./crates/ap-atlas) · [`ap-splice`](./crates/ap-splice) · [`ap-probe`](./crates/ap-probe) · [`ap-sieve`](./crates/ap-sieve) · [`ap-guard`](./crates/ap-guard) · [`ap-recall`](./crates/ap-recall) · [`ap-baton`](./crates/ap-baton) | 7 个零耦合独立 Rust 子 crate（结构地图 / AST 改写 / HTTP·WS·UI·运行时探针 / 日志 FTS5 / 防 Slop 门禁 / 微记忆 / 跨压缩接力棒） |
+| [`src/mcp.rs`](./src/mcp.rs) · [`src/install.rs`](./src/install.rs) · [`src/pi_patch.rs`](./src/pi_patch.rs) | MCP 服务、宿主配置和 Pi 运行时适配。用 `ap mcp --profile core --list-tools --json` 核对当前工具列表 |
+| [`crates/ap-atlas`](./crates/ap-atlas) · [`ap-splice`](./crates/ap-splice) · [`ap-probe`](./crates/ap-probe) · [`ap-sieve`](./crates/ap-sieve) · [`ap-guard`](./crates/ap-guard) · [`ap-recall`](./crates/ap-recall) · [`ap-baton`](./crates/ap-baton) | 七个核心模块（结构地图 / AST 改写 / HTTP·WS·UI·运行时探针 / 日志 FTS5 / 防 Slop 门禁 / 微记忆 / 跨压缩接力棒） |
