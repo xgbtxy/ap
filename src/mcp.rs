@@ -8,11 +8,227 @@ use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+// Some clients remove the middle of large text blocks even when they
+// retain structuredContent intact. Preserve a parseable view of this
+// response only. Never reopen the project or read a more recent receipt.
+const RECALL_TEXT_LIMIT: usize = 20 * 1024;
+
+fn recall_text(tool: &str, args: &Value, receipt: &Value, budget: usize) -> Option<String> {
+    let arg = match tool {
+        "ap_verify" => args,
+        "ap_call" if args.get("tool")?.as_str()?.trim() == "ap_verify" => args.get("arguments")?,
+        _ => return None,
+    };
+    if arg.get("last")? != true || arg.get("plans").is_some() || receipt.get("replayed")? != true {
+        return None;
+    }
+    for key in [
+        "accepted",
+        "verified_now",
+        "ok",
+        "timed_out",
+        "interrupted",
+        "truncated",
+    ] {
+        if receipt.get(key)? != false {
+            return None;
+        }
+    }
+    for (key, size) in [("id", 32), ("project", 64)] {
+        let s = receipt.get(key)?.as_str()?;
+        if s.len() != size || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+    }
+    let failures = receipt.get("failures")?.as_array()?;
+    let omitted = receipt.get("omitted_failures")?.as_u64()?;
+    if failures.len() > 6
+        || omitted.checked_add(failures.len() as u64)? != receipt.get("failure_count")?.as_u64()?
+        || receipt.get("failure")? != failures.first().unwrap_or(&Value::Null)
+    {
+        return None;
+    }
+    let mut view = json!({"display_only":true});
+    for k in [
+        "id",
+        "project",
+        "scope",
+        "scope_id",
+        "status",
+        "recorded_status",
+        "reason",
+        "tests",
+        "failure_count",
+        "omitted_failures",
+        "exit_code",
+        "accepted",
+        "verified_now",
+        "replayed",
+        "stale",
+        "ok",
+        "timed_out",
+        "interrupted",
+        "truncated",
+    ] {
+        view[k] = receipt.get(k)?.clone();
+    }
+    match (view["status"].as_str()?, view["stale"].as_bool()?) {
+        ("stale", true) => {
+            // The old assertions no longer describe the current inputs.
+            view["next"] = "History only. This check is stale. See structuredContent for the previous receipt.".into();
+        }
+        ("failed", false)
+            if view["recorded_status"] == "failed"
+                && view["exit_code"].as_i64()? != 0
+                && !failures.is_empty() =>
+        {
+            let mut seen = BTreeSet::new();
+            let mut rows = Vec::with_capacity(failures.len());
+            for item in failures {
+                let mut row = json!({});
+                for k in ["name", "location", "assertion"] {
+                    let value = item.get(k)?.as_str()?;
+                    if value.trim().is_empty() {
+                        return None;
+                    }
+                    if k == "name" {
+                        seen.insert(value);
+                    }
+                    row[k] = value.into();
+                }
+                rows.push(row);
+            }
+            // A single test can produce several entries. Keep their original
+            // order and never infer which invocation owns a failure.
+            view["next"] = if seen.len() < rows.len() {
+                for (i, row) in rows.iter_mut().enumerate() {
+                    row["detail_index"] = (i + 1).into();
+                }
+                "Recorded failures only. detail_index numbers receipt rows from 1. It cannot identify a run. See structuredContent for excerpts."
+            } else {
+                "Recorded failure only. See structuredContent for the full receipt and excerpts."
+            }.into();
+            if let Some(tails) = receipt.get("assertion_tails") {
+                if omitted != 0 {
+                    return None;
+                }
+                view["assertion_tails"] = tails.clone();
+            }
+            view["failure"] = rows[0].clone();
+            view["failures"] = rows.into();
+        }
+        _ => return None,
+    }
+    let mut text = view.to_string();
+    // Only project positions from this exact response. Existing endings
+    // and the original failure rows have priority at the byte limit.
+    if text.len() <= budget && omitted == 0 && view["status"] == "failed" {
+        if let Some(lines) = receipt.get("complete_assertion_lines") {
+            view["complete_assertion_lines"] = lines.clone();
+            let extended = view.to_string();
+            if extended.len() <= budget {
+                return Some(extended);
+            }
+        }
+    }
+    // Extra endings must never crowd the original rows out of the text
+    // budget. The full structured receipt still contains every ending.
+    if text.len() > budget {
+        if let Some(tails) = view.as_object_mut()?.remove("assertion_tails") {
+            text = view.to_string();
+            if text.len() <= budget {
+                if let Some(shorter) = fit_receipt_tails(view, &tails, budget) {
+                    return Some(shorter);
+                }
+            }
+        }
+    }
+    (text.len() <= budget).then_some(text)
+}
+
+// This is a projection of one verified reply, never a second lookup.
+// Keep the original names, locations and prefixes even at the byte limit.
+fn fit_receipt_tails(mut view: Value, tails: &Value, budget: usize) -> Option<String> {
+    let rows = view.get("failures")?.as_array()?;
+    let ends = tails.as_array()?;
+    if ends.is_empty() || ends.len() > rows.len() || rows.len() > 6 {
+        return None;
+    }
+    let mut exact = Vec::new();
+    let mut gaps = Vec::new();
+    // Only a full-length prefix has a corresponding end. Validate the
+    // complete ordered set before selecting a subset for the text channel.
+    let mut remaining = ends.iter().enumerate();
+    for (row_index, row) in rows.iter().enumerate() {
+        let width = row.get("assertion")?.as_str()?.chars().count();
+        if width == 0 || width > 440 {
+            return None;
+        }
+        if width < 440 {
+            continue;
+        }
+        let (tail_index, tail) = remaining.next()?;
+        let n = tail.get("text")?.as_str()?.chars().count();
+        if tail.get("detail_index")?.as_u64()? != (row_index + 1) as u64 || n > 96 {
+            return None;
+        }
+        match tail.get("omitted_chars")?.as_u64()? {
+            0 => exact.push((tail.to_string().len(), tail_index)),
+            _ if n == 96 => gaps.push((row_index + 1).to_string()),
+            _ => return None,
+        }
+    }
+    if remaining.next().is_some() {
+        return None;
+    }
+    view["next"] = "Receipt rows only. Check omitted_chars.".into();
+    view["assertion_tails"] = tails.clone();
+    let all = view.to_string();
+    if all.len() <= budget {
+        return Some(all);
+    }
+
+    // Spend the remaining space on as many complete lines as possible.
+    // Select by serialized byte length, then restore the original row order.
+    let mut note =
+        String::from("Receipt rows only. All tails in structuredContent.assertion_tails.");
+    if !gaps.is_empty() {
+        note.push_str(&format!(
+            " Read raw by ID for gaps in rows {}.",
+            gaps.join(",")
+        ));
+    }
+    view["next"] = note.into();
+    view["assertion_tails"] = json!([]);
+    let room = budget.checked_sub(view.to_string().len());
+    let mut selected = Vec::new();
+    if let Some(mut left) = room {
+        exact.sort_unstable();
+        for (size, i) in exact {
+            let needed = size + usize::from(!selected.is_empty());
+            if needed > left {
+                break;
+            }
+            left -= needed;
+            selected.push(i);
+        }
+    }
+    if selected.is_empty() {
+        view.as_object_mut()?.remove("assertion_tails");
+    } else {
+        selected.sort_unstable();
+        view["assertion_tails"] =
+            Value::Array(selected.into_iter().map(|i| ends[i].clone()).collect());
+    }
+    let text = view.to_string();
+    (text.len() <= budget).then_some(text)
+}
+
 pub(crate) fn mcp_tools_schema() -> Value {
     let mut tools = json!([
         {
             "name": "ap_read",
-            "description": "AST/universal reader: Py/TS/JS/Go/Rust/C/C++/Sol/Vyper/Move --symbol/--outline & batch `targets`, .docx/.xlsx/.pptx/.pdf/.sqlite/.gz, archives (.asar/.zip/.vsix/.jar), PE/ELF/Mach-O/XREF, minified JS/SourceMaps/GBK, routes/JWT/secrets/--diff & URLs.",
+            "description": "Read code by symbol, outline or targets. Docs, SQLite, archives, binaries, GBK, diffs and URLs.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -63,7 +279,7 @@ pub(crate) fn mcp_tools_schema() -> Value {
         },
         {
             "name": "ap_query",
-            "description": "Execute SQLite SQL (`JOIN`, `GROUP BY`, `SUM`, `CTE`, window fns) across `.xlsx`, `.csv`/`.tsv` (GBK/UTF-8), and `.json`/`.jsonl` in <20ms.",
+            "description": "SQLite queries across XLSX, CSV/TSV (GBK/UTF-8) and JSON/JSONL.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -78,7 +294,7 @@ pub(crate) fn mcp_tools_schema() -> Value {
         },
         {
             "name": "ap_search",
-            "description": "Fast .gitignore-aware regex & Tree-sitter AST search (`ast`) across code, bundles, SourceMaps, .asar/.zip, docs & binary strings; `mode:'related'` = imports/importers/tests/co-change.",
+            "description": "Search code, docs or archives by regex or AST. Batch queries by path. Use related for imports or tests.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -133,17 +349,20 @@ pub(crate) fn mcp_tools_schema() -> Value {
         },
         {
             "name": "ap_orient",
-            "description": "Call FIRST on any project (<30ms): verified host runtimes, Tree-sitter code map, reachable files, UI controls, API routes & DOM #id/route mismatches.",
+            "description": "Find source and tests by task, function or saved unittest failure. Suggest Windows test argv. Read only. 定位源码和测试。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "task": { "type": "string", "description": "Task, symbol or error (1024 bytes max)." },
+                    "failure": {"type":"integer","minimum":1,"description":"Last check index. Omit task."},
+                    "if_id": {"type":"string","description":"Pin failure to check ID."},
                     "path": { "type": "string", "description": "Workspace root directory (default: '.')" }
                 }
             }
         },
         {
             "name": "ap_impact",
-            "description": "Call BEFORE editing shared symbols/files (<25ms): Tree-sitter AST callers (`symbol`) OR cross-file imports/importers/exports & cycles (`file`).",
+            "description": "Find callers by symbol, or imports, exports and cycles by file.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -269,7 +488,7 @@ pub(crate) fn mcp_tools_schema() -> Value {
     },
     {
         "name": "ap_ui",
-        "description": "Audit any web UI in real Headless Edge/Chrome across Desktop (1280x800) + Mobile (390x844): catches horizontal overflow, overlapped/blocked buttons via elementFromPoint, broken <img>, JS pageerror/console.error, and silent 4xx/5xx network leaks (0 MB Playwright).",
+        "description": "Check desktop/mobile pages in Edge or Chrome for layout and loading errors.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -282,7 +501,7 @@ pub(crate) fn mcp_tools_schema() -> Value {
     },
     {
         "name": "ap_locate",
-        "description": "Hierarchical Agentless/AutoCodeRover fault localizer (<25ms): ranks Top-K suspect functions across the codebase via Tree-sitter + BM25 + camelCase/CJK splitting and returns exact numbered source lines so you find bugs in 1 call.",
+        "description": "Rank functions by symptom. Returns numbered excerpts.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -545,30 +764,37 @@ pub(crate) fn mcp_tools_schema() -> Value {
     },
     {
         "name": "ap_verify",
-            "description": "Final quality gate: checks HTML/JS/route contracts, anti-slop violations, and runs project tests.",
+            "description": "Verify. last=true reads checks or matches ap_orient plans.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "cwd": { "type": "string", "description": "Workspace dir (default: '.')" },
+                    "cwd": { "type": "string" },
+                    "last": { "type": "boolean" },
+                    "plans": {"type":"array","items":{"type":"object"}},
                     "deep": { "type": "boolean", "description": "Run linker, fuzzer & AST mutation audit" }
                 }
             }
         },
         {
             "name": "ap_exec",
-            "description": "Run shell/build/git/Python/Node: heals PowerShell/curl/GBK/BOM, frees ports, kills hung trees & compresses >1.8KB logs.",
+            "description": "Run argv + stdin, command, base64 or compat. Windows py-auto checks py_modules.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "cwd": { "type": "string", "description": "Workspace dir (default: '.')" },
+                    "argv": { "type": "array", "items":{"type":"string"}, "minItems":1, "description":"Program followed by literal arguments. Review cwd first." },
                     "command": { "type": "string", "description": "Command string (or script when `lang` set)" },
-                    "lang": { "type": "string", "description": "'py'|'js'|'mjs'|'pwsh'|'bash' via stdin" },
+                    "compat": { "type": "string", "enum": ["powershell-json"], "description":"Fixed local test. Only expect may accompany it." },
+                    "expect": { "type": "string", "description":"Previous compat fingerprint. Refuse changed evidence." },
+                    "stdin": { "type": "string", "description": "UTF-8 data for argv. No added newline." },
+                    "lang": { "type": "string", "description": "'py'|'py-auto' (Windows)|'js'|'mjs'|'pwsh'|'bash' via stdin" },
+                    "py_modules": { "type": "string", "description": "Windows py-auto only. Comma-separated top-level imports." },
+
                     "base64": { "type": "string", "description": "Base64 UTF-8 payload" },
                     "timeout": { "type": "integer", "description": "Timeout seconds (default: 120)" },
                     "free_port": { "type": "integer", "description": "TCP port to free first" },
                     "scrub": { "type": "boolean", "description": "Redact secrets & defang prompt injections" }
-                },
-                "required": ["command"]
+                }
             }
         },
         {
@@ -607,7 +833,7 @@ pub(crate) fn mcp_tools_schema() -> Value {
         }),
         json!({
             "name": "ap_sieve",
-            "description": "Read original output from ap sieve run or pipe, including CLI --compare runs. Use peek with the returned id, search, or prune. This tool does not run commands.",
+            "description": "Peek, search or prune saved ap sieve output by id. Includes --compare logs. No execution.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -789,7 +1015,7 @@ pub(crate) fn mcp_tools_schema() -> Value {
         }),
         json!({
             "name": "ap_run_batch",
-            "description": "Run a redline-gated DAG of shell steps in 1 call: read-only ls/rg/cat/head/tail/wc/stat/sha256sum run in-process (0 shells), others via ap exec; <8.8KB cap + [sieve:id].",
+            "description": "Run a checked DAG. In-process reads or ap exec. Long output gets a sieve ID.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -949,7 +1175,7 @@ fn meta_tools_schema() -> Vec<Value> {
     vec![
         json!({
             "name": "ap_discover",
-            "description": "Search and load any of ap's 39 specialist tools by keyword/category (binaries, Win32 pipes/reg/acl/services, HTTP AuthZ/CORS, CDP, WebSocket, AST rename, OWASP sec, baton, etc.) without paying 11k schema tokens up front.",
+            "description": "Find tools by name, keyword or category. For implementation, related tests and a test command, search ap_orient. 定位源码、相关测试和运行命令。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1224,13 +1450,7 @@ fn tool_annotations_for(name: &str) -> (&'static str, bool, bool, bool, bool) {
         ),
         "ap_diff_audit" => ("Semantic Git Diff Self-Audit", true, false, true, false),
         "ap_verify" => ("Quality Gate & Test Verifier", true, false, true, false),
-        "ap_exec" => (
-            "UTF-8 Healed Shell Command Runner",
-            false,
-            true,
-            false,
-            true,
-        ),
+        "ap_exec" => ("Shell and JSON checks", false, true, false, true),
         "ap_probe" => ("Runtime Microscope & Log Sieve", false, false, false, false),
         "ap_sieve" => (
             "Lossless Archive Peek & FTS5 Search",
@@ -1412,8 +1632,33 @@ fn tool_output_schema_for(name: &str) -> Value {
             },
             "additionalProperties": true
         }),
-        "ap_sieve" | "ap_baton" | "ap_recall" | "ap_read" | "ap_orient" | "ap_exec"
-        | "ap_audit" => json!({
+        "ap_exec" => json!({
+            "type": "object",
+            "properties": {
+                "ok": {"type":"boolean"}, "text":{"type":"string"}, "id":{"type":"string"},
+                "exit_code":{"type":"integer"}, "timed_out":{"type":"boolean"}, "output":{"type":"string"},
+                "task":{"type":"string"}, "fingerprint":{"type":"string"}, "stale":{"type":"boolean"},
+                "items":{"type":"array"}
+            },
+            "additionalProperties":true
+        }),
+        "ap_orient" => json!({
+            "type":"object",
+            "properties":{
+                "ok":{"type":"boolean"}, "text":{"type":"string"}, "error":{"type":"string"},
+                "scanned":{"type":"integer"}, "limited":{"type":"boolean"},"ambiguous":{"type":"boolean"}, "executed":{"type":"boolean"},
+                "matches":{"type":"array","items":{"type":"object","properties":{
+                    "path":{"type":"string"},"line":{"type":"integer"},"excerpt":{"type":"string"},"is_test":{"type":"boolean"}
+                }}},
+                "plans":{"type":"array","items":{"type":"object","properties":{
+                    "cwd":{"type":"string"},"argv":{"type":"array","items":{"type":"string"}},"basis":{"type":"string"}
+                }}},
+                "previous":{"type":"object"},"failure":{"type":"object"},
+                "next":{"type":"string"}
+            },
+            "additionalProperties":true
+        }),
+        "ap_sieve" | "ap_baton" | "ap_recall" | "ap_read" | "ap_audit" => json!({
             "type": "object",
             "properties": {
                 "ok": { "type": "boolean" },
@@ -1562,12 +1807,27 @@ fn run_self_captured_in(
         Err(e) => return (false, format!("spawn error: {e}")),
     };
     let _job = crate::win_job::WinJobGuard::attach(&child);
-    if let Some(inp) = stdin_data {
-        if let Some(mut sin) = child.stdin.take() {
-            let _ = sin.write_all(inp.as_bytes());
+    // A program may stop reading early. Drain its response while sending input,
+    // even if both the input and the response exceed the OS pipe capacity.
+    let captured = std::thread::scope(|scope| {
+        let sender = stdin_data
+            .zip(child.stdin.take())
+            .map(|(data, mut pipe)| scope.spawn(move || pipe.write_all(data.as_bytes())));
+        let out = child.wait_with_output()?;
+        if let Some(writer) = sender {
+            if let Err(e) = writer
+                .join()
+                .map_err(|_| io::Error::other("stdin writer stopped"))?
+            {
+                // Closing stdin early is a normal child decision, e.g. reading one line.
+                if e.kind() != io::ErrorKind::BrokenPipe {
+                    return Err(e);
+                }
+            }
         }
-    }
-    match child.wait_with_output() {
+        Ok(out)
+    });
+    match captured {
         Ok(o) => {
             let mut txt = String::from_utf8_lossy(&o.stdout).to_string();
             let err = String::from_utf8_lossy(&o.stderr);
@@ -1583,6 +1843,143 @@ fn run_self_captured_in(
     }
 }
 
+// Resolve relative programs against the requested directory before spawning a
+// child. Windows can otherwise look in the server's working directory instead.
+fn direct_arguments(args: &Value, values: &Value, cwd: &str) -> Result<Vec<String>, &'static str> {
+    if ["command", "base64", "lang", "free_port"]
+        .iter()
+        .any(|k| args.get(k).is_some())
+    {
+        return Err("Use argv by itself, without command, base64, lang or free_port.");
+    }
+    if cwd.trim().is_empty()
+        || cwd.contains('\0')
+        || args.get("cwd").is_some_and(|v| !v.is_string())
+    {
+        return Err("Expected a non-empty working directory.");
+    }
+    let mut v: Vec<String> = values
+        .as_array()
+        .and_then(|a| {
+            a.iter()
+                .map(|s| s.as_str().filter(|t| !t.contains('\0')).map(str::to_owned))
+                .collect()
+        })
+        .ok_or("argv must be an array of strings.")?;
+    let exe = v
+        .first_mut()
+        .filter(|s| !s.trim().is_empty() && !s.starts_with('-'))
+        .ok_or("argv must start with a program.")?;
+    let path = std::path::Path::new(exe);
+    if path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
+    {
+        return Err("Batch scripts require explicit shell mode.");
+    }
+    if !path.is_absolute() && path.components().count() > 1 {
+        *exe = std::path::absolute(std::path::Path::new(cwd).join(path))
+            .map_err(|_| "Cannot resolve program relative to cwd.")?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| "Program path is not valid UTF-8.")?;
+    }
+    Ok(v)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProgramRequest<'a> {
+    #[serde(rename = "argv")]
+    _argv: serde::de::IgnoredAny,
+    stdin: Option<&'a str>,
+    cwd: Option<&'a str>,
+    timeout: Option<u64>,
+    #[serde(default)]
+    scrub: bool,
+}
+
+fn run_program_request(args: &Value) -> (bool, String) {
+    if args.get("stdin").is_some_and(Value::is_null) {
+        return (false, "stdin must be a string.".into());
+    }
+    let cwd = args.get("cwd").and_then(Value::as_str).unwrap_or(".");
+    let argv = match direct_arguments(args, &args["argv"], cwd) {
+        Ok(v) => v,
+        Err(error) => return (false, error.to_owned()),
+    };
+    let Ok(request) = ProgramRequest::deserialize(args) else {
+        return (
+            false,
+            "Use argv with optional stdin, cwd, timeout and scrub only.".into(),
+        );
+    };
+    let mut cli = vec!["exec".into(), "--json".into()];
+    if let Some(dir) = request.cwd {
+        cli.push(format!("--cwd={dir}"));
+    }
+    if let Some(seconds) = request.timeout {
+        cli.push(format!("--timeout={seconds}"));
+    }
+    if request.scrub {
+        cli.push("--scrub".into());
+    }
+    if request.stdin.is_some() {
+        cli.push("--stdin".into());
+    }
+    cli.push("--".into());
+    cli.extend(argv);
+    // Keep all execution, validation, timeout and output handling in ap exec.
+    run_exec_receipt(&cli, request.stdin)
+}
+
+fn auto_python(args: &Value) -> bool {
+    args.get("lang")
+        .and_then(Value::as_str)
+        .is_some_and(|l| l.trim().eq_ignore_ascii_case("py-auto"))
+}
+
+fn run_exec_receipt(cli: &[String], stdin: Option<&str>) -> (bool, String) {
+    let (ok, body) = run_self_captured(cli, stdin);
+    let budget = mcp_inline_budget();
+    let Ok(receipt) = serde_json::from_str::<Value>(&body) else {
+        return (false, mcp_spill_or_inline(&body, "ap_exec", budget));
+    };
+    let Some(output) = receipt["output"].as_str() else {
+        return (false, mcp_spill_or_inline(&body, "ap_exec", budget));
+    };
+    let success = ok && receipt["ok"] == true;
+    let mut response = json!({
+        "ok": success,
+        "exit_code": receipt["exit_code"],
+        "timed_out": receipt["timed_out"],
+        "output": ""
+    });
+    if let Some(choice) = receipt.get("interpreter") {
+        response["interpreter"] = choice.clone();
+    }
+    // Reserve the status first. Escaping quotes and controls also costs bytes.
+    let room = budget.saturating_sub(response.to_string().len());
+    let fold_at = if output.len() <= room && receipt["output"].to_string().len() > room + 2 {
+        // A quote-heavy output can fit as text but exceed the JSON budget.
+        // Preserve it through the same spill path as long, unescaped output.
+        output.len().saturating_sub(1)
+    } else {
+        room
+    };
+    let inline = mcp_spill_or_inline(output, "ap_exec", fold_at);
+    let mut limit = inline.len();
+    loop {
+        response["output"] = Value::String(crate::batch::cap_inline_text(&inline, limit));
+        let encoded = response.to_string();
+        if encoded.len() <= budget || limit == 0 {
+            return (success, encoded);
+        }
+        limit /= 2;
+    }
+}
+
 fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
     let res = dispatch_tool_call_inner(name, args);
     if matches!(name, "ap_rename" | "ap_rewrite") {
@@ -1591,6 +1988,41 @@ fn dispatch_tool_call(name: &str, args: &Value) -> (bool, String) {
         crate::workspace_cache::invalidate_root(std::path::Path::new(root));
     }
     res
+}
+
+// Distinguish locating tests for a task from executing or verifying a suite.
+// A Chinese query often has no ASCII word boundary, even around a verb.
+fn asks_for_test_location(query: &str, words: &[&str]) -> bool {
+    let has = |terms: &[&str]| words.iter().any(|w| terms.contains(w));
+    let contains = |terms: &[&str]| terms.iter().any(|term| query.contains(term));
+    if has(&["verify", "execute", "rerun", "edit", "regex"])
+        || contains(&["立即执行", "重新运行", "验收", "正则"])
+    {
+        return false;
+    }
+    let test =
+        has(&["test", "tests", "unittest", "pytest"]) || contains(&["测试", "单测", "怎么测"]);
+    let target = has(&[
+        "implementation",
+        "source",
+        "symbol",
+        "function",
+        "code",
+        "runner",
+        "cover",
+        "module",
+    ]) || contains(&[
+        "实现",
+        "源代码",
+        "源码",
+        "代码",
+        "函数",
+        "入口",
+        "定位",
+        "哪个",
+        "怎么测",
+    ]);
+    test && (target || (has(&["command"]) && has(&["which", "where", "find"])))
 }
 
 fn dispatch_tool_call_inner(name: &str, args: &Value) -> (bool, String) {
@@ -2203,6 +2635,13 @@ fn dispatch_tool_call_inner(name: &str, args: &Value) -> (bool, String) {
             }
             run_self_captured(&cli, None)
         }
+        "ap_orient"
+            if args.get("task").is_some()
+                || args.get("failure").is_some()
+                || args.get("if_id").is_some() =>
+        {
+            crate::focus::for_mcp(args)
+        }
         "ap_orient" => {
             let root = args.get("path").and_then(Value::as_str).unwrap_or(".");
             let root_p = std::path::Path::new(root);
@@ -2596,12 +3035,46 @@ fn dispatch_tool_call_inner(name: &str, args: &Value) -> (bool, String) {
             (true, out)
         }
         "ap_exec" => {
+            if args.get("compat").is_some() || args.get("expect").is_some() {
+                if args["compat"] != "powershell-json"
+                    || args.get("expect").is_some_and(|v| !v.is_string())
+                    || args.as_object().is_some_and(|obj| {
+                        obj.keys()
+                            .any(|key| !matches!(key.as_str(), "compat" | "expect"))
+                    })
+                {
+                    return (
+                        false,
+                        "Use compat=powershell-json with only an optional expect fingerprint."
+                            .to_owned(),
+                    );
+                }
+                let report = crate::compat::report(args["expect"].as_str());
+                return (report["ok"] == true, report.to_string());
+            }
+            if args.get("argv").is_some() || args.get("stdin").is_some() {
+                return run_program_request(args);
+            }
             let cwd = args.get("cwd").and_then(Value::as_str).unwrap_or(".");
-            let cmd = args
-                .get("command")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
+            let auto = auto_python(args);
+            if let Some(names) = args.get("py_modules") {
+                if !cfg!(windows) || !auto || !names.is_string() {
+                    return (
+                        false,
+                        "py_modules needs Windows lang=py-auto and comma-separated import names."
+                            .into(),
+                    );
+                }
+            }
+            if auto
+                && (args.get("free_port").is_some()
+                    || (args.get("base64").is_some() && args.get("command").is_some())
+                    || args.get("timeout").is_some_and(|t| !t.is_u64()))
+            {
+                return (false, "py-auto takes one script (command or base64), optional cwd, timeout in seconds and scrub.".into());
+            }
+            let source = args.get("command").and_then(Value::as_str).unwrap_or("");
+            let cmd = source.trim();
             let b64 = args
                 .get("base64")
                 .and_then(Value::as_str)
@@ -2628,7 +3101,7 @@ fn dispatch_tool_call_inner(name: &str, args: &Value) -> (bool, String) {
                     cli.push(b.to_string());
                 } else {
                     cli.push("--run-stdin".to_string());
-                    stdin_payload = Some(cmd);
+                    stdin_payload = Some(if auto { source } else { cmd });
                 }
             } else if let Some(b) = b64 {
                 cli.push("--base64".to_string());
@@ -2647,6 +3120,13 @@ fn dispatch_tool_call_inner(name: &str, args: &Value) -> (bool, String) {
             }
             if args.get("scrub").and_then(Value::as_bool).unwrap_or(false) {
                 cli.push("--scrub".to_string());
+            }
+            if auto {
+                if let Some(names) = args.get("py_modules").and_then(Value::as_str) {
+                    cli.push(format!("--py-modules={names}"));
+                }
+                cli.push("--json".into());
+                return run_exec_receipt(&cli, stdin_payload);
             }
             let (ok, out) = run_self_captured(&cli, stdin_payload);
             (
@@ -3518,6 +3998,31 @@ fn dispatch_tool_call_inner(name: &str, args: &Value) -> (bool, String) {
         }
         "ap_verify" => {
             let cwd = args.get("cwd").and_then(Value::as_str).unwrap_or(".");
+            if args.get("plans").is_some()
+                && args.get("last").and_then(Value::as_bool) != Some(true)
+            {
+                return (
+                    false,
+                    "Use last=true to match test plans without running them.".into(),
+                );
+            }
+            if let Some(last) = args.get("last") {
+                if !last.is_boolean()
+                    || (last == true
+                        && (args.get("deep").is_some_and(|v| v != false)
+                            || args
+                                .get("cwd")
+                                .is_some_and(|v| v.as_str().map_or(true, |s| s.trim().is_empty()))))
+                {
+                    return (
+                        false,
+                        "Use last=true with only a valid project directory".into(),
+                    );
+                }
+                if last == true {
+                    return crate::check::last_for_mcp(cwd, args.get("plans"));
+                }
+            }
             let (_, prod_json) = run_self_captured(
                 &[
                     "atlas".into(),
@@ -5049,6 +5554,7 @@ fn dispatch_tool_call_inner(name: &str, args: &Value) -> (bool, String) {
                 .filter(|t| !t.is_empty())
                 .collect();
 
+            let wants_test = asks_for_test_location(&query, &q_tokens);
             let matches_category = |tname: &str, desc: &str| -> bool {
                 match category.as_str() {
                     "" | "all" => true,
@@ -5123,8 +5629,12 @@ fn dispatch_tool_call_inner(name: &str, args: &Value) -> (bool, String) {
                     .unwrap_or_default();
                 let params_low = param_keys.join(" ").to_ascii_lowercase();
 
-                let score = if q_tokens.is_empty() {
+                let score = if wants_test && tname == "ap_orient" {
+                    100
+                } else if query.is_empty() {
                     1usize
+                } else if q_tokens.is_empty() {
+                    usize::from(desc_low.contains(&query))
                 } else {
                     let mut sc = 0usize;
                     if tname_low == query {
@@ -5396,7 +5906,7 @@ fn get_mcp_prompt(name: &str, args: &Value) -> Result<Value, String> {
                     "role": "user",
                     "content": {
                         "type": "text",
-                        "text": format!("Execute `{task}` using ap primitives cleanly:\n1. Call `ap_orient` first to map workspace structure, runtimes, and UI/API contracts.\n2. Before changing shared symbols, call `ap_impact` or `ap_changes` to inspect downstream callers.\n3. Apply multi-file edits atomically with `ap_edit` (using `edits`, `symbols`, or `writes`).\n4. Run `ap_diff_audit` and `ap_verify` before concluding.")
+                        "text": format!("Execute `{task}` using ap primitives cleanly:\n1. Start with ap_orient(path, task) for relevant code and test candidates. Request the full map only if needed.\n2. Before changing shared symbols, call `ap_impact` or `ap_changes` to inspect downstream callers.\n3. Apply multi-file edits atomically with `ap_edit` (using `edits`, `symbols`, or `writes`).\n4. Run `ap_diff_audit` and `ap_verify` before concluding.")
                     }
                 }]
             }))
@@ -5455,7 +5965,7 @@ fn get_mcp_prompt(name: &str, args: &Value) -> Result<Value, String> {
                     "role": "user",
                     "content": {
                         "type": "text",
-                        "text": format!("Complete `{task}` with concise, high-signal tool steps:\n1. Call `ap_orient` once (do not repeatedly re-read unchanged files).\n2. Batch parallel discovery with `ap_search(patterns=[...])` or `ap_locate`.\n3. Commit to one atomic `ap_edit` (or `ap_rename` for refactors) with `run_tests=true` rather than spending >2 turns deliberating.\n4. Finish with `ap_diff_audit` + `ap_verify` and summarize verified results.")
+                        "text": format!("Complete `{task}` with concise, high-signal tool steps:\n1. Call ap_orient(path, task) once. Use the returned excerpts and test candidates before making more reads.\n2. Only for gaps, batch exact identifiers with ap_search or ap_locate.\n3. Commit to one atomic `ap_edit` (or `ap_rename` for refactors) with `run_tests=true` rather than spending >2 turns deliberating.\n4. Finish with `ap_diff_audit` + `ap_verify` and summarize verified results.")
                     }
                 }]
             }))
@@ -5472,7 +5982,7 @@ fn get_mcp_prompt(name: &str, args: &Value) -> Result<Value, String> {
                     "role": "user",
                     "content": {
                         "type": "text",
-                        "text": format!("Execute `{task}` inside Pi `codemode` in minimal turns while protecting DeepSeek KV-cache:\n1. Batch discovery in ONE `codemode` call via `Promise.allSettled([tools.mcp__agent_primitives__ap_orient({{}}), tools.mcp__agent_primitives__ap_search({{patterns:[...], json:true}}), tools.mcp__agent_primitives__ap_read({{targets:[...], outline:true}})])` — all `ap_*` MCP tools declare typed `outputSchema`, so read `res.structuredContent.matches` / `.records` / `.findings` directly with zero `JSON.parse`.\n2. Run noisy shell commands via `tools.bash({{command}})` INSIDE `codemode` (up to 1 MiB output, never throws on non-zero exit_code), filter/slice in QuickJS, and `return` only compact findings (<2KB). Persist branch-safe, compaction-proof plans/cursors with `store('plan', ...)` / `load('plan')`.\n3. Apply changes atomically via `tools.mcp__agent_primitives__ap_edit` (or `ap_rename`) with `run_tests: true`.\n4. Finish with `ap_changes` + `ap_diff_audit` + `ap_verify` in one final verification script.")
+                        "text": format!("Use Pi `codemode` for `{task}`.\n1. Start with `tools.mcp__agent_primitives__ap_orient({{path: project, task: symbol}})`. Use the tool's `outputSchema` to read `structuredContent.matches` and `plans`. Any `previous.plans` indices describe prior passes only. Review cwd and argv before executing tests.\n2. If information is missing, batch independent reads with `Promise.allSettled` and inspect each result. Keep a short plan with `store('plan', ...)` and resume with `load('plan')`. Filter large `tools.bash` results (up to 1 MiB) inside `codemode` and return concise findings.\n3. Apply edits with `ap_edit` or `ap_rename`, then review the diff.\n4. Run authorized checks on the current changes. Use `ap check` to record a test and report its actual scope and failures.")
                     }
                 }]
             }))
@@ -5662,6 +6172,8 @@ pub(crate) struct McpClientCounters {
 #[derive(Debug, Clone)]
 pub(crate) struct McpSessionState {
     pub active_client: String,
+    // Only an exact, known client declaration can be used for aggregate timing.
+    stats_client: Option<&'static str>,
     pub active_version: String,
     pub clients: BTreeMap<String, McpClientCounters>,
     pub audit_chain_override: Option<Option<PathBuf>>,
@@ -5688,6 +6200,7 @@ impl McpSessionState {
         );
         Self {
             active_client: "unknown-client".to_string(),
+            stats_client: None,
             active_version: "unknown".to_string(),
             clients,
             audit_chain_override: None,
@@ -5718,6 +6231,7 @@ impl McpSessionState {
         let raw_ver = req
             .pointer("/params/clientInfo/version")
             .and_then(Value::as_str);
+        self.stats_client = raw_name.and_then(crate::stats::declared_mcp_harness);
         let name = sanitize_mcp_client_name(raw_name);
         let ver = sanitize_mcp_client_version(raw_ver);
         self.active_client = name.clone();
@@ -6027,10 +6541,22 @@ pub(crate) fn handle_rpc_request_with_session(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             if let Value::Object(ref mut map) = targs {
-                // A malformed preview must never turn into an ordinary write.
+                // Invalid mode selectors must never fall back to another operation.
+                let program = tname == "ap_exec"
+                    && ["argv", "stdin", "py_modules"]
+                        .iter()
+                        .any(|k| map.contains_key(*k));
+                let task_request = tname == "ap_orient"
+                    && (map.contains_key("task")
+                        || map.contains_key("failure")
+                        || map.contains_key("if_id"));
                 map.retain(|k, v| {
-                    !v.is_null()
+                    program
+                        || !v.is_null()
+                        || (tname == "ap_exec" && matches!(k.as_str(), "compat" | "expect"))
                         || (tname == "ap_edit" && matches!(k.as_str(), "preview" | "dry_run"))
+                        || (task_request
+                            && matches!(k.as_str(), "path" | "task" | "failure" | "if_id"))
                 });
             }
             sync_client_audit_snapshot(session);
@@ -6049,23 +6575,20 @@ pub(crate) fn handle_rpc_request_with_session(
                 }
             }
             // The client receives error details. Keep paths and source text out of stats.
-            let err_note = (!ok).then_some("tool error");
-            let event_name = if ok && tname == "ap_edit" && targs.get("preview").is_some() {
+
+            let scoped = |v: &Value| v.get("task").is_some() || v.get("failure").is_some();
+            let event_name = if tname == "ap_orient" && scoped(&targs) {
+                "ap_orient.task"
+            } else if tname == "ap_call"
+                && targs["tool"].as_str().map(str::trim) == Some("ap_orient")
+                && scoped(&targs["arguments"])
+            {
+                "ap_call.orient.task"
+            } else if ok && tname == "ap_edit" && targs.get("preview").is_some() {
                 "ap_edit.preview"
             } else {
                 tname
             };
-            crate::stats::record_event_ex(
-                "mcp",
-                0,
-                text.len() as u64,
-                0,
-                0,
-                event_name,
-                ok,
-                elapsed_ms,
-                err_note,
-            );
             let mut result = json!({
                 "content": [{ "type": "text", "text": text }],
                 "isError": !ok
@@ -6077,6 +6600,13 @@ pub(crate) fn handle_rpc_request_with_session(
                     if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
                         match parsed {
                             Value::Object(_) => {
+                                if text.len() > RECALL_TEXT_LIMIT {
+                                    if let Some(view) =
+                                        recall_text(tname, &targs, &parsed, RECALL_TEXT_LIMIT)
+                                    {
+                                        result["content"][0]["text"] = view.into();
+                                    }
+                                }
                                 result["structuredContent"] = parsed;
                                 populated = true;
                             }
@@ -6093,12 +6623,28 @@ pub(crate) fn handle_rpc_request_with_session(
                     result["structuredContent"] = json!({ "ok": true, "text": text });
                 }
             } else {
-                result["structuredContent"] = json!({
-                    "ok": false,
-                    "error": text,
-                    "text": text,
-                });
+                // Nonzero exit still carries an exec receipt, including via ap_call.
+                let returns_receipt =
+                    |args: &Value| args.get("argv").is_some() || auto_python(args);
+                let direct = (tname == "ap_exec" && returns_receipt(&targs))
+                    || (tname == "ap_call"
+                        && targs["tool"].as_str().map(str::trim) == Some("ap_exec")
+                        && returns_receipt(&targs["arguments"]));
+                result["structuredContent"] = direct
+                    .then(|| serde_json::from_str::<Value>(&text).ok())
+                    .flatten()
+                    .filter(|r| r["ok"] == false)
+                    .unwrap_or_else(|| json!({"ok": false, "error": text, "text": text}));
             }
+            crate::stats::record_mcp(
+                event_name,
+                result["content"][0]["text"]
+                    .as_str()
+                    .map_or(text.len(), str::len) as u64,
+                ok,
+                elapsed_ms,
+                session.stats_client,
+            );
             Some(json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -6995,6 +7541,193 @@ contract Vault {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_receipt_ends_keep_their_original_detail_numbers() {
+        let short = json!({"assertion":"a".repeat(439)});
+        let long = json!({"assertion":"墨".repeat(440)});
+        let base = json!({"failure":short,"failures":[short,long,short,long,long]});
+        let tails = json!([
+            {"detail_index":2,"text":"云".repeat(96),"omitted_chars":0},
+            {"detail_index":4,"text":"纸".repeat(96),"omitted_chars":2},
+            {"detail_index":5,"text":"","omitted_chars":0}
+        ]);
+        let render = |src: &Value, budget| {
+            let s = fit_receipt_tails(base.clone(), src, budget)?;
+            assert!(s.len() <= budget);
+            let v: Value = serde_json::from_str(&s).unwrap();
+            assert_eq!(v["failures"], base["failures"]);
+            Some(v)
+        };
+        assert_eq!(
+            render(&tails, RECALL_TEXT_LIMIT).unwrap()["assertion_tails"],
+            tails
+        );
+        let limited = render(&tails, base.to_string().len() + 245).unwrap();
+        assert_eq!(limited["assertion_tails"], json!([tails[2]]));
+        assert!(limited["next"].as_str().unwrap().ends_with("rows 4."));
+        for wrong in [
+            json!([]),
+            json!([tails[0], tails[2]]),
+            json!([tails[2], tails[1], tails[0]]),
+            json!([tails[0], tails[0], tails[2]]),
+            json!([tails[0], tails[1], tails[2], tails[2]]),
+        ] {
+            assert!(render(&wrong, RECALL_TEXT_LIMIT).is_none());
+        }
+        for i in [0, 1, 3, 6] {
+            let mut bad = tails.clone();
+            bad[0]["detail_index"] = i.into();
+            assert!(render(&bad, RECALL_TEXT_LIMIT).is_none());
+        }
+    }
+
+    #[test]
+    fn tight_text_budget_preserves_rows_and_indexes_only_complete_tails() {
+        let row = json!({"assertion":"蓝".repeat(440)});
+        let tails = json!([
+            {"detail_index":1,"text":"松".repeat(96),"omitted_chars":1},
+            {"detail_index":2,"text":"墨".repeat(96),"omitted_chars":0},
+            {"detail_index":3,"text":"云","omitted_chars":0},
+            {"detail_index":4,"text":"","omitted_chars":0}
+        ]);
+        let base = json!({"failure":row,"failures":[row,row,row,row]});
+        let display = |src: &Value, limit| {
+            let s = fit_receipt_tails(base.clone(), src, limit)?;
+            assert!(s.len() <= limit);
+            let v: Value = serde_json::from_str(&s).unwrap();
+            assert_eq!(v["failure"], base["failure"]);
+            assert_eq!(v["failures"], base["failures"]);
+            Some(v)
+        };
+        let all = display(&tails, RECALL_TEXT_LIMIT).unwrap();
+        assert_eq!(all["assertion_tails"], tails);
+        let few = display(&tails, base.to_string().len() + 270).unwrap();
+        assert_eq!(few["assertion_tails"], json!([tails[2], tails[3]]));
+        let next = few["next"].as_str().unwrap();
+        assert!(next.contains("structuredContent.assertion_tails") && next.ends_with("rows 1."));
+        let one = display(&tails, few.to_string().len() - 1).unwrap();
+        assert_eq!(one["assertion_tails"], json!([tails[3]]));
+        let none = display(&tails, one.to_string().len() - 1).unwrap();
+        assert!(none.get("assertion_tails").is_none());
+        assert!(display(&tails, none.to_string().len() - 1).is_none());
+        for (key, value) in [
+            ("detail_index", json!(3)),
+            ("text", json!("short")),
+            ("omitted_chars", json!(-1)),
+        ] {
+            let mut bad = tails.clone();
+            bad[0][key] = value;
+            assert!(display(&bad, RECALL_TEXT_LIMIT).is_none());
+        }
+        assert!(display(&json!([tails[0]]), RECALL_TEXT_LIMIT).is_none());
+    }
+
+    #[test]
+    fn long_recall_text_preserves_identity_or_leaves_the_receipt_alone() {
+        let args = json!({"last":true});
+        let nested = json!({"tool":"ap_verify","arguments":args});
+        let row = json!({"name":"test_total","assertion":"需要 2","location":"totals.py:8","excerpt":["old output"]});
+        let mut r = json!({
+            "id":"a".repeat(32),"project":"b".repeat(64),"status":"failed","recorded_status":"failed",
+            "scope":"partial","scope_id":"c".repeat(64),"exit_code":1,"tests":1,"reason":null,
+            "stale":false,"accepted":false,"ok":false,"verified_now":false,"replayed":true,
+            "timed_out":false,"interrupted":false,"truncated":false,"failure_count":1,
+            "failure":row,"failures":[row],"omitted_failures":0
+        });
+        let view = |v: &Value| recall_text("ap_verify", &args, v, RECALL_TEXT_LIMIT);
+        let text = view(&r).unwrap();
+        assert_eq!(
+            recall_text("ap_call", &nested, &r, text.len()).unwrap(),
+            text
+        );
+        assert!(recall_text("ap_verify", &args, &r, text.len() - 1).is_none());
+        assert!(text.contains("需要 2") && !text.contains("old output"));
+        let mut confirmed = r.clone();
+        confirmed["complete_assertion_lines"] = json!([1]);
+        assert!(view(&confirmed)
+            .unwrap()
+            .contains("complete_assertion_lines"));
+        assert_eq!(
+            recall_text("ap_verify", &args, &confirmed, text.len()).unwrap(),
+            text
+        );
+        confirmed["stale"] = json!(true);
+        confirmed["status"] = json!("stale");
+        assert!(!view(&confirmed)
+            .unwrap()
+            .contains("complete_assertion_lines"));
+        assert!(recall_text("ap_verify", &json!({"last":true,"plans":[]}), &r, 4096).is_none());
+        assert!(recall_text("ap_exec", &args, &r, 4096).is_none());
+        for (field, value) in [
+            ("accepted", json!(true)),
+            ("replayed", json!(false)),
+            ("verified_now", json!(true)),
+            ("truncated", json!(true)),
+            ("status", json!("unknown")),
+            ("id", Value::Null),
+            ("failure_count", json!(2)),
+            ("exit_code", json!(0)),
+            ("stale", json!(true)),
+        ] {
+            let mut changed = r.clone();
+            changed[field] = value;
+            assert!(view(&changed).is_none(), "{field}");
+        }
+        assert!(!text.contains("detail_index"));
+        let mut extended = r.clone();
+        extended["assertion_tails"] = json!([{"detail_index":1,"omitted_chars":2,"text":"end"}]);
+        assert!(view(&extended).unwrap().contains("assertion_tails"));
+        assert_eq!(
+            recall_text("ap_verify", &args, &extended, text.len()).unwrap(),
+            text
+        );
+        assert!(recall_text("ap_verify", &args, &extended, text.len() - 1).is_none());
+        assert_eq!(extended["assertion_tails"][0]["text"], "end");
+        r["stale"] = true.into();
+        r["status"] = "stale".into();
+        r["reason"] = "tests changed".into();
+        let stale = view(&r).unwrap();
+        assert!(
+            stale.contains("tests changed")
+                && !stale.contains("test_total")
+                && !stale.contains("需要 2")
+        );
+    }
+
+    #[test]
+    fn recall_numbers_repeated_details_without_assigning_an_execution() {
+        let args = json!({"last":true});
+        let row = json!({"name":"test_print","location":"labels.py:7","assertion":"blue"});
+        let mut other = row.clone();
+        other["assertion"] = "amber".into();
+        let mut r = json!({
+            "id":"a".repeat(32),"project":"b".repeat(64),"status":"failed","recorded_status":"failed",
+            "scope":"partial","scope_id":"c".repeat(64),"exit_code":1,"tests":5,"reason":null,
+            "stale":false,"accepted":false,"ok":false,"verified_now":false,"replayed":true,
+            "timed_out":false,"interrupted":false,"truncated":false,"failure_count":3,
+            "failure":row,"failures":[row,other,row],"omitted_failures":0
+        });
+        let view = |v: &Value| recall_text("ap_verify", &args, v, RECALL_TEXT_LIMIT);
+        let text = view(&r).unwrap();
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["failure"], parsed["failures"][0]);
+        assert_eq!(parsed["failures"].as_array().unwrap().len(), 3);
+        for i in 0..3 {
+            let mut original = r["failures"][i].clone();
+            assert!(original.get("detail_index").is_none());
+            original["detail_index"] = (i + 1).into();
+            assert_eq!(parsed["failures"][i], original);
+        }
+        assert!(recall_text("ap_verify", &args, &r, text.len() - 1).is_none());
+        for k in ["name", "location", "assertion"] {
+            let mut bad = r.clone();
+            bad["failures"][1][k] = " ".into();
+            assert!(view(&bad).is_none());
+        }
+        r["failure"] = other;
+        assert!(view(&r).is_none());
+    }
 
     #[test]
     fn mcp_client_info_capture_strips_pii_paths_secrets_and_falls_back_cleanly() {

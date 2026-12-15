@@ -321,6 +321,29 @@ fn format_clean_real(v: f64) -> String {
     v.to_string()
 }
 
+// SQLite can fail after returning a valid prefix. Finish the statement
+// before opening --out or reporting a successful check to an agent.
+fn collect_rows(stmt: &mut rusqlite::Statement<'_>) -> rusqlite::Result<Vec<Vec<String>>> {
+    use rusqlite::types::ValueRef;
+    let ncols = stmt.column_count();
+    let mut rows = stmt.query([])?;
+    let mut result = Vec::new();
+    while let Some(row) = rows.next()? {
+        let mut cells = Vec::with_capacity(ncols);
+        for i in 0..ncols {
+            cells.push(match row.get_ref(i)? {
+                ValueRef::Null => String::new(),
+                ValueRef::Integer(v) => v.to_string(),
+                ValueRef::Real(v) => format_clean_real(v),
+                ValueRef::Text(b) => String::from_utf8_lossy(b).into_owned(),
+                ValueRef::Blob(b) => format!("<{}B blob>", b.len()),
+            });
+        }
+        result.push(cells);
+    }
+    Ok(result)
+}
+
 fn emit_query_err(as_json: bool, t0: Instant, msg: &str) {
     record_event_ex(
         "query",
@@ -545,11 +568,8 @@ pub fn run_cli(args: &[String]) -> i32 {
         }
     };
     let col_names: Vec<String> = stmt.column_names().map(String::from).collect();
-    let ncols = col_names.len();
-
-    let mut result_rows: Vec<Vec<String>> = Vec::new();
-    let mut rows_iter = match stmt.query([]) {
-        Ok(r) => r,
+    let result_rows = match collect_rows(&mut stmt) {
+        Ok(rows) => rows,
         Err(e) => {
             emit_query_err(
                 cli.json,
@@ -559,20 +579,6 @@ pub fn run_cli(args: &[String]) -> i32 {
             return 1;
         }
     };
-    while let Ok(Some(row)) = rows_iter.next() {
-        let mut r = Vec::with_capacity(ncols);
-        for i in 0..ncols {
-            let cell = match row.get_ref(i) {
-                Ok(rusqlite::types::ValueRef::Null) | Err(_) => String::new(),
-                Ok(rusqlite::types::ValueRef::Integer(v)) => v.to_string(),
-                Ok(rusqlite::types::ValueRef::Real(v)) => format_clean_real(v),
-                Ok(rusqlite::types::ValueRef::Text(b)) => String::from_utf8_lossy(b).to_string(),
-                Ok(rusqlite::types::ValueRef::Blob(b)) => format!("<{}B blob>", b.len()),
-            };
-            r.push(cell);
-        }
-        result_rows.push(r);
-    }
 
     if let Some(ref out_p) = cli.out {
         let norm_out = crate::ls::normalize_cli_path(out_p);
@@ -601,7 +607,7 @@ pub fn run_cli(args: &[String]) -> i32 {
     )];
     if !col_names.is_empty() {
         md_lines.push(format!("| {} |", col_names.join(" | ")));
-        md_lines.push(format!("| {} |", vec!["---"; ncols].join(" | ")));
+        md_lines.push(format!("| {} |", vec!["---"; col_names.len()].join(" | ")));
         for r in result_rows.iter().take(cli.limit) {
             let esc: Vec<String> = r
                 .iter()

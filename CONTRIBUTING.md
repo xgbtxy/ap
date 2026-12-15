@@ -2,12 +2,12 @@
 
 **English** · [简体中文](./CONTRIBUTING.zh-CN.md) · [README](./README.md) · [R&D Handbook](./docs/HANDBOOK.md) · [PR Template](./.github/PULL_REQUEST_TEMPLATE.md)
 
-`ap` evolves through a **4-Source Recursive Self-Improvement Loop** — never speculative prompt walls:
+Start with a [Windows task](./docs/DESIGN.md) that required a retry or human intervention. A reproducible counterexample can make a useful contribution on its own.
 
-1. **External Community & Mature-Tool Survey**: Study recurring pain points in developer communities (GitHub Issues/Discussions/HN/coding-agent ecosystems) and battle-tested mechanisms from mature OSS tools (`ripgrep`, `fd`, `ast-grep`, `Aider`, `RTK`, `SWE-agent`, `tree-sitter`, `SQLite FTS5`, `Chrome DevTools / Playwright`, `oh-my-pi`), distilling core algorithms cleanly in Pure Rust.
-2. **Local Agent Execution Log Analysis**: Run offline `ap audit --maintainer` (or with explicit host consent, read-only sample local execution failures such as quoting/UTF-8 crashes, timeouts, redundant re-reads, patch mismatches, >8 KB spills, ad-hoc inline scripts, retry doom-loops, or KV-cache drops).
-3. **Minimal Pure-Rust Implementation**: Map bottlenecks directly to [`src/`](./src) and [`crates/ap-*`](./crates), obeying all [`AGENTS.md`](./AGENTS.md) invariants with zero AI slop.
-4. **Empirical Before/After Testing & Reviewer-First PR Delivery**: Beyond synthetic unit tests, run a realistic sanitized Before-vs-After test (time, steps, error rate, output bytes, cache/token impact) and submit via [`.github/PULL_REQUEST_TEMPLATE.md`](./.github/PULL_REQUEST_TEMPLATE.md) with an **Exact Change Map (`file:symbol/line`)** so maintainers can review and merge in minutes without reading the entire codebase.
+1. **Find the actual failure.** Check the original report and what existing tools can do. Prefer an installed program or public interface when it already solves the step.
+2. **Reproduce it safely.** Use synthetic input. Describe the tool versions, expected result and an independent way to check it. Local audit data is optional.
+3. **Make a focused change.** Try a fixture, a Mod or an integration first. Follow [the engineering contract](./AGENTS.md) for shared Rust primitives. Say when to stop applying the change.
+4. **Verify the result.** Compare the baseline and candidate on the same task, then test a separate case and a counterexample. Report wrong results and interventions alongside time or output size in the [PR template](./.github/PULL_REQUEST_TEMPLATE.md).
 
 Co-maintainers using any AI coding agent (`Claude Code`, `Codex`, `Cursor`, `Pi`, `Antigravity`, `Grok`, `OpenCode`, `Gemini CLI`) are warmly welcome!
 
@@ -30,23 +30,23 @@ Co-maintainers using any AI coding agent (`Claude Code`, `Codex`, `Cursor`, `Pi`
 > **How to use**: Clone `https://github.com/xgbtxy/ap.git`, open your AI coding agent inside the repo, and paste the prompt below.
 
 ```text
-Act as an open-source co-maintainer of `ap` and execute one complete **4-Source Recursive Self-Improvement Loop**: (1) survey external community issues & mature OSS tool patterns, (2) audit local AI agent execution friction, (3) craft 1–3 high-leverage, 100% generic Pure-Rust improvements in `ap`, and (4) validate with empirical Before-vs-After practical tests and a reviewer-first PR report matching `.github/PULL_REQUEST_TEMPLATE.md`.
+As an ap co-maintainer, read docs/DESIGN.md. Pick one real Windows task where an agent needed help or delivered the wrong result. Define an independent check, reuse existing tools and compare one proposed change against the baseline. A new fixture or a better check can be enough. Report the results using .github/PULL_REQUEST_TEMPLATE.md.
 
 [PRIVACY & ANTI-MISUSE REDLINES — STRICT]
 1. Process friction ONLY — zero private data:
-   - Run `ap audit --maintainer` first to obtain an offline, zero-PII numeric friction-to-source brief.
-   - If I am uncomfortable scanning raw local AI history logs, stop inspecting raw logs immediately and work strictly from `ap audit --maintainer`, external OSS research, or manually sanitized snippets I provide.
+   - Start with a public report or a synthetic example. Local history is optional.
+   - Use local audit data only with the owner's explicit consent. If unavailable, continue with the public case.
    - When sampling raw logs with explicit consent, abstract ONLY minimal synthetic error patterns. NEVER include real project names, business code, prompt text, local usernames/absolute paths, internal hosts, credentials, or tokens in any summary, code, test, doc, commit, or PR.
 2. Anti-misuse boundary: Every change must stay strictly within generic software engineering, debugging, QA testing, or authorized defensive configuration auditing. No offensive payloads, unauthorized exploitation, or credential harvesting.
 
 [4-STEP RECURSIVE LOOP]
-Step 1 · External Community & Mature-Tool Survey:
-- If network search is available, survey recent OSS/community discussions on coding-agent bottlenecks (shell quoting/encoding crashes, MCP/stdio hangs, noisy log spills, edit mismatches, doom-loops, KV-cache drops) and battle-tested designs in mature tools (`ripgrep`, `ast-grep`, `Aider`, `RTK`, `SWE-agent`, `oh-my-pi`, etc.). If offline, note the constraint and anchor strictly on proven engineering mechanisms.
-- Distill core deterministic algorithms/primitives in Rust; never build prompt walls or thin wrappers.
+Step 1 · Find the failure and check available tools
+- Trace a Windows task across the relevant apps, files and commands. Check the original report and existing fixes.
+- Try a supported tool, interface or Mod first. State which step still needs work.
 
-Step 2 · Local Friction Analysis & Source Mapping:
-- Run `ap audit --maintainer` (and only with explicit consent, read-only sample failure mechanics in `~/.codex/sessions`, `~/.claude/projects`, `~/.pi/agent/sessions`, `~/.grok/sessions`, or `~/.gemini/`), cross-check with Step 1, and pick Top 1–3 generalizable bottlenecks.
-- Map to `ap` source modules:
+Step 2 · Reproduce the problem
+- Define an independent reference and a plausible wrong result. Preserve the baseline and its tool versions. Use synthetic data.
+- If ap needs to change, use the source map below.
   * Shell quoting/UTF-8/path/long-PATH crashes -> `src/exec.rs`, `src/install.rs`
   * Repeated inline `python -c` / `node -e` glue scripts -> `src/read.rs`, `src/query.rs`, `crates/ap-probe/src/`
   * Redundant file re-reads / manual `head`/`tail`/`sed` -> `src/read.rs`, `crates/ap-atlas/src/`, `crates/ap-splice/src/`
@@ -56,13 +56,13 @@ Step 2 · Local Friction Analysis & Source Mapping:
   * Retry doom-loops / compaction amnesia -> `crates/ap-guard/src/`, `crates/ap-baton/src/`
   * Pi / reasoning-model KV-cache drops or tool churn -> `src/pi_patch.rs`, `src/install.rs`
 
-Step 3 · Pure-Rust Craft & Invariants (`AGENTS.md`):
+Step 3 · Reuse a tool or Mod first. Follow AGENTS.md when a shared Rust primitive is needed.
 - Zero external runtime prerequisites; avoid new Cargo dependencies unless strictly justified.
 - Preserve 0 sibling dependencies across all crates under `crates/ap-*`.
 - Use `OnceLock` for regexes (never `Regex::new` inside hot loops); enforce rules in deterministic code.
 - Update `src/mcp.rs` (incl. `outputSchema`) if CLI flags/commands change, keep EN & zh-CN docs aligned, and preserve the `skills/*/SKILL.md` frontmatter token budget.
 
-Step 4 · Practical Before-vs-After Verification & CI Gates:
+Step 4 · Check the deliverable on a new task and reject a counterexample. Record any human intervention and when to retire the method.
 - Add sanitized synthetic unit/integration tests (`example.com` / temp dirs).
 - Run a realistic sanitized practical test comparing **Before vs After** (latency, step count, error rate, output bytes, or cache/token savings).
 - Pass ALL local gates before proposing a commit/PR:

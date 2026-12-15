@@ -2193,12 +2193,7 @@ fn walk_files_sorted(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn rel_to(root: &Path, p: &Path) -> String {
-    let base = if root.is_file() {
-        root.parent().unwrap_or(root)
-    } else {
-        root
-    };
+fn rel_to(base: &Path, p: &Path) -> String {
     p.strip_prefix(base)
         .unwrap_or(p)
         .to_string_lossy()
@@ -2270,7 +2265,147 @@ fn resolve_inproc_files(path: &str) -> (PathBuf, Vec<PathBuf>) {
         files.sort();
         return (PathBuf::from("."), files);
     }
-    (p.to_path_buf(), walk_files_sorted(p))
+    // Resolve the display base once, not once per candidate file.
+    let base = if p.is_file() {
+        p.parent().unwrap_or(p)
+    } else {
+        p
+    };
+    (base.to_path_buf(), walk_files_sorted(p))
+}
+
+fn query_path<'a>(q: &'a serde_json::Value, default_path: &'a str) -> &'a str {
+    match qstr(q, "path") {
+        "" => default_path,
+        path => path,
+    }
+}
+
+fn query_limit(q: &serde_json::Value) -> usize {
+    q.get("max_hits")
+        .and_then(serde_json::Value::as_u64)
+        .map(|n| n.clamp(1, 500) as usize)
+        .unwrap_or(50)
+}
+
+fn is_text_query(q: &serde_json::Value) -> bool {
+    matches!(qstr(q, "mode"), "" | "search" | "regex")
+}
+
+struct TextQuery<'a> {
+    re: Regex,
+    ext: &'a str,
+    glob: &'a str,
+    max_hits: usize,
+    hits: usize,
+    files_hit: usize,
+    out: String,
+}
+
+impl<'a> TextQuery<'a> {
+    fn compile(q: &'a serde_json::Value) -> Result<Self, String> {
+        let pattern = qstr(q, "pattern");
+        if pattern.is_empty() {
+            return Err("search needs non-empty `pattern`".into());
+        }
+        Ok(Self {
+            re: build_search_regex(pattern, false, false, false, false)?,
+            ext: qstr(q, "ext"),
+            glob: qstr(q, "glob"),
+            max_hits: query_limit(q),
+            hits: 0,
+            files_hit: 0,
+            out: String::new(),
+        })
+    }
+
+    fn done(&self) -> bool {
+        self.hits >= self.max_hits || self.out.len() > MCP_SEARCH_CAP * 2
+    }
+
+    fn push(&mut self, rel: &str, n: usize, line: &str) {
+        let s = line.trim();
+        let end = floor_char_boundary(s, 200);
+        let suffix = if end < s.len() { "…" } else { "" };
+        self.out
+            .push_str(&format!("{rel}:{n}: {}{suffix}\n", &s[..end]));
+        self.hits += 1;
+    }
+
+    fn render(self) -> String {
+        format!(
+            "{} hit(s) in {} file(s)\n{}",
+            self.hits, self.files_hit, self.out
+        )
+    }
+}
+
+/// Each file is loaded and decoded once per run of adjacent, same-root text queries.
+/// Quotas and file counts are per query, even when several match the same line.
+fn scan_text_queries(path: &str, queries: &mut [Result<TextQuery<'_>, String>]) {
+    let mut pending: Vec<_> = queries.iter_mut().flatten().collect();
+    if pending.is_empty() {
+        return;
+    }
+    let (base, files) = resolve_inproc_files(path);
+    let watch_target = if base.is_dir() {
+        base.as_path()
+    } else {
+        base.parent().unwrap_or(Path::new("."))
+    };
+    crate::workspace_cache::watch_root(watch_target);
+    for file in files {
+        let rel = rel_to(&base, &file);
+        let mut selected: Vec<_> = pending
+            .iter_mut()
+            .filter(|q| {
+                ext_ok(&file, q.ext) && (q.glob.is_empty() || matches_search_glob(q.glob, &rel))
+            })
+            .map(|q| (&mut **q, false))
+            .collect();
+        if selected.is_empty() {
+            continue;
+        }
+        let Ok(bytes) = crate::workspace_cache::read_cached_bytes(&file) else {
+            continue;
+        };
+        if bytes[..bytes.len().min(4096)].contains(&0) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        for (i, line) in text.lines().enumerate() {
+            selected.retain_mut(|(q, matched)| {
+                if !q.re.is_match(line) {
+                    return true;
+                }
+                if !*matched {
+                    q.files_hit += 1;
+                    *matched = true;
+                }
+                q.push(&rel, i + 1, line);
+                !q.done()
+            });
+            if selected.is_empty() {
+                break;
+            }
+        }
+        pending.retain(|q| !q.done());
+        if pending.is_empty() {
+            break;
+        }
+    }
+}
+
+fn run_text_queries(qs: &[serde_json::Value], path: &str) -> Vec<(bool, String)> {
+    let mut searches: Vec<_> = qs.iter().map(TextQuery::compile).collect();
+    scan_text_queries(path, &mut searches);
+    searches
+        .into_iter()
+        .map(|q| match q {
+            Ok(query) => (true, query.render()),
+            Err(err) => (false, err),
+        })
+        .collect()
 }
 
 /// One query of kind search/regex/glob/fuzzy/ast/related. Returns `(ok, text)`.
@@ -2283,21 +2418,10 @@ fn mcp_run_one(q: &serde_json::Value, default_path: &str) -> (bool, String) {
             m
         }
     };
-    let path = {
-        let p = qstr(q, "path");
-        if p.is_empty() {
-            default_path
-        } else {
-            p
-        }
-    };
+    let path = query_path(q, default_path);
     let root = PathBuf::from(path);
     let pattern = qstr(q, "pattern");
-    let max_hits = q
-        .get("max_hits")
-        .and_then(serde_json::Value::as_u64)
-        .map(|n| n.clamp(1, 500) as usize)
-        .unwrap_or(50);
+    let max_hits = query_limit(q);
     let ext = qstr(q, "ext");
     let glob = qstr(q, "glob");
     match mode {
@@ -2375,65 +2499,9 @@ fn mcp_run_one(q: &serde_json::Value, default_path: &str) -> (bool, String) {
                 format!("{} file(s)\n{}", lines.len(), lines.join("\n")),
             )
         }
-        "search" | "regex" | "" => {
-            if pattern.is_empty() {
-                return (false, "search needs non-empty `pattern`".into());
-            }
-            let re = match build_search_regex(pattern, false, false, false, false) {
-                Ok(r) => r,
-                Err(e) => return (false, e),
-            };
-            let (rel_base, files) = resolve_inproc_files(path);
-            let watch_target = if rel_base.is_dir() {
-                rel_base.as_path()
-            } else {
-                rel_base.parent().unwrap_or(Path::new("."))
-            };
-            crate::workspace_cache::watch_root(watch_target);
-            let mut hits = 0usize;
-            let mut out = String::new();
-            let mut files_hit = 0usize;
-            'files: for f in files {
-                if !ext_ok(&f, ext) {
-                    continue;
-                }
-                let rel = rel_to(&rel_base, &f);
-                if !glob.is_empty() && !matches_search_glob(glob, &rel) {
-                    continue;
-                }
-                let Ok(bytes) = crate::workspace_cache::read_cached_bytes(&f) else {
-                    continue;
-                };
-                if bytes[..bytes.len().min(4096)].contains(&0) {
-                    continue;
-                }
-                let text = String::from_utf8_lossy(&bytes);
-                let mut this_file = false;
-                for (i, line) in text.lines().enumerate() {
-                    if re.is_match(line) {
-                        if !this_file {
-                            this_file = true;
-                            files_hit += 1;
-                        }
-                        let mut snip = line.trim().to_string();
-                        if snip.len() > 200 {
-                            let mut k = 200;
-                            while !snip.is_char_boundary(k) {
-                                k -= 1;
-                            }
-                            snip.truncate(k);
-                            snip.push('…');
-                        }
-                        out.push_str(&format!("{rel}:{}: {snip}\n", i + 1));
-                        hits += 1;
-                        if hits >= max_hits || out.len() > MCP_SEARCH_CAP * 2 {
-                            break 'files;
-                        }
-                    }
-                }
-            }
-            (true, format!("{hits} hit(s) in {files_hit} file(s)\n{out}"))
-        }
+        "search" | "regex" | "" => run_text_queries(std::slice::from_ref(q), path)
+            .pop()
+            .expect("one result per query"),
         other => (
             false,
             format!(
@@ -2516,8 +2584,19 @@ pub fn run_search_mcp_in_process(args: &serde_json::Value) -> (bool, String) {
         let mut out = String::new();
         let mut all_ok = true;
         let share = (MCP_SEARCH_CAP / qs.len()).max(400);
-        for (i, q) in qs.iter().enumerate() {
-            let (ok, mut t) = mcp_run_one(q, &default_path);
+        let groups = qs.chunk_by(|a, b| {
+            is_text_query(a)
+                && is_text_query(b)
+                && query_path(a, &default_path) == query_path(b, &default_path)
+        });
+        let results = groups.flat_map(|group| {
+            if group.len() == 1 {
+                vec![mcp_run_one(&group[0], &default_path)]
+            } else {
+                run_text_queries(group, query_path(&group[0], &default_path))
+            }
+        });
+        for (i, (q, (ok, mut t))) in qs.iter().zip(results).enumerate() {
             all_ok &= ok;
             clip_utf8(&mut t, share);
             let m = qstr(q, "mode");
@@ -2722,6 +2801,56 @@ mod tests_inproc {
         ]}));
         assert!(ok && out.len() <= 8800, "{out}");
         assert!(out.contains("## [0]") && out.contains("## [3]") && out.contains("src/b.rs"));
+    }
+
+    #[test]
+    fn inproc_batch_keeps_filters_errors_and_limits_independent() {
+        let d = ws();
+        let p = d.path();
+        fs::write(p.join("note.md"), "alpha_fn\n").unwrap();
+        fs::write(p.join("src/skip.rs"), b"alpha_fn\0binary").unwrap();
+        let (ok, out) = run_search_mcp_in_process(&json!({"path": p, "queries": [
+            {"pattern": "alpha_fn", "ext":"rs", "max_hits":1},
+            {"mode":"regex", "pattern":"^.*alpha_fn", "glob":"src/b.rs"},
+            {"pattern":""},
+            {"pattern":"alpha_fn", "ext":".MD"},
+            {"pattern":"alpha_fn", "ext":"rs"},
+            {"pattern":"ALPHA_FN"}
+        ]}));
+        assert!(!ok);
+        assert_eq!(out, concat!(
+            "## [0] search alpha_fn\n1 hit(s) in 1 file(s)\nsrc/a.rs:1: pub fn alpha_fn() {}\n",
+            "## [1] regex ^.*alpha_fn\n2 hit(s) in 1 file(s)\nsrc/b.rs:1: use crate::a::alpha_fn;\n",
+            "src/b.rs:2: fn b() { alpha_fn(); }\n",
+            "## [2] search \nsearch needs non-empty `pattern`",
+            "\n## [3] search alpha_fn\n1 hit(s) in 1 file(s)\nnote.md:1: alpha_fn\n",
+            "## [4] search alpha_fn\n3 hit(s) in 2 file(s)\nsrc/a.rs:1: pub fn alpha_fn() {}\n",
+            "src/b.rs:1: use crate::a::alpha_fn;\nsrc/b.rs:2: fn b() { alpha_fn(); }\n",
+            "## [5] search ALPHA_FN\n0 hit(s) in 0 file(s)\n"
+        ));
+    }
+
+    #[test]
+    fn inproc_batch_stops_only_the_full_query_and_preserves_relative_names() {
+        let d = ws();
+        let file = d.path().join("src/long.txt");
+        let row = format!("{}\r\n", "汉".repeat(80));
+        let text = format!("{}last_line\n", row.repeat(100));
+        fs::write(&file, text).unwrap();
+        let (ok, out) = run_search_mcp_in_process(&json!({"path": d.path(), "queries": [
+            {"path":file, "pattern":"汉", "max_hits":500},
+            {"path":file, "pattern":"last_line"},
+            {"mode":"glob", "glob":"*.txt"},
+            {"pattern":"last_line"},
+            {"mode":"regex","pattern":"^last_line$", "path":d.path()}
+        ]}));
+        assert!(ok && out.len() <= MCP_SEARCH_CAP, "{out}");
+        assert!(out.contains(&format!("long.txt:1: {}…", "汉".repeat(66))));
+        assert!(out.contains("…[truncated]"));
+        assert!(out
+            .contains("## [1] search last_line\n1 hit(s) in 1 file(s)\nlong.txt:101: last_line\n"));
+        assert!(out.contains("## [2] glob \n1 file(s)\nsrc/long.txt\n"));
+        assert_eq!(out.matches("src/long.txt:101: last_line\n").count(), 2);
     }
 
     #[test]

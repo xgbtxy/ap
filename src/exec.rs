@@ -11,6 +11,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(windows)]
+mod python;
+
 /// Default bounded orphan-pipe grace (ms) after the root process exits.
 const DEFAULT_PIPE_GRACE_MS: u64 = 150;
 /// Hard ceiling (ms) for cancelling a reader blocked on an orphan-held pipe before detaching it.
@@ -191,11 +194,19 @@ struct ExecCli {
     #[arg(long)]
     base64: Option<String>,
     /// Execute `--base64` or `--run-stdin` directly under interpreter (`py`, `js`/`node`, `pwsh`, `bash`) without outer shell quoting
+    /// On Windows, py-auto verifies Python 3 on PATH and reuses a successful choice for up to one hour.
     #[arg(long)]
     lang: Option<String>,
+    /// Windows py-auto only. Require comma-separated top-level Python modules before running the script.
+    #[cfg(windows)]
+    #[arg(long, conflicts_with_all = ["argv", "cmd", "free_port"])]
+    py_modules: Option<String>,
     /// Read script/command payload directly from stdin (composable with `--lang`)
     #[arg(long = "run-stdin")]
     run_stdin: bool,
+    /// Pass stdin unchanged to a direct program after -- (data, not script source)
+    #[arg(long, requires = "argv", conflicts_with_all = ["cmd", "base64", "lang", "run_stdin"])]
+    stdin: bool,
     /// Working directory
     #[arg(long, default_value = ".")]
     cwd: PathBuf,
@@ -2581,6 +2592,17 @@ fn build_shell_command(
 }
 
 fn emit_exec_err(as_json: bool, t0: Instant, win_heals: u32, tag: &str, msg: &str) {
+    emit_exec_err_status(as_json, t0, win_heals, tag, msg, None);
+}
+
+fn emit_exec_err_status(
+    as_json: bool,
+    t0: Instant,
+    win_heals: u32,
+    tag: &str,
+    msg: &str,
+    status: Option<i32>,
+) {
     record_event_ex(
         "exec",
         0,
@@ -2593,9 +2615,14 @@ fn emit_exec_err(as_json: bool, t0: Instant, win_heals: u32, tag: &str, msg: &st
         Some(msg),
     );
     if as_json {
+        let mut result = json!({"ok": false, "error": msg});
+        if let Some(code) = status {
+            result["exit_code"] = json!(code);
+            result["timed_out"] = json!(code == 124);
+        }
         println!(
             "{}",
-            serde_json::to_string_pretty(&json!({ "ok": false, "error": msg })).unwrap_or_default()
+            serde_json::to_string_pretty(&result).unwrap_or_default()
         );
     } else {
         eprintln!("{msg}");
@@ -2689,6 +2716,19 @@ pub fn run_cli(args: &[String]) -> i32 {
         }
     };
     let cli_t0 = Instant::now();
+
+    #[cfg(windows)]
+    if cli.py_modules.is_some()
+        && (!cli
+            .lang
+            .as_deref()
+            .is_some_and(|l| l.trim().eq_ignore_ascii_case("py-auto"))
+            || cli.base64.is_some() == cli.run_stdin)
+    {
+        emit_exec_err_status(cli.json, cli_t0, 0, "exec-err",
+            "[ap exec] --py-modules requires --lang py-auto and one script via --run-stdin or --base64.", Some(2));
+        return 2;
+    }
 
     let mut win_heals = 0u32;
     let mut freed_pids = Vec::new();
@@ -2793,6 +2833,9 @@ pub fn run_cli(args: &[String]) -> i32 {
         return 2;
     }
 
+    let deadline = Duration::from_secs(cli.timeout.max(1));
+    #[cfg(windows)]
+    let mut selection = None;
     let (mut child_cmd, heals, mut stdin_bytes) = if let Some(ref lang_raw) = cli.lang {
         let Some(ref code) = shell_str else {
             emit_exec_err(
@@ -2807,7 +2850,32 @@ pub fn run_cli(args: &[String]) -> i32 {
         let lang_low = lang_raw.trim().to_ascii_lowercase();
         let c = match lang_low.as_str() {
             "py" | "python" | "python3" => {
-                let mut cmd = Command::new(if cfg!(windows) { "python" } else { "python3" });
+                #[cfg(windows)]
+                let mut cmd = python::standard();
+                #[cfg(not(windows))]
+                let mut cmd = Command::new("python3");
+                cmd.args(["-u", "-"]);
+                cmd
+            }
+            #[cfg(windows)]
+            "py-auto" => {
+                let start = Instant::now();
+                let chosen = match python::select(start, deadline, cli.py_modules.as_deref()) {
+                    Ok(value) => value,
+                    Err((status, msg)) => {
+                        emit_exec_err_status(
+                            cli.json,
+                            cli_t0,
+                            win_heals,
+                            "python-unavailable",
+                            msg,
+                            Some(status),
+                        );
+                        return status;
+                    }
+                };
+                let mut cmd = chosen.command();
+                selection = Some((start, chosen));
                 cmd.args(["-u", "-"]);
                 cmd
             }
@@ -2887,6 +2955,8 @@ pub fn run_cli(args: &[String]) -> i32 {
         .env("NEXT_TELEMETRY_DISABLED", "1")
         .stdin(if stdin_bytes.is_some() {
             Stdio::piped()
+        } else if cli.stdin {
+            Stdio::inherit()
         } else {
             Stdio::null()
         });
@@ -2924,13 +2994,39 @@ pub fn run_cli(args: &[String]) -> i32 {
         .stdout(Stdio::from(out_f))
         .stderr(Stdio::from(err_f));
 
+    #[cfg(windows)]
+    let t0 = selection.as_ref().map(|s| s.0).unwrap_or_else(Instant::now);
+    #[cfg(windows)]
+    if selection.is_some() && t0.elapsed() >= deadline {
+        drop(child_cmd);
+        let _ = fs::remove_file(&out_file_p);
+        let _ = fs::remove_file(&err_file_p);
+        emit_exec_err_status(
+            cli.json,
+            cli_t0,
+            win_heals,
+            "python-unavailable",
+            "[ap exec] Deadline expired before Python launch. Script was not run.",
+            Some(124),
+        );
+        return 124;
+    }
+    #[cfg(not(windows))]
     let t0 = Instant::now();
     let mut child = match child_cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
+            #[cfg(windows)]
+            if let Some((_, s)) = &selection {
+                s.receipt(false);
+            }
             let _ = fs::remove_file(&out_file_p);
             let _ = fs::remove_file(&err_file_p);
-            let msg = format!("[ap exec] failed to spawn `{label}`: {e}");
+            let msg = if cli.lang.is_some() {
+                format!("[ap exec] failed to spawn script interpreter: {e}")
+            } else {
+                format!("[ap exec] failed to spawn `{label}`: {e}")
+            };
             #[cfg(windows)]
             let msg = if shell_str.is_none()
                 && e.kind() == std::io::ErrorKind::NotFound
@@ -2949,7 +3045,8 @@ pub fn run_cli(args: &[String]) -> i32 {
                 "spawn-err",
                 false,
                 t0.elapsed().as_millis() as u64,
-                Some(&msg),
+                // The diagnostic contains the command line. Only the caller needs it.
+                Some(&format!("spawn failed ({:?})", e.kind())),
             );
             if cli.json {
                 println!(
@@ -2972,7 +3069,6 @@ pub fn run_cli(args: &[String]) -> i32 {
         });
     }
 
-    let deadline = Duration::from_secs(cli.timeout.max(1));
     let mut timed_out = false;
     let exit_code = loop {
         match child.try_wait() {
@@ -3035,7 +3131,11 @@ pub fn run_cli(args: &[String]) -> i32 {
         heals.push("orphan-cut");
         win_heals += 1;
     }
-    if exit_code == 2 && !timed_out && shell_str.is_some() && combined.contains("regex parse error")
+    if exit_code == 2
+        && !timed_out
+        && cli.lang.is_none()
+        && shell_str.is_some()
+        && combined.contains("regex parse error")
     {
         if let Some(retry_raw) = try_build_rg_fixed_retry(&label) {
             let (mut rcmd, _, _) = build_shell_command(&retry_raw, false);
@@ -3214,22 +3314,32 @@ pub fn run_cli(args: &[String]) -> i32 {
         err_note.as_deref(),
     );
 
+    #[cfg(windows)]
+    let python_receipt = selection.map(|(_, s)| s.receipt(exit_code == 0 && !timed_out));
     if cli.json {
+        let receipt = json!({
+            "ok": exit_code == 0,
+            "exit_code": exit_code,
+            "timed_out": timed_out,
+            "elapsed_ms": elapsed_ms,
+            "pipe_grace_ms": cli.pipe_grace_ms,
+            "orphans_cut": orphans_cut,
+            "heals": heals,
+            "raw_bytes": raw_len,
+            "emitted_bytes": out_len,
+            "output": final_text,
+        });
+        #[cfg(windows)]
+        let receipt = if let Some(choice) = python_receipt {
+            let mut receipt = receipt;
+            receipt["interpreter"] = choice;
+            receipt
+        } else {
+            receipt
+        };
         println!(
             "{}",
-            serde_json::to_string_pretty(&json!({
-                "ok": exit_code == 0,
-                "exit_code": exit_code,
-                "timed_out": timed_out,
-                "elapsed_ms": elapsed_ms,
-                "pipe_grace_ms": cli.pipe_grace_ms,
-                "orphans_cut": orphans_cut,
-                "heals": heals,
-                "raw_bytes": raw_len,
-                "emitted_bytes": out_len,
-                "output": final_text,
-            }))
-            .unwrap_or_default()
+            serde_json::to_string_pretty(&receipt).unwrap_or_default()
         );
     } else if !final_text.is_empty() {
         print!("{final_text}");

@@ -1,51 +1,52 @@
-# 反淘汰架构深潜：瞄准思考链与物理边界的纯 Rust 原语设计（`ap` v2.94）
+# ap 的设计目标 · 让 Windows 上的执行经验可以复用
 
-[English](./DESIGN.md) | [简体中文](./DESIGN.zh-CN.md) · [演进总手册](./HANDBOOK.zh-CN.md) · [实战手册](./PLAYBOOK.zh-CN.md) · [共同维护](../CONTRIBUTING.zh-CN.md) · [PR 模板](../.github/PULL_REQUEST_TEMPLATE.md)
+[English](DESIGN.md) · [简体中文](DESIGN.zh-CN.md) · [项目主页](../README.zh-CN.md) · [实现架构](ARCHITECTURE.zh-CN.md) · [现行规范](PROCESS_RSI_SPEC.zh-CN.md)
 
-## 1. 为什么 95% 的开源 Agent 项目活不过半年？
+**ap 以整台 Windows 电脑为载体，持续改进大模型执行任务的过程。** 从选工具、传递文件到检查结果，改进的最小单位是一个可以复验的步骤。判断进步的单位是用户交给 Agent 的整件事。
 
-- **纯提示词角色扮演与套路清单最先消亡**：前沿模型每次强化学习后训练都会吸收这些软套路，冗长的 `AGENTS.md` 说教反而退化为注意力噪音与延迟税。
-- **重型多智能体包装器其次消亡**：各大官方宿主（`codex`、`opencode`、`pi`、`claude`、`agy`、`qwen`、`gemini`、`grok`、`hermes`、`openclaw`）原生掌控对话循环与子智能体调度。
-- **有损向量 RAG 包装器随之淘汰**：近似语义切片不仅需要 Docker 与 API Key，更比不上毫秒级精确语法树地图与确定性检索。
+比如用户要导出本批明细。点击成功、下载完成、表格能打开，都可能伴随错误交付。Agent 还需要知道文件是否来自本次操作，批次和每行数据是否正确。下次换浏览器、换 Agent，仍然可以沿用这套检查。具体批次、数据和权限要由新任务提供。
 
-**架构铁律**：绝不生产 AI Slop，只在**自回归 Token 生成与操作系统/语法树/二进制/网络/浏览器进程发生物理错位的四道边界**上，用**纯 Rust 单文件二进制（`ap` / `ap.exe`）** 同时输出 **Unix CLI** 与 **标准 `ap mcp` JSON-RPC 服务**。
+## 一次经验怎样影响下一次执行
 
----
+1. **先约定完成条件。** 写明预期产物、独立核对的依据，以及哪种表面成功必须拒绝。验收条件在比较前固定。
+2. **用现有工具跑一遍。** 在任务允许的范围内记录工具版本、输入输出格式、退出状态和结果。找到第一次出错或需要人接管的步骤。
+3. **改一个环节。** 优先复用已有程序、公开接口或已有 Mod。用同一输入重放基线和候选，再试一个独立样本和一个容易误用的反例。
+4. **有条件地复用。** 把适用条件、做法、验收方法、反例和失效条件放在一起。换项目时只带走通用做法。工具版本、格式或验收依据变动后，重新验证。新版本原生已解决就撤下旧步骤。
+5. **让反馈改进筛选方法。** 如果一条建议造成误交付，将漏检场景加入回归，修正选用规则，再用未见过的任务验证新版规则。保留旧版以便撤回。
 
-## 2. 大模型不可逾越的四道认知与物理边界（`v2.94`）
+这就是这里的**过程 RSI（递归自我改进）**。模型权重保持不变。电脑上的应用可以共同参与一个任务，每次访问仍受该任务的授权限制。默认不要求收集全机活动、私人会话或模型内部推理。
 
-| `<thinking>` 思考链与系统边界 | 本机 `11.3 万+` 次调用与真实推理流实测损耗 | 纯 Rust 确定性器官与开源顶尖算法融合（`v2.94`） |
-| :--- | :--- | :--- |
-| **1. 冷启动高熵盲猜、二进制盲区与旧屎山污染** | `3 万+` 次超 `8 KB` 输出刷屏；`650+` 次裸 `ls` 刷屏；反复手写脆弱 `node -e`/`python -c` 解析 Office/PDF/SQLite/`.asar`/PE/ELF/Java/.NET/Protobuf/SourceMap/Markdown 章节或缺少结构化 AST 搜索、语义 Diff、IPC 图与符号时间共变历史。 | **`ap ls`**（限深列目录 + MSYS2 路径规范化）+ **`ap-atlas`**（Aider **Personalized PageRank**、`<60ms` 守卫感知 9 轴 `surface --include-binaries`、`variants` 守卫不对称扫描、`<25ms` `locate`、并行 `trace`/`changes`/`history` 符号提交/Blame/共变耦合、DOM `#id`/路由与 Slop 雷达）+ **`ap read` / `ap diff`**（`--section`/`--around`/`--surface`/`--ipc-graph`/AST-CFG 语义 Diff/C++ `--outline`）/ **`ap search`**（`--ast` 元变量与节点结构化匹配、`-F`/`-i`/`--max`/`--include`/`--code-only --no-tests`）/ **`ap query`** + **`ap-sieve`**（`-98.8%` 日志、FTS5 `search`/`peek`、300 行错误洪流封顶）+ **`ap-probe slice`** |
-| **2. 跨文件记忆漂移、补丁失配与 Shell 转义崩溃** | 跨文件写串 `#id`/路由；`735+` 次缩进/空行漂移补丁失配；`528+` 次 Windows PowerShell `$_` 变量剥离、`rg` 正则报错、GBK 编码与超长 `PATH` 截断崩溃。 | **`ap-splice`**（`view`、避开注释字符串的 `rename`、Aider 三级 + 四级空行容错与 Hashline `L:HH\|` `apply`、BOM/CRLF/文件权限保留、`<5ms` 跨文件静态链接与 `PostToolUse` `check --hook`、`ap undo`）+ **`ap exec`**（UTF-8 锁死、`cd &&` 前缀加速、PS 单引号自愈、慢 `grep -rl`/`rg -F` 自愈、Win32 Job Object）+ **`ap mcp`**（**MCP `2025-11-25`/`2025-06-18`**、`37` 个强类型 `outputSchema` 工具 + 11 宿主 TOML/JSON 无损接线） |
-| **3. Windows 验证税、网络/浏览器实测与内存脑补** | **71%–75% 的原生步骤**耗在服务挂死、残留端口、手写 150 行浏览器/WS/HTTP 鉴权与 CORS/并发脚本、零断言假绿灯测试。 | **`ap-probe`**（空闲端口 `smoke`、桌面/移动双端 `ui` 巡检、非侵入式 `cdp --watch-ms/--export-role`、`http --roles-matrix/--flow/--mutate-matrix/--from-har/--race`、RFC 6455 `ws --origin-matrix/--replay-har`、`win --all/--procs/--sig/--weak-acl/--com/--rpc`、`tls`/`tcp`/`listen`/`ps`/`fs`、AST 变异 `mutate`、`fuzz`、`run`/`diff`）+ **`ap guard verify --deep`** |
-| **4. 叮嘱失灵、死循环、压缩失忆与长程 KV-Cache 跌落** | 长会话下模型无视文字规则；相同命令反复报错空转；QuickJS `codemode` `.output.slice()` `TypeError`；中文压缩超留 2–3 倍或中途打穿 KV-Cache。 | **`ap-guard`**（`<2ms` `exit 2` 硬规则、`ai-surface`、`sec` C/C++/Java/TS/Py/Go/Rust CWE 检测、语义 `diff`、交付门禁 `pack`、3 次死循环熔断）+ **`ap-baton`**（结构化证据图 `observe`/`hypothesis`/`revise`/`graph`/`promote` 含漂移失效、正交 `frontier` 调度、`claim` 租约、CJK+BM25 `dedup`）+ **`ap-recall`**（两阶段 FTS5 索引、Laplace `feedback`、负向规则保底槽、增量 `sync`）+ **`ap pi`**（22 项 Pi 运行时补丁 + 模块化缓存中立 `zz-ap-accelerator.ts`）+ **`ap audit --maintainer`**（100% 离线零隐私 6 智能体简报） |
+## 用现有版本验证表格
 
----
+在源码根目录打开 PowerShell，确保 `ap` 可用。下面的[合成样例](../examples/windows-export/)使用事先给定的参考表。两份导出都合计 26。按行号比对时，交换行的排列顺序应通过，把两个数量填到错误的行号上应拒绝。
 
-## 3. 为什么选择纯 Rust（`v2.94`）+ 原生内置 `ap mcp`？
-
-1. **编译期零开销安全与微秒启动（`Rust > C & Python`）**：所有权安全、`OnceLock` 全局单次编译自动机（热循环零正则重编译）、零 GC 停顿、零外部运行时依赖，内置 Windows 长 `PATH` 裁剪、UTF-8 锁定与 Win32 Job Object 进程树回收。
-2. **渐进式 MCP 按需发现（`ap mcp --profile full|core|deferred`）**：完整支持 **MCP 2025-06-18** stdio JSON-RPC：默认 `full` 暴露全量 **37 个带强类型 `outputSchema` 工具**；也可选 `core`（8 常用工具 + `ap_discover`/`ap_call`）或 `deferred`（仅 2 个元工具，削减约 **94%** 前置 Schema Token 税），全面淘汰脆弱命令行转义。
-3. **7 个物理隔离 Crate（`0` 兄弟依赖）**：每个 `crates/ap-*` 均可独立编译安装，与根模块共同编译为单个约 `15 MB` 原生二进制（全量 7 技能静默描述仅占 **`390 tokens`**）。
-
----
-
-## 4. 三层演进模型：稳固的通用底座 + 按需的「模型 × 框架」适配层
-
-`ap` 有意把**通用能力底座**、**跨宿主实证运行日志**与**按需适配层**解耦，保证能力上限持续推高的同时，绝不退化成臃肿、易碎的重型包装器：
-
-```text
-第 3 层 · 按需适配层（Model × Harness）--> 11 宿主 TOML/JSON MCP 与 Hook 挂载（`ap init -a <harness>`、`ap pi patch`）
-                                          + 模型档位调优（`--profile core|deferred`、KV-Cache/脱水阈值）
-第 2 层 · 实证驱动层（真实过程日志）  --> 汇集各家 Harness 与各代模型在真机执行中的真实卡点
-                                          （通过离线零隐私 `ap audit --maintainer` 量化沉淀）
-第 1 层 · 通用能力底座（`ap` 单二进制） --> 纯 Rust 物理级底层器官：读写搜、SQLite、二进制/归档、
-                                          AST 安全改码、HTTP/WS/CDP/Win 探针、OS 护盾、门禁与 `ap mcp`
+```powershell
+$d = 'examples/windows-export'
+$sql = Get-Content -Raw -LiteralPath "$d/check.sql"
+$result = ap query -f "expected=$d/expected.csv" -f "received=$d/swapped.csv" --json $sql
+if ($LASTEXITCODE -ne 0) { throw 'ap query failed' }
+$diff = ($result | ConvertFrom-Json).records[0].differences
+if ($null -eq $diff) { throw 'Missing comparison' }
+if ($diff -eq 0) { 'MATCH' } else { 'MISMATCH' }
 ```
 
-### 三条架构边界铁律
+这次应输出 `MISMATCH`。把 `swapped.csv` 换成 `correct.csv` 后应输出 `MATCH`。[检查语句](../examples/windows-export/check.sql)逐组比较批次、行号、数量和出现次数。它只验证表中这三个字段及其重复次数。文件是否来自本次下载仍需由调用方确认。缺少独立参考时，内容应标为未核实。
 
-1. **共性上沉进底座，特性留在适配层**：只要从某一个框架或模型日志里挖出的问题具有普遍性——如 Windows/MSYS2 引号与路径转义、UTF-8 锁死、二进制/归档/HAR 解析、AST 搜索去噪、验证门禁——就沉淀进**第 1 层通用底座**；只有强绑定宿主内部实现的补丁（如 `ap pi patch`）或特定模型参数偏好（如缓存续热 TTL、工具 Schema 裁剪档位）留在**第 3 层按需适配**。
-2. **未启用即零税负**：不用的 Agent 框架和模型不注入任何 Prompt、不触发运行时Hook、不占任何 Schema Token（核心 7 技能静默占用恒定锁死 **`390 tokens`**）。
-3. **底座追求多年不朽，适配层设计为随时可退场**：无论明年主流是哪款 CLI 或模型，第 1 层物理工具永远刚需；而第 3 层每个适配模块都严格声明式、幂等、可由 `ap doctor` 核验——一旦上游框架或下一代模型原生抹平了对应缺陷，该适配即可整块卸载，零历史包袱。
+## 哪些能力已经具备
+
+| 工作环节 | v3.0.1 可用的能力 | 仍需调用方判断 |
+|---|---|---|
+| 执行与回查 | `ap exec`、`ap sieve` 运行命令，按需回读测试原文 | 命令所做的事是否达到了用户目标 |
+| 跨应用交付 | `ap read`、`ap query` 读取文件，做结构化比对 | 文件来源、参考值和需要验证的字段 |
+| 交接与复用 | `ap relay` 交接项目，`ap recall` 检索规则和检查来源，`ap mod verify` 校验规则样例 | 检索到的建议是否适用于本次任务，过期建议应跳过 |
+| 找改进机会 | `ap mine` 汇总常见阻碍，`ap gain --observed` 展示实测数据 | 少输出一些字节能否让更多任务通过验收 |
+
+自动跨项目选择方法、在多个 Agent 之间迁移并按结果撤回，是待验证的产品方向。当前示例由人或调用方明确选择检查方法。
+
+## 工程取舍与验收
+
+新增产品能力聚焦 Windows。现有其他平台发行包继续可用。优先让客户端通过 CLI 或 MCP 调用本机已有的工具。宿主专有接法放在 [Harness Mod](../mods/harnesses/)，工具差异放在[工具 Mod](../mods/tools/)，模型参数放在[模型配置](../mods/packs/)。只有可跨工具复用且有独立验证的共性需求，才考虑加入 Rust 核心。
+
+对新任务固定模型、工具、时间与预算，分别比较默认路径、直接沿用旧做法、按适用条件选择做法。统计无需人工接管就通过独立验收的任务数，单列误交付、超时、人工接管和实际开销。跨 Agent 的实验要隔离会话、保留新项目，禁止传递答案。错误交付增加时暂停推广，查清漏掉的反例。
+
+欢迎[提交一个 Windows 案例](https://github.com/xgbtxy/ap/issues/new/choose)。说明任务、出错的一步、用什么确认做对了，以及哪种相似情形不该套用同一做法。请使用虚构输入，保留私人材料在本机。

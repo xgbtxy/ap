@@ -18,15 +18,20 @@ body:
     id: environment
     attributes:
       label: Tools and versions / 工具和版本
-      placeholder: Windows 11, PowerShell 7, Codex, ap 3.0.0-rc.1
+      placeholder: Windows 11, PowerShell 7, Codex, ap 3.0.1
   - type: textarea
     id: example
     attributes:
       label: Minimal example / 最小复现
-      description: A command and a few lines of synthetic input. 一条命令和几行虚构输入即可。
+      description: A command or a few steps across apps, with invented inputs. 可以是一条命令，也可以是跨应用操作的几步，数据请用虚构样本。
       render: text
   - type: textarea
     id: expected
     attributes:
       label: How would you check the fix? / 怎样算解决了？
       placeholder: Both failed test names should be visible. / 能同时看到两个失败用例名。
+  - type: textarea
+    id: counterexample
+    attributes:
+      label: What could fool the check? / 哪种情况容易误判？
+      placeholder: The total is right but two rows have each other's values. / 合计正确，两个行号对应的数量却反了。

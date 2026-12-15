@@ -1,5 +1,12 @@
 # Changelog
 
+## v3.1.0
+
+- **Pick up a failing test.** Run an approved test with `ap check`, inspect the last result with `ap check last` and read the original bytes with `--raw`. A recorded pass never verifies the current change.
+- **Locate the code.** Use `ap orient . --task NAME` or pass a task to `ap_orient` to find relevant code, tests and suggested arguments. With a fresh Python unittest record, `--failure 1` finds the first failure without starting another test. Check the suggested target before executing it.
+- **Use the right environment.** Pass literal arguments and input through `ap_exec`. On Windows, check Python module availability and use `ap compat` to test how PowerShell writes JSON.
+- **Upgrade.** Replace the executable and restart your MCP client to discover the updated tools. Test output may contain private data. Review the [local retention and verification rules](docs/CHECK.md) before recording a run.
+
 ## v3.0.1
 
 - **Keep the failure reason.** On recognized Rust panics, `sieve` keeps the source location with its adjacent reason. The Cargo/pytest comparison falls back if a shorter candidate drops that evidence. `ap demo` now compares equally sized views of the sample.
@@ -101,4 +108,3 @@
 ## v2.96.1
 - fix(ap-guard): auto-sieve now also rejects \r, ${ parameter expansion and trailing \ line continuation.
 - fix(ap-guard): hooked shell rewrites no longer auto-approve (permissionDecision: allow removed) and & / $( are rejected by auto-sieve. Thanks @wangyichuan9587-maker (PR #2).
-

@@ -1,6 +1,10 @@
-# Process-RSI 技术规范（`ap` v3.0.1）
+# Process-RSI 技术规范（`ap` v3.1.0）
 
 [回放与运行时过滤器选择](REPLAY.zh-CN.md)
+
+[测试结果回看预览](CHECK.zh-CN.md)提供 `ap check`、`ap check last` 和 `ap_verify` 的只读选项 `last=true`。
+
+[PowerShell JSON 文件验收](COMPAT.zh-CN.md) 包含 `ap compat` 和 `ap_exec` 的可选 `compat` 模式。
 
 [English](./PROCESS_RSI_SPEC.md) · [简体中文](./PROCESS_RSI_SPEC.zh-CN.md) · [架构设计](./ARCHITECTURE.zh-CN.md) · [实测基准](./BENCHMARKS.md) · [AGENTS.md](../AGENTS.md)
 
@@ -64,7 +68,7 @@ ap gain [--json] [--reset] [--since-hours <N>] [--home <DIR>]
 
 `mcp` 与 `rows` 分开，按已知的顶层工具名、宿主和模型家族汇总 `calls`、`failed`、`previews`、`elapsed_ms` 和 `returned_bytes`。只统计已落盘且带有成功状态的 MCP 事件。`previews` 是成功的直接 `ap_edit` 预览次数，包含在 `calls` 中。[复验一个编辑任务](REPLAY.zh-CN.md#预览一次中文改动再交接)。
 
-v3.0.1 的 `timings` 按显式来源标签、命令或工具名汇总 `exec`、sieve 操作和已知顶层 MCP 工具。它与另两张表有重叠。只统计同时有 `ms` 和 `ok` 的记录，0 毫秒有效。分位数采用最近秩。`nonzero` 表示未成功次数，`slow_nonzero` 表示其中达到 `slow` 门槛的次数，含恰好等于 `slow_ms` 的记录，门槛目前为 30000 毫秒。旧记录中占位字节不影响耗时统计。
+v3.1.0 的 `timings` 按显式来源标签、命令或工具名汇总 `exec`、sieve 操作和已知顶层 MCP 工具。它与另两张表有重叠。只统计同时有 `ms` 和 `ok` 的记录，0 毫秒有效。分位数采用最近秩。`nonzero` 表示未成功次数，`slow_nonzero` 表示其中达到 `slow` 门槛的次数，含恰好等于 `slow_ms` 的记录，门槛目前为 30000 毫秒。旧记录中占位字节不影响耗时统计。
 
 已测量的 sieve 摘要新增 `sieve_timing.action`（`run` 或 `pipe`），仅 `run` 记录 `capture_ms`。`breakdown` 只统计有完整分段且采集时间不超过总耗时的记录。每条记录将耗时减去采集时间，累加到 `processing_ms`，不含写统计日志和最终打印。缺少分段时省略该字段。[复验一次运行](REPLAY.zh-CN.md#时间花在哪了)。
 
@@ -183,3 +187,22 @@ ap mod check [--dir <PATH>] [--json]               # 检查健康度、重名冲
 3. `cargo test --workspace -- --test-threads=2`
 4. `cargo build --bin ap && ./target/debug/ap mod verify --all --json > mod-verify-report.json`
 5. 生成 `mod-scorecard.md`（带 `<!-- ap-mod-verify-scorecard -->` 标记，逐 Mod 列出 `Token Savings`、`Neg-Control Retention` 与 `20-Iter p95`），写入 `GITHUB_STEP_SUMMARY` 并幂等更新 PR 评论（Fork 只读令牌时自动降级为仅 Job Summary）。
+
+## 按任务定位代码
+
+命令行可用 `ap orient . --task "calculate_fee"`，MCP 可向 `ap_orient` 传入 `{"path":".","task":"calculate_fee"}`。症状有歧义时补上包名或函数名。同时省略 `task` 和 `failure` 时返回项目地图。任务字段需要非空短语，最多 1,024 个 UTF-8 字节。不要填入私人数据。
+
+也可用 [`ap orient . --failure 1`](CHECK.zh-CN.md#试一次交接) 或向 `ap_orient` 传入 `{"path":".","failure":1}`。序号为从 1 开始的正整数，不能与 `task` 同用。只读取本项目有效的 Python unittest 失败记录，按完整用例名定位。响应多出 `failure` 对象，含记录标识、序号、总数、用例名、可识别的断言及可选的数值子测试参数。历史失败标明 `replayed=true`、`verified_now=false`、`accepted=false`。记录失效或失败无法识别时返回错误。查询不会执行测试。
+
+命令行的 `--json` 和 MCP 结构化结果共用以下字段。
+
+- `matches` 按相关度给出相对路径、从 1 开始的行号、摘录和测试标记。源码按不可信数据处理。摘录不完整时，编辑前查看原文件。
+- ambiguous 为 true 时应补充更精确的函数名或包名，此时不会建议测试命令。
+- `scanned` 是读取的源码文件数，`limited` 提醒检索不完整。跳过链接、忽略路径和依赖树。最多读取 2,048 个源码文件，单文件 512 KiB，合计 24 MiB。找不到时应缩小目录或精确搜索。
+- `plans` 最多给出三条建议，各含相对项目根的工作目录、逐项参数和依据。覆盖部分 Python unittest、pytest、Node 内置测试和常规 Rust 集成测试。可识别 Windows 虚拟环境，无需启动解释器。不会把日志或包管理脚本拼成要执行的命令。
+- 可选的 `previous.plans` 按从零开始的序号标出相同条件下[曾经通过的测试](CHECK.zh-CN.md#交给下一个-agent)。范围取自上次检查。定位有歧义或扫描未完成时，不使用旧记录推荐。
+- `executed` 固定为 false。建议没有通过或失败状态。确认项目可信且已有执行权限后，基于原项目根解析工作目录，再将该目录和核对过的 argv 交给 `ap_exec`。不要把参数拼成 shell 字符串。argv 模式不能与 command、base64、lang 或端口选项混用。含目录的相对程序路径按 cwd 解析。项目全量验收仍需单独进行。
+
+`ap_search` 的 queries 数组中，连续且同目录的文本查询共用一次遍历，过滤、顺序和配额各自独立。
+
+`ap gain --observed --json` 会把直接按任务或失败序号查询的次数计入 `ap_orient` 的 `task_calls`。顶层 MCP 调用优先使用显式 AP_HARNESS。未设置时只接受精确匹配的已知客户端自报名称，未知来源保持未归属。计时记录不保存任务文本、源码摘录或原始客户端名。历史记录不回填标签。

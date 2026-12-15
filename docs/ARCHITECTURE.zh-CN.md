@@ -1,6 +1,6 @@
-# `ap` v3.0.1 系统架构
+# `ap` v3.1.0 系统架构
 
-[English](./ARCHITECTURE.md) · [简体中文](./ARCHITECTURE.zh-CN.md) · [Process-RSI 技术规范](./PROCESS_RSI_SPEC.zh-CN.md) · [反淘汰设计理念](./DESIGN.zh-CN.md) · [研发手册](./HANDBOOK.zh-CN.md) · [实测基准](./BENCHMARKS.md)
+[English](./ARCHITECTURE.md) · [简体中文](./ARCHITECTURE.zh-CN.md) · [Process-RSI 技术规范](./PROCESS_RSI_SPEC.zh-CN.md) · [Windows 过程 RSI](./DESIGN.zh-CN.md) · [研发手册](./HANDBOOK.zh-CN.md) · [实测基准](./BENCHMARKS.md)
 
 ---
 
@@ -27,7 +27,7 @@
 +-----------------------------------------------------------------------------+
 ```
 
-关于认知与物理边界的详细论证，请参阅 [反淘汰架构设计（`docs/DESIGN.zh-CN.md`）](./DESIGN.zh-CN.md) 与 [核心研发手册（`docs/HANDBOOK.zh-CN.md`）](./HANDBOOK.zh-CN.md)。
+[Windows 过程 RSI](./DESIGN.zh-CN.md) 介绍产品方向和可运行的样例。[早期研发手册](./HANDBOOK.zh-CN.md) 记录了原有设计的背景。
 
 ---
 

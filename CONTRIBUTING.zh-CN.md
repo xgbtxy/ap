@@ -2,12 +2,12 @@
 
 [English](./CONTRIBUTING.md) · **简体中文** · [项目主页](./README.zh-CN.md) · [研发理念](./docs/HANDBOOK.zh-CN.md) · [PR 模板](./.github/PULL_REQUEST_TEMPLATE.md)
 
-`ap` 的持续演进依靠一条**四源递归自我改进闭环（Recursive Self-Improvement Loop）**，绝不拍脑袋堆 Prompt：
+从一个需要重试或人工接管的 [Windows 任务](./docs/DESIGN.zh-CN.md) 开始。一个能复现错误的反例本身就有贡献价值。
 
-1. **外部社区与成熟工具调研**：持续关注开源社区（GitHub Issues / Discussions / 主流 Agent 生态）高频痛点，以及成熟工程工具（`ripgrep`、`fd`、`ast-grep`、`Aider`、`RTK`、`SWE-agent`、`tree-sitter`、`SQLite FTS5`、`Chrome DevTools / Playwright`、`oh-my-pi`）经过实战验证的设计，提炼最本质的算法精髓，用零依赖纯 Rust 实现。
-2. **本地分析 Agent 跑动日志**：优先用离线 `ap audit --maintainer` 或在宿主同意下只读观察真实工具执行过程中的卡点（引号/转义、GBK 编码、超时、重读、补丁失配、输出截断、反复手写一次性脚本、死循环、KV-Cache 跌落）。
-3. **对照源码最小化落地**：映射到 [`src/`](./src) 与 [`crates/ap-*`](./crates) 对应原语，严守 [`AGENTS.md`](./AGENTS.md) 架构铁律，不留 AI Slop。
-4. **真实实践对照测试 + 结构化 PR 交付**：不止跑单元测试，还必须构造**脱敏真实实践场景**做改前/改后实测对照（耗时、步数、报错率、输出字节、缓存/Token 收益），并按 [`.github/PULL_REQUEST_TEMPLATE.md`](./.github/PULL_REQUEST_TEMPLATE.md) 输出**精确到 `文件:符号/行号` 的改动地图**，让维护者不用通读全仓代码也能在几分钟内精准 Review 并合并，驱动下一轮迭代。
+1. **找出失败步骤。** 核对原始反馈和成熟工具已有的能力。能用本机程序或公开接口解决就优先复用。
+2. **安全复现。** 使用虚构输入，给出工具版本、预期结果和独立验收方法。本地统计数据可选。
+3. **只改相关环节。** 先考虑样例、Mod 或应用接入。通用 Rust 原语沿用[工程规范](./AGENTS.md)。写明什么时候应该停用这一改法。
+4. **验证整件事。** 在同一个任务上比较基线与改法，再试独立样本和反例。在 [PR 模板](./.github/PULL_REQUEST_TEMPLATE.md) 里同时说明误交付、接管情况与耗时或输出变化。
 
 欢迎你用自己的 Coding Agent（`Claude Code`、`Codex`、`Cursor`、`Pi`、`Antigravity`、`Grok`、`OpenCode`、`Gemini CLI` 等）一起加入这个飞轮！
 
@@ -32,23 +32,23 @@
 > **用法**：`git clone https://github.com/xgbtxy/ap.git` → 在仓库目录打开你的 AI Agent → 复制发送下方整段提示词。完成后直接按 AI 生成的 PR 报告审核提交即可。
 
 ```text
-请作为当前开源项目 `ap` 的共同维护者，启动一轮【四源递归自我改进闭环】：结合外部社区与成熟工具调研、本地 Agent 运行过程日志分析、当前仓库源码审计、以及真实实践前后对照测试，设计并实现 1–3 项高价值、100% 通用的纯 Rust 优化，并严格按照 `.github/PULL_REQUEST_TEMPLATE.md` 输出便于维护者快速审阅合并的结构化 PR 报告。
+请作为 ap 的共同维护者阅读 docs/DESIGN.zh-CN.md。选一个需要人接管或发生误交付的真实 Windows 任务。先定义独立验收，再复用已有工具，对照基线检验一种改法。一个新样例或一项更可靠的检查也可以解决问题。按 .github/PULL_REQUEST_TEMPLATE.md 记录结果。
 
 【隐私与防误用硬红线（最高优先级）】
 1. 只看“过程卡点”，绝不触碰业务隐私：
-   - 优先先运行本地离线命令 `ap audit --maintainer` 获取脱敏纯数字简报；
-   - 若宿主用户介意扫描本机全部 AI 历史记录文件，请立即停止扫描原日志，改为仅依据 `ap audit --maintainer` 数字简报、外部社区调研或用户手动提供的脱敏报错片段开展工作；
+   - 先用公开反馈或合成样例。本机历史数据可选。
+   - 仅在用户明确同意后使用本地分析数据。没有这类数据就继续验证公开案例。
    - 若获同意抽样本地日志，只允许抽象最小合成复现报错模式；结论、代码、注释、测试、文档、Commit 与 PR 文本中严禁出现任何真实项目名、业务代码、用户提示词原文、本机用户名/绝对路径、内网域名、账号、Cookie、Token 或密钥。
 2. 严禁误用：所有能力严格限定在通用软件工程、排障调试、QA 自动化测试或授权防御性配置核查范畴，禁止任何未授权攻击、利用载荷或凭据窃取功能。
 
 【四步递归自驱执行流程】
-Step 1 · 外部社区与成熟工具调研：
-- 若当前环境允许联网检索，调研近期开发者社区（GitHub / HN / 主流 Coding Agent 生态）关于 AI 编程代理工具链的高频执行痛点（Windows/macOS Shell 崩溃、MCP 阻塞、长日志膨胀、编辑失配、死循环、KV-Cache 失效等）与成熟开源工具（ripgrep/ast-grep/Aider/RTK/SWE-agent/oh-my-pi 等）的工程解法；若离线受限，则基于成熟工程经验明确标注检索限制并聚焦实证机制。
-- 只提炼核心算法/确定性规则，拒绝简单套壳或堆砌 Prompt。
+Step 1 · 找到出错的步骤，检查已有能力
+- 沿 Windows 任务涉及的应用、文件和命令核对原始反馈与已有修复。
+- 优先试用已有工具、公开接口或 Mod，指出还缺哪一步。
 
-Step 2 · 本地过程摩擦剖析 + 源码映射：
-- 运行 `ap audit --maintainer`（或在明确同意下只读抽样 `~/.codex/sessions`、`~/.claude/projects`、`~/.pi/agent/sessions`、`~/.grok/sessions`、`~/.gemini/` 中的工具调用失败与低效模式），交叉对比 Step 1 调研结果，选出 Top 1–3 个“高频 × 可机械根治”的通用卡点。
-- 对照 `ap` 源码精确定位：
+Step 2 · 复现问题
+- 预先写明独立验收依据和一种容易误判的错误结果，保留基线与版本信息。使用合成输入。
+- 需要改 ap 时再参考以下源码位置。
   * Shell 引号/转义/GBK/路径/超长 PATH -> `src/exec.rs`, `src/install.rs`
   * 反复手写 `python -c`/`node -e` 解析文件/HTTP/二进制/日志 -> `src/read.rs`, `src/query.rs`, `crates/ap-probe/src/`
   * 重复读大文件 / 手工 `head`/`tail`/`sed` -> `src/read.rs`, `crates/ap-atlas/src/`, `crates/ap-splice/src/`
@@ -58,13 +58,13 @@ Step 2 · 本地过程摩擦剖析 + 源码映射：
   * 相同报错死循环 / 压缩失忆 -> `crates/ap-guard/src/`, `crates/ap-baton/src/`
   * Pi / 推理模型缓存跌落或工具调度抖动 -> `src/pi_patch.rs`, `src/install.rs`
 
-Step 3 · 纯 Rust 实现与架构铁律遵守（`AGENTS.md`）：
+Step 3 · 先复用工具或 Mod。确需新增通用 Rust 原语时遵守 AGENTS.md。
 - 零新增外部运行时依赖，非必要不增 Cargo 依赖；
 - `crates/ap-*` 各子 crate 之间保持 0 兄弟依赖（物理隔离）；
 - 热循环禁用 `Regex::new`（用 `OnceLock`）；不做纯 Prompt 堆砌；
 - CLI 参数/子命令若有变动，同步更新 `src/mcp.rs`（含 `outputSchema`）与中英文文档（`*.md` & `*.zh-CN.md`），不擅自撑大 `skills/*/SKILL.md` 前导词预算。
 
-Step 4 · 真实实践测试（Before vs After）与门禁验收：
+Step 4 · 用新任务核实交付结果，验证能否拒绝反例。记录人工接管情况和方法的停用条件。
 - 为每项改动编写脱敏合成的单元/集成测试（使用 `example.com` 与临时目录）；
 - 额外构造一个贴近真实工程的脱敏实践场景（如真实命令行噪声、多文件补丁失配、超长日志或真实回归复现），实测并记录**改前 vs 改后**客观对比数据（耗时、步数、报错率、输出字节或缓存/Token 效果）；
 - 必须全部通过：

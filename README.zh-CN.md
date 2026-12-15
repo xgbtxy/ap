@@ -8,14 +8,31 @@
 
 我们想用 ap 这款开源软件，把你手头的普通电脑变成一台 **Agent PC**。今天在这台电脑上验证过的好办法，明天换了模型、换了 Agent，还能接着用。
 
-| 阶段 | 能做什么 |
-|---|---|
-| **v3.0.1 已有** | 本地 CLI 和 MCP 服务。可以用 UTF-8 运行命令、按行回查测试日志、查询表格，也可以把手头的任务交接给另一个 Agent。 |
-| **路线图** | 换个项目验证解法，条件合适时让其他 Agent 复用，失效时撤掉。用横跨多个 Windows 应用的真实任务衡量效果。 |
+## v3.1.0 · 上次失败在哪一行，换个会话也能接着查
+
+满 50 元免运费，刚好买了 50 元，还是收了 5 元。第一个 Agent 跑出了失败，第二个 Agent 想知道该改哪一行。
+
+在同一台电脑、同一项目目录里，第一个会话用 `ap check -- python -B -m unittest test_shipping` 跑测试。下次打开项目，直接查上一次记录里的第一处失败。
+
+```powershell
+ap orient . --failure 1
+```
+
+这个例子中能看到 `AssertionError: 5 != 0`、测试里的 `shipping(50)` 和实现里的 `total > 50`。正好差一个等号。[用两份临时文件试一次](docs/CHECK.zh-CN.md#试一次交接)。
+
+查询不会重跑测试。目前按失败序号定位支持能识别完整用例名的 Python unittest。记录过期或监测的输入变了，ap 会拒绝沿用。原始输出保存在本机，可用 `ap check last --raw` 复查。改完代码后仍需重新跑完整测试。
+
+| Agent 想做什么 | 可以先试 |
+| --- | --- |
+| 从一个函数名找到实现、测试和备选命令 | [`ap orient . --task "shipping" --json`](docs/PROCESS_RSI_SPEC.zh-CN.md#按任务定位代码) |
+| 在多个 Python 环境中找到能导入所需模块的解释器 | [`ap exec --py-modules`](docs/PLAYBOOK.zh-CN.md) |
+| 确认 PowerShell 写入的中文、嵌套值和数组都没变 | [`ap compat --zh`](docs/COMPAT.zh-CN.md) |
+
+希望下一次在这台电脑上做事时，能把折腾环境的时间省下来。欢迎带一个能复现的例子来[提 Issue](https://github.com/xgbtxy/ap/issues) 或[发 PR](CONTRIBUTING.zh-CN.md)。请用虚构数据代替私有日志。
 
 ## 离线试用
 
-[下载 Windows x64 版](https://github.com/xgbtxy/ap/releases/download/v3.0.1/ap-x86_64-pc-windows-msvc.zip) · [校验值和其他版本](#让我的-agent-试一次)
+[下载 Windows x64 版](https://github.com/xgbtxy/ap/releases/download/v3.1.0/ap-x86_64-pc-windows-msvc.zip) · [校验值和其他版本](#让我的-agent-试一次)
 
 解压后在该目录打开 PowerShell。无需 API 密钥，不用配置 Agent，也不用拿自己的项目做实验。
 
@@ -42,7 +59,7 @@
 ## 今天就能验证的效果
 
 <details>
-<summary>用 v3.0.1 和两份 CSV，找出填反的数量</summary>
+<summary>用 v3.1.0 和两份 CSV，找出填反的数量</summary>
 
 新建一个只放了 `ap.exe` 的文件夹，在里面打开 PowerShell。下面的命令会新建两份小文件，按编号核对数量。参考数据和核对方法都由你指定。
 
@@ -69,9 +86,9 @@
 
 ## 让我的 Agent 试一次
 
-选择对应平台的 [v3.0.1 压缩包](https://github.com/xgbtxy/ap/releases/tag/v3.0.1)，解压后就能运行，无需安装 Rust。
+选择对应平台的 [v3.1.0 压缩包](https://github.com/xgbtxy/ap/releases/tag/v3.1.0)，解压后就能运行，无需安装 Rust。
 
-[Windows x64](https://github.com/xgbtxy/ap/releases/download/v3.0.1/ap-x86_64-pc-windows-msvc.zip) · Linux [x64](https://github.com/xgbtxy/ap/releases/download/v3.0.1/ap-x86_64-unknown-linux-musl.tar.gz) / [ARM64](https://github.com/xgbtxy/ap/releases/download/v3.0.1/ap-aarch64-unknown-linux-gnu.tar.gz) · macOS [Apple 芯片](https://github.com/xgbtxy/ap/releases/download/v3.0.1/ap-aarch64-apple-darwin.tar.gz) / [Intel](https://github.com/xgbtxy/ap/releases/download/v3.0.1/ap-x86_64-apple-darwin.tar.gz) · [SHA256SUMS](https://github.com/xgbtxy/ap/releases/download/v3.0.1/SHA256SUMS)
+[Windows x64](https://github.com/xgbtxy/ap/releases/download/v3.1.0/ap-x86_64-pc-windows-msvc.zip) · Linux [x64](https://github.com/xgbtxy/ap/releases/download/v3.1.0/ap-x86_64-unknown-linux-musl.tar.gz) / [ARM64](https://github.com/xgbtxy/ap/releases/download/v3.1.0/ap-aarch64-unknown-linux-gnu.tar.gz) · macOS [Apple 芯片](https://github.com/xgbtxy/ap/releases/download/v3.1.0/ap-aarch64-apple-darwin.tar.gz) / [Intel](https://github.com/xgbtxy/ap/releases/download/v3.1.0/ap-x86_64-apple-darwin.tar.gz) · [SHA256SUMS](https://github.com/xgbtxy/ap/releases/download/v3.1.0/SHA256SUMS)
 
 演示使用内置日志，结束后自动清理临时归档。试自己的项目时，先让终端能找到 `ap`，或换成程序完整路径。按项目选一条让 Agent 执行。
 
@@ -101,7 +118,7 @@ ap sieve peek ID --lines 48:51
 
 用两份干净的项目副本，固定任务、模型和验收标准。先看结果是否正确，再对比总耗时、工具调用次数和重跑次数。交替顺序多跑几次。仅凭输出字节数无法推算任务提速或账单降幅。
 
-用 `ap gain --observed --since-hours 24` [查看已记录的调用](docs/REPLAY.zh-CN.md#核对真实使用)。v3.0.1 还可以[分清等命令和处理输出各花了多久](docs/REPLAY.zh-CN.md#时间花在哪了)。
+用 `ap gain --observed --since-hours 24` [查看已记录的调用](docs/REPLAY.zh-CN.md#核对真实使用)。v3.1.0 还可以[分清等命令和处理输出各花了多久](docs/REPLAY.zh-CN.md#时间花在哪了)。
 
 ### 我们打算怎样评测一台 Agent PC
 
@@ -118,7 +135,7 @@ ap sieve peek ID --lines 48:51
 <details>
 <summary>历史任务对照 · 15 组有完整耗时的 Windows 测试</summary>
 
-[15 组历史对照](docs/BENCHMARKS.md)的任务耗时降幅中位数为 **15.8%**。这些记录跨越多个早期版本和不同任务，不能预测 v3.0.1 在你项目里的提速幅度。
+[15 组历史对照](docs/BENCHMARKS.md)的任务耗时降幅中位数为 **15.8%**。这些记录跨越多个早期版本和不同任务，不能预测 v3.1.0 在你项目里的提速幅度。
 
 一次从零开发应用的对照中，Codex 的工具调用从 **23 次降到 9 次**，少等 100.7 秒，两次验收都是 6/6。另一次全栈升级中，Pi + DeepSeek 从 483 秒缩短到 271.5 秒，两次验收都是 8/8。
 
@@ -131,7 +148,7 @@ ap sieve peek ID --lines 48:51
 
 用 `ap demo --json` 查看两份摘要，`standard.text` 是默认结果，`filtered.text` 是规则结果。用 `ap demo --sample` 查看原文。
 
-先试默认摘要。要用一次运行对比两份摘要，执行 `ap sieve run --compare builtin:cargo-pytest-sieve -- cargo test`。如果规则漏掉已识别的 Rust panic 原因（如 `Checking cart limit`），v3.0.1 会退回默认摘要。[复验这个修复](docs/REPLAY.zh-CN.md#先验收修复再比速度)。
+先试默认摘要。要用一次运行对比两份摘要，执行 `ap sieve run --compare builtin:cargo-pytest-sieve -- cargo test`。如果规则漏掉已识别的 Rust panic 原因（如 `Checking cart limit`），v3.1.0 会退回默认摘要。[复验这个修复](docs/REPLAY.zh-CN.md#先验收修复再比速度)。
 
 用 `--keep` 指定候选摘要必须保留的文字。Windows PowerShell 5.1 可能改变管道字节。[复验规则的采纳与回退](docs/REPLAY.zh-CN.md#同一次命令比较两种摘要)，需要原文时用 `ap sieve peek`。
 
@@ -142,7 +159,7 @@ ap sieve peek ID --lines 48:51
 
 - 改函数前，`ap atlas impact calculate_total` 列出可能的调用点和测试。
 - `ap read brief.docx sales.xlsx orders.csv` 一次读取 Word、Excel 和 CSV。
-- v3.0.1 支持[预览中文改动、回读并交接](docs/REPLAY.zh-CN.md#预览一次中文改动再交接)。
+- v3.1.0 支持[预览中文改动、回读并交接](docs/REPLAY.zh-CN.md#预览一次中文改动再交接)。
 
 </details>
 

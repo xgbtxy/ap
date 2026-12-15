@@ -6,8 +6,8 @@ For client-specific commands and a first task, see [Codex](docs/PLAYBOOK.md#code
 
 ## 1. Choose the executable or the container
 
-- **Native.** Download the [v3.0.1 archive](https://github.com/xgbtxy/ap/releases/tag/v3.0.1) for your operating system and architecture. Check it against `SHA256SUMS` and unpack it. The same executable provides the CLI and MCP. Package managers can lag behind the release.
-- **Container.** With Docker available, pull `ghcr.io/xgbtxy/ap:3.0.1`. Its entrypoint already starts `ap mcp`. Pass only the profile arguments after the image name.
+- **Native.** Download the [v3.1.0 archive](https://github.com/xgbtxy/ap/releases/tag/v3.1.0) for your operating system and architecture. Check it against `SHA256SUMS` and unpack it. The same executable provides the CLI and MCP. Package managers can lag behind the release.
+- **Container.** With Docker available, pull `ghcr.io/xgbtxy/ap:3.1.0`. Its entrypoint already starts `ap mcp`. Pass only the profile arguments after the image name.
 
 ## 2. Check the native executable
 
@@ -19,7 +19,7 @@ ap demo
 ap mcp --profile core --list-tools --json
 ```
 
-Expect version `3.0.1`, two failures in the offline sample and an `ap_read` entry in the tool list. These commands require no agent configuration. You can skip this step for Docker.
+Expect version `3.1.0`, two failures in the offline sample and an `ap_read` entry in the tool list. These commands require no agent configuration. You can skip this step for Docker.
 
 ## 3. Configure one MCP server
 
@@ -53,7 +53,7 @@ Replace `PROJECT_PATH` with the absolute path to the project you want to share. 
         "--rm",
         "-v",
         "PROJECT_PATH:/workspace:ro",
-        "ghcr.io/xgbtxy/ap:3.0.1",
+        "ghcr.io/xgbtxy/ap:3.1.0",
         "--profile",
         "core"
       ]
@@ -64,4 +64,4 @@ Replace `PROJECT_PATH` with the absolute path to the project you want to share. 
 
 ## 4. Confirm the connection
 
-Restart the client and [verify a real read](docs/PLAYBOOK.md#check-the-connection). Check the tool name and returned text. v3.0.1 lists configured clients in `ap doctor`. The v3.0.0 binary can miss a manually added server named `ap`. Always verify in the client before adding another entry. Removing the entry you added disconnects the server.
+Restart the client and [verify a real read](docs/PLAYBOOK.md#check-the-connection). Check the tool name and returned text. v3.1.0 lists configured clients in `ap doctor`. The v3.0.0 binary can miss a manually added server named `ap`. Always verify in the client before adding another entry. Removing the entry you added disconnects the server.

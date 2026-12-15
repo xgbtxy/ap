@@ -122,7 +122,7 @@ pub fn record_event(
     note: &str,
 ) {
     record_event_inner(
-        kind, raw_bytes, out_bytes, win_heals, guards, note, None, None, None, None, None,
+        kind, raw_bytes, out_bytes, win_heals, guards, note, None, None, None, None, None, None,
     );
 }
 
@@ -154,6 +154,40 @@ pub fn record_event_ex(
         clipped_err,
         None,
         None,
+        None,
+    );
+}
+
+/// A client declaration is a local grouping hint, never a trusted identity.
+/// Match the raw name exactly. Do not derive a label from paths or substrings.
+pub(crate) fn declared_mcp_harness(name: &str) -> Option<&'static str> {
+    if name.len() > 48 {
+        return None;
+    }
+    match name.to_ascii_lowercase().as_str() {
+        "antigravity" | "antigravity-ide" | "antigravity-cli" => Some("antigravity"),
+        "codex" | "codex-mcp-client" | "codex-cli" => Some("codex"),
+        "pi" | "pi-coding-agent" => Some("pi"),
+        "claude-code" => Some("claude-code"),
+        "opencode" => Some("opencode"),
+        _ => None,
+    }
+}
+
+pub(crate) fn record_mcp(tool: &str, out_bytes: u64, ok: bool, ms: u64, client: Option<&str>) {
+    record_event_inner(
+        "mcp",
+        0,
+        out_bytes,
+        0,
+        0,
+        tool,
+        Some(ok),
+        Some(ms),
+        (!ok).then(|| "tool error".to_string()),
+        None,
+        None,
+        client,
     );
 }
 
@@ -178,6 +212,7 @@ pub fn record_sieve(result: &ap_sieve::SieveResult, ms: u64, capture: Option<std
             },
             None => SieveTiming::Pipe,
         }),
+        None,
     );
 }
 
@@ -194,6 +229,7 @@ fn record_event_inner(
     err: Option<String>,
     baseline_bytes: Option<u64>,
     sieve_timing: Option<SieveTiming>,
+    client: Option<&str>,
 ) {
     let path = stats_file_path(None);
     if let Some(parent) = path.parent() {
@@ -206,7 +242,11 @@ fn record_event_inner(
     let ev = StatEvent {
         sieve_timing,
         baseline_bytes,
-        harness: label(std::env::var("AP_HARNESS").ok().as_deref(), HARNESSES).map(str::to_owned),
+        harness: match std::env::var_os("AP_HARNESS") {
+            Some(value) => label(value.to_str(), HARNESSES),
+            None => label(client, HARNESSES),
+        }
+        .map(str::to_owned),
         model_family: label(std::env::var("AP_MODEL_FAMILY").ok().as_deref(), FAMILIES)
             .map(str::to_owned),
         ts,
@@ -696,6 +736,7 @@ struct McpObserved {
     calls: u64,
     failed: u64,
     previews: u64,
+    task_calls: u64,
     elapsed_ms: u64,
     returned_bytes: u64,
 }
@@ -703,6 +744,10 @@ struct McpObserved {
 fn mcp_tool(event: &StatEvent) -> &str {
     if event.note == "ap_edit.preview" {
         "ap_edit"
+    } else if event.note == "ap_orient.task" {
+        "ap_orient"
+    } else if event.note == "ap_call.orient.task" {
+        "ap_call"
     } else {
         event.note.as_str()
     }
@@ -738,6 +783,10 @@ fn observed_mcp(events: &[StatEvent]) -> Vec<McpObserved> {
         row.calls += 1;
         row.failed += u64::from(event.ok == Some(false));
         row.previews += u64::from(preview && event.ok == Some(true));
+        row.task_calls += u64::from(matches!(
+            event.note.as_str(),
+            "ap_orient.task" | "ap_call.orient.task"
+        ));
         row.elapsed_ms = row.elapsed_ms.saturating_add(event.ms.unwrap_or(0));
         row.returned_bytes = row.returned_bytes.saturating_add(event.out_bytes);
     }
@@ -900,6 +949,9 @@ fn print_observed(cli: &StatsCli) {
             r.elapsed_ms,
             r.returned_bytes
         );
+        if r.task_calls > 0 {
+            println!("  {} task-scoped calls", r.task_calls);
+        }
     }
     for r in rows {
         println!(

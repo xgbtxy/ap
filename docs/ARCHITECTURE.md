@@ -1,6 +1,6 @@
-# `ap` v3.0.1 System Architecture
+# `ap` v3.1.0 System Architecture
 
-[English](./ARCHITECTURE.md) · [简体中文](./ARCHITECTURE.zh-CN.md) · [Process-RSI Spec](./PROCESS_RSI_SPEC.md) · [Design Thesis](./DESIGN.md) · [R&D Handbook](./HANDBOOK.md) · [Benchmarks](./BENCHMARKS.md)
+[English](./ARCHITECTURE.md) · [简体中文](./ARCHITECTURE.zh-CN.md) · [Process-RSI Spec](./PROCESS_RSI_SPEC.md) · [Windows process RSI](./DESIGN.md) · [R&D Handbook](./HANDBOOK.md) · [Benchmarks](./BENCHMARKS.md)
 
 ---
 
@@ -28,7 +28,7 @@
 +-----------------------------------------------------------------------------+
 ```
 
-For the cognitive-boundary rationale behind this separation, see [Design Thesis (`docs/DESIGN.md`)](./DESIGN.md) and [Core R&D Handbook (`docs/HANDBOOK.md`)](./HANDBOOK.md).
+See [Windows process RSI](./DESIGN.md) for the product direction and a runnable example. The [earlier handbook](./HANDBOOK.md) documents the original engineering rationale.
 
 ---
 
