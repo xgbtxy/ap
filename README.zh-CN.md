@@ -1,12 +1,65 @@
-# ap · 长日志，短摘要
+# ap · Agent Primitives
 
-[English](README.md) · [Codex](docs/PLAYBOOK.zh-CN.md#codex) · [Antigravity](docs/PLAYBOOK.zh-CN.md#antigravity) · [Pi&nbsp;+&nbsp;DeepSeek](docs/PLAYBOOK.zh-CN.md#pi--deepseek)
+[English](README.md) · [离线试用](#离线试用) · [路线图](#一台电脑多个-agent) · [Codex](docs/PLAYBOOK.zh-CN.md#codex) · [Antigravity](docs/PLAYBOOK.zh-CN.md#antigravity) · [Pi&nbsp;+&nbsp;DeepSeek](docs/PLAYBOOK.zh-CN.md#pi--deepseek)
 
-**测试跑一次，报错按行查。** ap 是给编程 Agent 用的本地 CLI 和 MCP 服务。Agent 先看报错摘要，需要上下文时再从本机取原文，不用重跑整套测试。
+**让任何一台 Windows 电脑，都更适合 AI Agent 工作。**
 
-**[下载 v3.0.1](#让我的-agent-试一次)**，解压后离线试跑，无需 API 密钥。<br>
-PowerShell · `.\ap.exe demo`<br>
-macOS / Linux · `./ap demo`
+昨天，你刚帮 Codex 解决了 Windows 终端输出中文乱码的问题。今天换 Pi 做另一个项目，同一个坑又踩了一遍。为什么还得再教一次？
+
+我们想用 ap 这款开源软件，把你手头的普通电脑变成一台 **Agent PC**。今天在这台电脑上验证过的好办法，明天换了模型、换了 Agent，还能接着用。
+
+| 阶段 | 能做什么 |
+|---|---|
+| **v3.0.1 已有** | 本地 CLI 和 MCP 服务。可以用 UTF-8 运行命令、按行回查测试日志、查询表格，也可以把手头的任务交接给另一个 Agent。 |
+| **路线图** | 换个项目验证解法，条件合适时让其他 Agent 复用，失效时撤掉。用横跨多个 Windows 应用的真实任务衡量效果。 |
+
+## 离线试用
+
+[下载 Windows x64 版](https://github.com/xgbtxy/ap/releases/download/v3.0.1/ap-x86_64-pc-windows-msvc.zip) · [校验值和其他版本](#让我的-agent-试一次)
+
+解压后在该目录打开 PowerShell。无需 API 密钥，不用配置 Agent，也不用拿自己的项目做实验。
+
+```powershell
+.\ap.exe demo
+```
+
+**终端里能运行 Python？** 再试试 `.\ap.exe demo --python`。演示故意把子进程的输出编码设为 `cp1252`，让 Python 打印“交付成功”。直接运行会报错。通过 `ap exec` 运行后，演示会同时核对退出码和这四个字。系统编码保持不变。
+
+## 一台电脑，多个 Agent
+
+*这是我们想实现的场景。* 假设你让 Agent 从浏览器导出一张表，和 Excel 工作簿核对。两边总数都是 26，但有两行的数量填反了。交一份“全部一致”的报告，就算做错了。
+
+1. **按需了解这台电脑。** 在授权范围内，确认任务能用哪些软件、文件格式和接口（CLI、API 或 MCP）。一次任务可能横跨浏览器、Office、IDE 和终端。只有选方案时用得上，才查看 CPU、GPU、内存或本地模型的可用情况。
+2. **每一步都选合适的工具。** 可以试试用 Playwright 下载文件，让 DuckDB 按编号逐行核对，把解释差异交给模型。先比较现成开源工具和系统自带工具的效果，再决定哪里值得二次开发。
+3. **独立验收结果。** 用已知答案检查能否找出填反的两行。再换一份只调整了行序的表，这次应该通过。默认先只读，修改前给出预览，不可逆操作先确认。
+4. **把方法留在这台电脑上。** 假如 Codex 没发现这两处错误，就记下改进后的检查方法和适用条件。换个项目验证通过，再推荐给 Pi。原任务的文件、对话、凭据和权限都不随方法传递。
+5. **升级后重新检验。** 如果新模型或系统自带工具已经能独立做得一样好，就撤掉这条规则，留下测试。
+
+我们把这种做法叫作**过程 RSI（递归自我改进）**。一次漏检变成一道测试，测试结果又改变 ap 下次选用的方法。整个过程无需改动模型权重。
+
+这条原则也适用于 ap 自己的工具。如果在某项任务里，RTK 能以更低的开销保留 Agent 需要的证据，我们就希望 ap 推荐 RTK。
+
+## 今天就能验证的效果
+
+<details>
+<summary>用 v3.0.1 和两份 CSV，找出填反的数量</summary>
+
+新建一个只放了 `ap.exe` 的文件夹，在里面打开 PowerShell。下面的命令会新建两份小文件，按编号核对数量。参考数据和核对方法都由你指定。
+
+```powershell
+& {
+    New-Item ap-ref.csv -ItemType File -Value "id,qty`nA,12`nB,14" -ErrorAction Stop | Out-Null
+    New-Item ap-out.csv -ItemType File -Value "id,qty`nA,14`nB,12" -ErrorAction Stop | Out-Null
+    $sql = 'SELECT e.id, e.qty AS expected, x.qty AS actual FROM e JOIN x ON e.id=x.id WHERE e.qty <> x.qty'
+    .\ap.exe query -f e=ap-ref.csv -f x=ap-out.csv $sql
+}
+```
+
+应该查出两处差异，A 是 12 对 14，B 是 14 对 12。再换一个只放了 `ap.exe` 的文件夹，把第二份文件里的 `A,14` 和 `B,12` 改为 `B,14` 和 `A,12` 后重跑。这次只调换了行序，应该查出零处差异。这条查询假定两份文件的编号相同且唯一，不检查缺行或重复行。
+
+</details>
+
+**测试跑一次，报错按行查。** Agent 先看报错摘要，需要上下文时再从本机取原文，不用重跑整套测试。
 
 [样本](mods/tools/cargo-pytest-sieve/fixtures/before.txt)的最后 655 字节里只有 Python 的 503 报错。内置 Cargo/pytest 规则用 **655 字节保留了两处报错**。Rust 失败的原因也能看到，重试等了 8.2 秒，超过了 5 秒上限。
 
@@ -50,6 +103,18 @@ ap sieve peek ID --lines 48:51
 
 用 `ap gain --observed --since-hours 24` [查看已记录的调用](docs/REPLAY.zh-CN.md#核对真实使用)。v3.0.1 还可以[分清等命令和处理输出各花了多久](docs/REPLAY.zh-CN.md#时间花在哪了)。
 
+### 我们打算怎样评测一台 Agent PC
+
+在同一台 Windows 电脑上，固定 Agent、模型、权限和预算，选取没参与过规则开发的代码、文件和浏览器任务。分三组跑，每次还原工作环境，开启新会话。
+
+| 测试条件 | 想弄清的问题 |
+|---|---|
+| 不用 ap | 只靠电脑上现有的工具，Agent 能做到什么程度？ |
+| 刚装好 ap | 安装第一天就能带来哪些帮助？ |
+| ap 加上在其他项目验证过的方法 | 过去的经验能不能帮 Agent 做好新任务？ |
+
+主要指标是**无需人工接管就能通过独立验收的任务占比**。另记做错却报完成的次数、人工接管次数、重试次数和耗时。模型或软件升级后再测，公开版本和可复现的案例，包括原生工具胜出和旧规则被撤掉的情况。
+
 <details>
 <summary>历史任务对照 · 15 组有完整耗时的 Windows 测试</summary>
 
@@ -83,9 +148,9 @@ ap sieve peek ID --lines 48:51
 
 ## 让下一次任务也受益
 
-厂商迭代模型，我们迭代模型工作的环境和过程。我们把这种做法叫**过程 RSI（递归自改进）**。
+**你在 Windows 上用 Agent，哪一步还得亲自接手？** 欢迎[说说卡在哪儿](https://github.com/xgbtxy/ap/issues/new?template=windows-feedback.yml)，以及怎样才算做对了。有想法就能提。如果能复现，请用虚构数据，附上工具版本，别贴私有日志、对话或本机信息。
 
-**摘要漏了关键报错？** 欢迎[给一个最小复现](https://github.com/xgbtxy/ap/issues/new/choose)，附上合成样本、漏掉的那一行和 ap 版本。请勿提交私有日志、会话原文或本机信息。也欢迎[提 PR](CONTRIBUTING.zh-CN.md)，把这条报错保留下来，再加一个规则不该改写的相似例子。
+也欢迎[提 PR](CONTRIBUTING.zh-CN.md)。一个能复现失败的小例子、一项独立验收测试、一个现成开源工具的适配都很有用。如果是新规则，请再加一个相似的反例，说明什么时候应该让它跳过。
 
 <details>
 <summary>为常用工具写一条可验证的规则</summary>
