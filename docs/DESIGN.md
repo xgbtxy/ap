@@ -34,7 +34,7 @@ Expect `MISMATCH`. Replace `swapped.csv` with `correct.csv` and expect `MATCH`. 
 
 ## What works today
 
-| Stage | Available in v3.0.1 | Decision left to the caller |
+| Stage | Available in v3.1.0 | Decision left to the caller |
 |---|---|---|
 | Execute and review | `ap exec` and `ap sieve` run commands and let agents revisit test output | Did the command achieve the user's goal? |
 | Pass results between apps | `ap read` and `ap query` inspect files and compare structured data | Which source, reference values and fields are authoritative? |
