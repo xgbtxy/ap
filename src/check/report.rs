@@ -272,12 +272,14 @@ fn narrow_discovery(flags: &[String]) -> bool {
 }
 
 fn runner(argv: &[String]) -> (&'static str, &[String]) {
-    let stem = std::path::Path::new(&argv[0])
+    let Some((program, rest)) = argv.split_first() else {
+        return ("unknown", argv);
+    };
+    let stem = std::path::Path::new(program)
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let rest = &argv[1..];
     if stem == "cargo" && rest.first().is_some_and(|arg| arg == "test") {
         return ("cargo", &rest[1..]);
     }
@@ -600,9 +602,15 @@ pub(super) fn analyze(a: &Args, c: &Capture, issue: Option<&str>) -> Outcome {
     let zero_tests_cause = if runner == "unittest"
         && invalid == Some("zero tests")
         && issue.is_none()
-        && c.code == 5
+        && matches!(c.code, 1 | 5)
     {
-        startup::diagnose(&clean, flags, failure_count)
+        startup::diagnose(&clean, flags, failure_count).filter(|cause| {
+            c.code == 5
+                || matches!(
+                    cause,
+                    startup::Cause::ClassSetup | startup::Cause::ModuleSetup
+                )
+        })
     } else {
         None
     };
@@ -980,6 +988,13 @@ pub(super) fn show(args: &Args, r: &Record, raw: &[u8], stale: Option<&str>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_runner_does_not_infer_a_test_command() {
+        let (name, arguments) = runner(&[]);
+        assert_eq!(name, "unknown");
+        assert!(arguments.is_empty());
+    }
 
     #[test]
     fn only_explicitly_unconfirmed_inputs_advise_against_a_bound_read() {

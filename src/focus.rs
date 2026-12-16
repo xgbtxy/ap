@@ -806,6 +806,10 @@ pub(crate) fn run(args: &[String]) -> i32 {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/project.rs"]
+mod test_workspace;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
@@ -827,7 +831,7 @@ mod tests {
     }
     #[test]
     fn inherited_method_keeps_the_requested_class_and_the_defining_line() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = test_workspace::tempdir().unwrap();
         let root = tmp.path();
         let package = root.join("tests");
         std::fs::create_dir(&package).unwrap();
@@ -888,7 +892,7 @@ mod tests {
 
     #[test]
     fn a_literal_unittest_skip_only_rules_out_its_own_inherited_method() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = test_workspace::tempdir().unwrap();
         let root = tmp.path();
         let src = root.join("sheets.py");
         std::fs::write(
@@ -935,7 +939,7 @@ mod tests {
 
     #[test]
     fn keep_a_literal_pytest_id_or_withhold_the_plan() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = test_workspace::tempdir().unwrap();
         let path = dir.path().join("test_print.py");
         let file = "import pytest\n@pytest.mark.parametrize('n',[3, 8],ids=['draft','fine  ink'])\ndef test_tone(n): assert n > 0\n";
         std::fs::write(&path, file).unwrap();
@@ -982,7 +986,7 @@ mod tests {
 
     #[test]
     fn a_method_without_its_module_cannot_select_a_whole_class() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = test_workspace::tempdir().unwrap();
         let code =
             "import unittest\nclass Sample(unittest.TestCase):\n    def test_max(self): pass\n";
         for name in ["test_desk.py", "test_shelf.py"] {
@@ -1309,7 +1313,7 @@ mod tests {
 
     #[test]
     fn failure_headers_keep_one_exact_method_and_never_widen_parameters() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = test_workspace::tempdir().unwrap();
         std::fs::write(
             tmp.path().join("test_cover.py"),
             "import unittest\nclass Book(unittest.TestCase):\n    def test_fit(self): self.fail()\n",
@@ -1353,7 +1357,7 @@ mod tests {
 
     #[test]
     fn scoped_filters_apply_to_called_aliases_and_leave_whole_requests_alone() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = test_workspace::tempdir().unwrap();
         let id = "test_length.Paper.test_edge";
         std::fs::write(
             tmp.path().join("test_length.py"),
@@ -1404,7 +1408,7 @@ mod tests {
 
     #[test]
     fn subtest_filters_do_not_expand_to_the_whole_method() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = test_workspace::tempdir().unwrap();
         let id = "test_price.Desk.test_rate";
         std::fs::write(
             tmp.path().join("test_price.py"),
@@ -1450,9 +1454,22 @@ mod tests {
             .contains("all subtests"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn explicit_links_inside_a_physical_fixture_still_fail() {
+        let tmp = test_workspace::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        let alias = tmp.path().join("alias");
+        std::fs::create_dir_all(real.join("nested")).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        assert!(checked_root(&real).is_ok());
+        assert!(checked_root(&alias).is_err());
+        assert!(checked_root(&alias.join("nested")).is_err());
+    }
+
     #[test]
     fn empty_project_has_no_invented_steps() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = test_workspace::tempdir().unwrap();
         let result = orient(tmp.path(), "calculate_vat").unwrap();
         assert_eq!(result["matches"], json!([]));
         assert_eq!(result["plans"], json!([]));

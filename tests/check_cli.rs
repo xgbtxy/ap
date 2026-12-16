@@ -1,3 +1,6 @@
+#[path = "support/project.rs"]
+mod test_workspace;
+
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
@@ -72,7 +75,7 @@ fn unittest_setup_errors_are_distinct_from_empty_discovery_on_recall() {
     {
         return;
     }
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_workspace::tempdir().unwrap();
     let dir = temp.path().join("layout");
     fs::create_dir(&dir).unwrap();
     let file = dir.join("test_grid.py");
@@ -86,14 +89,29 @@ fn unittest_setup_errors_are_distinct_from_empty_discovery_on_recall() {
         "    def test_cells(self): self.fail('not reached')\n",
     );
     fs::write(&file, module).unwrap();
+    // CPython releases differ on the precedence of setup errors vs. zero tests.
+    // Check the native exit code independently and require exact parity on recall.
+    let reference = temp.path().join("reference");
+    fs::create_dir(&reference).unwrap();
+    fs::write(reference.join("test_grid.py"), module).unwrap();
+    let native = Command::new(py)
+        .args(&suite[3..])
+        .current_dir(&reference)
+        .env_remove("PYTHONPATH")
+        .env_remove("PYTHONHOME")
+        .output()
+        .unwrap();
+    let expected = native.status.code().unwrap();
+    assert!(matches!(expected, 1 | 5));
+    assert_eq!(fs::read_to_string(reference.join("hits")).unwrap(), "M");
     let fresh = invoke(&dir, &suite);
-    assert_eq!(fresh.status.code(), Some(5));
+    assert_eq!(fresh.status.code(), Some(expected));
     let v: Value = serde_json::from_slice(&fresh.stdout).unwrap();
     for item in [&v, &check(&dir, &["last"]), &mcp_last(&dir)] {
         assert_eq!(item["id"], v["id"]);
         assert_eq!(item["zero_tests_cause"], "module_setup");
         assert_eq!(item["failure"]["assertion"], "ValueError: missing rows");
-        assert_eq!(item["exit_code"], 5);
+        assert_eq!(item["exit_code"], expected);
         assert_eq!(item["tests"], 0);
         assert_eq!(item["status"], "unknown");
         assert_eq!(item["reason"], "zero tests");
@@ -106,6 +124,7 @@ fn unittest_setup_errors_are_distinct_from_empty_discovery_on_recall() {
     assert_eq!(stale["status"], "stale");
     assert!(stale.get("zero_tests_cause").is_none());
     let empty = check(&dir, &suite);
+    assert_eq!(empty["exit_code"], 5);
     assert_eq!(empty["zero_tests_cause"], "empty");
     assert_eq!(empty["failure_count"], 0);
     assert!(empty["next"].as_str().unwrap().contains("discovery"));
@@ -124,7 +143,7 @@ fn repeated_pytest_method_names_keep_their_own_tracebacks() {
     {
         return;
     }
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_workspace::tempdir().unwrap();
     let dir = temp.path().join("price");
     fs::create_dir(&dir).unwrap();
     fs::write(
@@ -168,7 +187,7 @@ fn repeated_pytest_method_names_keep_their_own_tracebacks() {
 
 #[test]
 fn last_never_runs_an_extra_command_and_does_not_create_a_store() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_workspace::tempdir().unwrap();
     let dir = temp.path().join("fresh");
     fs::create_dir(&dir).unwrap();
     assert_eq!(check(&dir, &["last"])["status"], "unknown");
@@ -189,7 +208,7 @@ fn another_process_only_matches_a_current_pass_for_the_exact_target() {
     }) else {
         return;
     };
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_workspace::tempdir().unwrap();
     let dir = temp.path().join("test package");
     fs::create_dir(&dir).unwrap();
     fs::create_dir(dir.join(".venv")).unwrap();
@@ -248,7 +267,7 @@ fn orientation_inherits_only_a_matching_pass_without_starting_the_runner() {
     {
         return;
     }
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_workspace::tempdir().unwrap();
     let dir = temp.path().join("local package");
     fs::create_dir(&dir).unwrap();
     let src = dir.join("fees.py");
@@ -314,7 +333,7 @@ fn detailed_class_results_distinguish_a_pass_from_a_skipped_sibling() {
     {
         return;
     }
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_workspace::tempdir().unwrap();
     let dir = temp.path().join("metric");
     fs::create_dir(&dir).unwrap();
     let source = dir.join("test_ruler.py");
@@ -359,7 +378,7 @@ fn verbose_discovery_requires_each_declared_case_the_right_number_of_times() {
     }) else {
         return;
     };
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_workspace::tempdir().unwrap();
     let dir = temp.path().join("shop");
     fs::create_dir(&dir).unwrap();
     for name in ["paper", "label"] {
@@ -457,7 +476,7 @@ fn switching_suites_keeps_only_confirmed_members_without_changing_last() {
     {
         return;
     }
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_workspace::tempdir().unwrap();
     let dir = temp.path().join("book");
     fs::create_dir(&dir).unwrap();
     let mut text = "import unittest\n".to_owned();
@@ -499,7 +518,7 @@ fn exact_method_can_explain_environment_loss_without_reviving_a_pass() {
     {
         return;
     }
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_workspace::tempdir().unwrap();
     let dir = temp.path().join("pages");
     fs::create_dir(&dir).unwrap();
     fs::write(dir.join("page.py"), "def width(): return 5\n").unwrap();
@@ -579,7 +598,7 @@ fn python_policy_changes_invalidate_history_without_rerunning() {
     }) else {
         return;
     };
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_workspace::tempdir().unwrap();
     let root = temp.path().join("project");
     fs::create_dir(&root).unwrap();
     fs::write(
@@ -621,7 +640,7 @@ fn python_policy_changes_invalidate_history_without_rerunning() {
 
 #[test]
 fn exit_zero_without_a_test_summary_does_not_prove_completion() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_workspace::tempdir().unwrap();
     let dir = temp.path().join("Workspace");
     fs::create_dir(&dir).unwrap();
     fs::write(dir.join("main.rs"), "fn main() {}").unwrap();
@@ -646,7 +665,7 @@ fn bound_raw_never_substitutes_another_run() {
     }) else {
         return;
     };
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_workspace::tempdir().unwrap();
     let dir = temp.path().join("cards");
     fs::create_dir(&dir).unwrap();
     let src = dir.join("test_deck.py");
@@ -731,7 +750,7 @@ fn unittest_partial_regression_full_and_invalidated_receipt() {
     }) else {
         return;
     };
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_workspace::tempdir().unwrap();
     let dir = temp.path().join("本机 demo");
     fs::create_dir(&dir).unwrap();
     let test = dir.join("test_cost.py");

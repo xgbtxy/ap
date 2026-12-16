@@ -1,3 +1,6 @@
+#[path = "support/project.rs"]
+mod test_workspace;
+
 use serde_json::{json, Value};
 use std::fs;
 use std::io::Write;
@@ -106,7 +109,7 @@ fn rejected(root: &Path, path: &str) {
 #[test]
 fn restart_recovers_the_selected_failure_without_repeating_the_run() {
     let Some(py) = python() else { return };
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_workspace::tempdir().unwrap();
     let root = temp.path();
     let dir = root.join(PROJECT);
     project(&dir);
@@ -169,7 +172,7 @@ fn restart_recovers_the_selected_failure_without_repeating_the_run() {
 #[test]
 fn invalid_failure_selectors_never_fall_back_to_task_or_map() {
     let Some(py) = python() else { return };
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_workspace::tempdir().unwrap();
     let root = temp.path();
     let dir = root.join(PROJECT);
     project(&dir);
@@ -216,7 +219,7 @@ fn invalid_failure_selectors_never_fall_back_to_task_or_map() {
 #[test]
 fn pinned_failure_must_still_belong_to_the_same_check_and_scope() {
     let Some(py) = python() else { return };
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_workspace::tempdir().unwrap();
     let root = temp.path();
     let dir = root.join(PROJECT);
     project(&dir);

@@ -1,3 +1,6 @@
+#[path = "support/project.rs"]
+mod test_workspace;
+
 use serde_json::{json, Value};
 use std::fs;
 use std::io::Write;
@@ -72,7 +75,7 @@ fn call(root: &Path, client: &str, harness: Option<&str>, tool: &str, args: Valu
 
 #[test]
 fn cli_and_mcp_propose_the_same_tests_without_running_project_code() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_workspace::tempdir().unwrap();
     let root = temp.path();
     let project = root.join("sample project");
     fs::create_dir_all(project.join("tests")).unwrap();
@@ -139,7 +142,7 @@ fn cli_and_mcp_propose_the_same_tests_without_running_project_code() {
 
 #[test]
 fn mixed_exec_arguments_are_rejected_and_count_as_one_failure() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_workspace::tempdir().unwrap();
     let root = temp.path();
     let response = call(
         root,
@@ -180,7 +183,7 @@ fn only_exact_client_names_label_observations_and_explicit_harness_wins() {
         ("codex-cli", Some("terminal"), "terminal"),
         ("codex-cli", Some("unsupported-label"), "unattributed"),
     ] {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = test_workspace::tempdir().unwrap();
         let root = temp.path();
         let result = call(
             root,
@@ -211,7 +214,7 @@ fn only_exact_client_names_label_observations_and_explicit_harness_wins() {
 
 #[test]
 fn deferred_queries_locate_tests_and_count_only_one_delegated_request() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_workspace::tempdir().unwrap();
     let root = dir.path();
     let ask = |query: &str, category: &str| {
         let res = call(
@@ -254,7 +257,7 @@ fn deferred_queries_locate_tests_and_count_only_one_delegated_request() {
 
 #[test]
 fn null_mode_does_not_fall_back_to_a_command_or_a_scan() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_workspace::tempdir().unwrap();
     let root = temp.path();
     for (name, args) in [
         ("ap_orient", json!({"task":null})),

@@ -149,13 +149,16 @@ fn assignments(rows: &[u8], free: u8, possible: &mut [u8]) -> bool {
     let Some((&choices, rest)) = rows.split_first() else {
         return free == 0;
     };
+    let Some((current, remaining)) = possible.split_first_mut() else {
+        return false;
+    };
     let mut found = false;
     let mut left = choices & free;
     while left != 0 {
         let bit = left & left.wrapping_neg();
         left ^= bit;
-        if assignments(rest, free ^ bit, &mut possible[1..]) {
-            possible[0] |= bit;
+        if assignments(rest, free ^ bit, remaining) {
+            *current |= bit;
             found = true;
         }
     }
@@ -266,6 +269,13 @@ pub(super) fn complete_names(text: &str, failures: &mut [Failure]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_assignment_output_cannot_claim_a_match() {
+        let mut found = [0];
+        assert!(!assignments(&[1, 2], 3, &mut found));
+        assert_eq!(found, [0]);
+    }
 
     #[test]
     fn only_the_choices_shared_by_all_complete_assignments_survive() {

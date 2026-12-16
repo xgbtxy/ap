@@ -127,7 +127,7 @@ Python unittest 报告完整且断言均为单行时，`assertion_tails` 可补�
 
 回看历史通过时，`status=recorded`、`accepted=false`，CLI 返回 2。用 `recorded_status` 和 `recorded_accepted` 查看上次判断。仅本次实际运行且全量通过时 `verified_now=true`。失败回看保留原退出码。首条诊断在 `failure`，`failure_count`、`failures` 和 `omitted_failures` 汇总已识别的失败，最多详列六处。Node TAP 优先显示实际断言对应的调用栈位置。
 
-unittest 报告运行 0 项时，`status` 仍为 `unknown`。标准报告完整一致且退出码为 5 时，可选字段 `zero_tests_cause` 区分 `empty`（核对发现目录和筛选条件）、`skipped`（核对跳过条件）、`class_setup` 和 `module_setup`（检查对应初始化函数和异常栈）。CLI 与 MCP 回看有效记录时给出同样的 `next`。证据缺失、报告冲突或记录过期时不提供该判断。出现多份 unittest 摘要时，`tests` 为空。仅凭框架计数无法确认进入了哪个测试方法。
+unittest 报告运行 0 项时，`status` 仍为 `unknown`。标准报告完整一致且退出码为 5 时，可选字段 `zero_tests_cause` 区分 `empty`（核对发现目录和筛选条件）、`skipped`（核对跳过条件）、`class_setup` 和 `module_setup`（检查对应初始化函数和异常栈）。若解释器为初始化失败返回 1，仅当完整输出能证实类或模块初始化出错时才提供对应原因。保留解释器的退出码。CLI 与 MCP 回看有效记录时给出同样的 `next`。证据缺失、报告冲突或记录过期时不提供该判断。出现多份 unittest 摘要时，`tests` 为空。仅凭框架计数无法确认进入了哪个测试方法。
 
 对于 pytest，ap 依据文件、完整测试名、参数标识和结果类型核对唯一的异常栈。初始化或清理错误与断言失败分开显示。异常栈缺失或无法唯一匹配时，请用回执编号核对原文。unittest 详细报告中类似 `Ran 2 tests in parallel` 的普通说明不会被计为计时摘要。
 

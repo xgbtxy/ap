@@ -1,3 +1,6 @@
+#[path = "support/project.rs"]
+mod test_workspace;
+
 use serde_json::{json, Value};
 use std::fs;
 use std::io::Write;
@@ -61,7 +64,7 @@ fn python() -> Option<&'static str> {
 
 #[test]
 fn missing_program_keeps_arguments_and_input_out_of_stats() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_workspace::tempdir().unwrap();
     let r = rpc(
         tmp.path(),
         "core",
@@ -92,7 +95,7 @@ fn missing_program_keeps_arguments_and_input_out_of_stats() {
 
 #[test]
 fn refuses_ambiguous_input_before_starting_a_program() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_workspace::tempdir().unwrap();
     let exe = env!("CARGO_BIN_EXE_ap");
     for bad in [
         json!({"argv":[]}),
@@ -129,7 +132,7 @@ fn refuses_ambiguous_input_before_starting_a_program() {
 #[test]
 fn literal_arguments_and_standard_input_survive_cli_and_mcp() {
     let Some(py) = python() else { return };
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_workspace::tempdir().unwrap();
     let root = tmp.path();
     let project = root.join("sample folder");
     fs::create_dir(&project).unwrap();
@@ -196,7 +199,7 @@ print(json.dumps([sys.argv[1:],list(sys.stdin.buffer.read())]))
 #[test]
 fn distinguishes_a_deliberate_exit_from_a_timeout_through_discovery() {
     let Some(py) = python() else { return };
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_workspace::tempdir().unwrap();
     for (script, timeout) in [
         ("print('{\"ok\":true}');raise SystemExit(124)", false),
         ("import time;time.sleep(6)", true),
@@ -220,7 +223,7 @@ fn distinguishes_a_deliberate_exit_from_a_timeout_through_discovery() {
 #[test]
 fn escaped_output_stays_recoverable_when_json_exceeds_the_budget() {
     let Some(py) = python() else { return };
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_workspace::tempdir().unwrap();
     let r = rpc(
         tmp.path(),
         "core",
@@ -241,7 +244,7 @@ fn escaped_output_stays_recoverable_when_json_exceeds_the_budget() {
 #[test]
 fn early_exit_during_large_input_keeps_the_status_when_output_spills() {
     let Some(py) = python() else { return };
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_workspace::tempdir().unwrap();
     let r = rpc(
         tmp.path(),
         "core",
