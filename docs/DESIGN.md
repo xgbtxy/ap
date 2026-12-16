@@ -1,51 +1,52 @@
-# Anti-Obsolescence Design Architecture: Cognitive & Physical Boundaries (`ap` v2.94)
+# ap design · Reusing what works on a Windows PC
 
-[English](./DESIGN.md) | [简体中文](./DESIGN.zh-CN.md) · [Handbook](./HANDBOOK.md) · [Playbook](./PLAYBOOK.md) · [Contributing](../CONTRIBUTING.md) · [PR Template](../.github/PULL_REQUEST_TEMPLATE.md)
+[English](DESIGN.md) · [简体中文](DESIGN.zh-CN.md) · [Home](../README.md) · [Architecture](ARCHITECTURE.md) · [Current specification](PROCESS_RSI_SPEC.md)
 
-## 1. Why 95% of Agent Repositories Become Obsolete Within 6 Months
+**ap improves how language model agents carry out tasks across a Windows PC.** A single change may affect tool selection, a file passed between apps or a check on the result. Measure its value against the whole job the user asked for.
 
-- **Prompt Roleplay & Checklists Die First**: Absorbed into frontier RL post-training weights and official slash commands, turning verbose `AGENTS.md` walls into latency and attention taxes.
-- **Heavy Orchestration Wrappers Die Second**: Official CLIs (`codex`, `opencode`, `pi`, `claude`, `agy`, `qwen`, `gemini`, `grok`, `hermes`, `openclaw`) natively own conversation loops and subagents.
-- **Lossy Vector RAG Wrappers Die Third**: Replaced by exact structural maps and fast deterministic search without Docker/API-key overhead.
+Suppose a user asks for this batch of records. A click can succeed, a download can finish and the spreadsheet can open, all while the agent hands over the wrong data. Check that the file came from this action and that the batch and rows match the request. Another browser or agent can reuse the check. The new task supplies its own batch, reference data and permissions.
 
-**Core Thesis**: Build **zero-slop, sub-20ms Pure-Rust physical instruments (`ap` / `ap.exe`)**—exposed via both **Unix CLI** and **Model Context Protocol (`ap mcp`)**—strictly at the **boundaries where autoregressive token generation collides with OS/AST/Binary/Network/Browser reality**.
+## How one run can improve the next
 
----
+1. **Define completion first.** Specify the deliverable, an independent reference and a plausible wrong result to reject. Fix the acceptance criteria before comparing approaches.
+2. **Run the existing tools.** Within the task's permissions, record relevant versions, input and output formats, exit status and outcome. Locate the first failure or human intervention.
+3. **Change one step.** Prefer existing programs, public interfaces or Mods. Replay the baseline and candidate on the same input. Try a separate case and a counterexample where applying the change would be wrong.
+4. **Reuse only where it applies.** Keep the conditions, method, check, counterexample and reasons to retire it together. Carry only the general method across projects. Recheck it when versions, formats or reference data change. Retire a workaround when the native tool catches up.
+5. **Improve how methods are chosen.** When a suggestion leads to a wrong delivery, turn the missed case into a regression test. Revise the selection rule and evaluate it on unseen tasks. Keep the previous version for rollback.
 
-## 2. The Four Irreducible Cognitive & Physical Boundaries (`v2.94`)
+We call this **process RSI (recursive self-improvement)**. Model weights stay fixed. Multiple apps can contribute to one task. The task limits what the agent may access. The design requires no system-wide activity recording, private conversations or hidden model reasoning.
 
-| Boundary in `<thinking>` & OS Reality | Observed Waste Across `113k+` Local Calls & Live `<thinking>` Streams | Our Pure-Rust Organ & Open-Source Best-of-Breed Synthesis (`v2.94`) |
-| :--- | :--- | :--- |
-| **1. Cold-Start Entropy, Binary Blindness & Dead-Slop Contamination** | `30k+` outputs `>8 KB`; `10k–35k` thinking chars guessing host runtimes; `650+` raw `ls` dumps; writing brittle `node -e`/`python -c` scripts for Office/PDF/SQLite/`.asar`/PE/ELF/Java/.NET/Protobuf/SourceMaps/JWT/Markdown sections or missing structural AST search, semantic diff, IPC graphs & temporal co-change history. | **`ap ls`** (bounded depth/MSYS2 path fix) + **`ap-atlas`** (Aider **Personalized PageRank**, `<60ms` guard-aware 9-axis `surface --include-binaries`, `variants` guard-asymmetry sweeper, `<25ms` `locate`, parallel `trace`/`changes`/`history` w/ symbol blame & co-change coupling, `product` `#id`/API contract & slop radar) + **`ap read` / `ap diff`** (`--section`/`--around`/`--surface`/`--ipc-graph`/AST-CFG semantic diff/C++ `--outline`) / **`ap search`** (`--ast` structural metavar/kind patterns, `-F`/`-i`/`--max`/`--include`/`--code-only --no-tests`) / **`ap query`** + **`ap-sieve`** (`-98.8%` logs, FTS5 `search`/`peek`, 300-line error storm cap) + **`ap-probe slice`** |
-| **2. Cross-File Working-Memory Drift, Edit Mismatches & Shell Quoting** | Dropping HTML `#id` ↔ JS selectors across files; `735+` patch mismatches on indent/blank-line drift; `528+` Windows PowerShell `$_` stripping/`rg` regex/UTF-8/long-`PATH` crashes. | **`ap-splice`** (`view`, `rename` ignoring comments/strings, Aider 3-tier + Tier-4 blank-line-resilient & Hashline `L:HH\|` `apply`, BOM/CRLF/mode preservation, `<5ms` cross-file linker & `PostToolUse` `check --hook`, `ap undo`) + **`ap exec`** (UTF-8 lock, `cd &&` prefix accel, PS single-quote auto-heal, slow `grep -rl`/`rg -F` auto-heal, Win32 Job Objects) + **`ap mcp`** (**MCP `2025-11-25`/`2025-06-18`**, `37` typed `outputSchema` tools + 11-harness TOML/JSON wiring) |
-| **3. Verification Tax, Live Network/Browser QA & Heap Guessing** | **`71%–75%` of vanilla turns** burned on hung Windows servers, orphaned ports, 150-line browser/WS/HTTP AuthZ/CORS scripts, vacuous tests, and missed test mutations. | **`ap-probe`** (`smoke` w/ ephemeral `PORT`, `ui` desktop/mobile layout & network audit, non-destructive `cdp --watch-ms/--export-role`, `http --roles-matrix/--flow/--mutate-matrix/--from-har/--race`, RFC 6455 `ws --origin-matrix/--replay-har`, `win --all/--procs/--sig/--weak-acl/--com/--rpc`, `tls`, `tcp`, `listen`, `ps`, `fs`, AST `mutate`, `fuzz`, `run`/`diff`) + **`ap guard verify --deep`** |
-| **4. Prose Rule Amnesia, Doom-Loops, Compaction Wipeout & Runtime KV-Cache Churn** | Models ignore verbose rules under load, burn turns in identical retry loops, hit QuickJS `codemode` `.output.slice()` `TypeError`, lose frontier/hypothesis state after `/compact`, overspend CJK compaction budgets, or bust DeepSeek/provider KV-caches mid-run. | **`ap-guard`** (`<2ms` `exit 2` rules, `ai-surface`, `sec` C/C++/Java/TS/Py/Go/Rust CWE checks, semantic `diff`, bundle `pack`, `3x` doom-loop breaker) + **`ap-baton`** (IOSM `observe`/`hypothesis`/`revise`/`graph`/`promote` w/ drift invalidation, `frontier` orthogonal scheduler, `claim` leases, CJK+BM25 `dedup`) + **`ap-recall`** (two-phase FTS5 index, Laplace `feedback`, negative-slot guarantee, incremental `sync`) + **`ap pi`** (22-patch Pi v1.5+/v1.6 runtime patcher + modular cache-neutral `zz-ap-accelerator.ts`) + **`ap audit --maintainer`** (100% offline zero-PII 6-harness friction brief) |
+## Check an export with the current release
 
----
+Open PowerShell in the source checkout with `ap` available. The [synthetic example](../examples/windows-export/) includes an independent reference. Both exports total 26. Reordering rows is valid. Assigning the quantities to the wrong line numbers must fail.
 
-## 3. Why Pure Rust (`v2.94`) + Native `ap mcp`?
-
-1. **Compile-Time Safety & Sub-2ms Startup (`Rust > C & Python`)**: Strict ownership, zero `Regex::new` inside inner loops (`OnceLock` DFAs), zero GC pauses, zero external runtime dependencies, and Windows long-`PATH` / UTF-8 / Job-Object hardening built in.
-2. **Progressive MCP Discovery & Zero-Brain Access (`ap mcp --profile full|core|deferred`)**: Full **MCP 2025-06-18** stdio JSON-RPC server exposing **37 strongly-typed `outputSchema` tools** by default, OR **`--profile core`** (`8` everyday tools + `ap_discover`/`ap_call`) / **`--profile deferred`** (`2` meta-tools only, eliminating **~94%** of upfront schema token bloat!).
-3. **7 Physically Isolated Crates (`0` Sibling Dependencies)**: Every primitive under `crates/ap-*` compiles standalone while linking with root modules into a single `~15 MB` stripped native binary (`390 tokens` total idle skill frontmatter).
-
----
-
-## 4. Layered Evolution Model: Durable Universal Core + On-Demand Harness & Model Adapters
-
-`ap` intentionally separates **durable universal primitives**, **cross-harness empirical logs**, and **on-demand adapters** so capability grows without turning into a fragile framework monolith:
-
-```text
-Layer 3 · On-Demand Adapters   --> 11-harness TOML/JSON MCP & hooks (`ap init -a <harness>`, `ap pi patch`)
-                                    + Model-tier profiles (`--profile core|deferred`, KV-cache & sieve tuning)
-Layer 2 · Empirical Telemetry  --> Real execution friction logs across diverse harnesses & models
-                                    (distilled offline via zero-PII `ap audit --maintainer`)
-Layer 1 · Universal `ap` Core  --> Pure-Rust physical instruments: Read, Search, SQLite, Binary/Archive,
-                                    AST Edit, HTTP/WS/CDP/Win Probe, OS Shield, Verification, `ap mcp`
+```powershell
+$d = 'examples/windows-export'
+$sql = Get-Content -Raw -LiteralPath "$d/check.sql"
+$result = ap query -f "expected=$d/expected.csv" -f "received=$d/swapped.csv" --json $sql
+if ($LASTEXITCODE -ne 0) { throw 'ap query failed' }
+$diff = ($result | ConvertFrom-Json).records[0].differences
+if ($null -eq $diff) { throw 'Missing comparison' }
+if ($diff -eq 0) { 'MATCH' } else { 'MISMATCH' }
 ```
 
-### Three Engineering Boundary Rules
+Expect `MISMATCH`. Replace `swapped.csv` with `correct.csv` and expect `MATCH`. The [query](../examples/windows-export/check.sql) compares how often each combination of batch, line number and quantity appears. It checks only those fields and their multiplicity. The caller still needs evidence that this download produced the file. With no independent reference, report the contents as unverified.
 
-1. **Upstream the General, Isolate the Specific**: Whenever real multi-harness or multi-model logs expose friction that applies broadly—Windows/MSYS2 quoting, UTF-8 encoding, archive/binary/HAR parsing, AST search filtering, verification gates—it graduates into **Layer 1 (`ap` Core)**. Only runtime-internal hooks/patches (like `ap pi patch`) or model-tier economics remain in **Layer 3 Adapters**.
-2. **Zero Tax When Unused**: Harnesses you do not install and models you do not run add **zero idle prompt tokens**, **zero startup delay**, and **zero schema bloat** (core idle skill frontmatter stays locked at `390` tokens).
-3. **Durable Core, Disposable Adapters**: Physical primitives in **Layer 1** stay valuable regardless of which CLI or model wins next year; **Layer 3** adapters are declarative, idempotent, version-checked (`ap doctor`), and cleanly removable the moment an upstream harness or newer model absorbs the gap.
+## What works today
+
+| Stage | Available in v3.0.1 | Decision left to the caller |
+|---|---|---|
+| Execute and review | `ap exec` and `ap sieve` run commands and let agents revisit test output | Did the command achieve the user's goal? |
+| Pass results between apps | `ap read` and `ap query` inspect files and compare structured data | Which source, reference values and fields are authoritative? |
+| Hand off and reuse | `ap relay` transfers project context, `ap recall` retrieves rules and checks provenance, and `ap mod verify` tests fixtures | Does the suggestion apply here? Skip stale suggestions. |
+| Find improvements | `ap mine` summarizes recurring obstacles and `ap gain --observed` shows measured results | Did smaller outputs help more tasks pass? |
+
+Automatic selection across projects, transfer between agents and retirement based on outcomes are research goals. The user or caller explicitly chooses the check in this example.
+
+## Engineering choices and evaluation
+
+New product work targets Windows. Existing releases for other platforms remain available. Let the client use installed tools through CLI or MCP first. Put host integration in [Harness Mods](../mods/harnesses/), tool behavior in [Tool Mods](../mods/tools/) and model settings in [Packs](../mods/packs/). Consider a Rust core change only for a shared need that can be independently verified across tools.
+
+Hold the model, tools, time and budget fixed on new tasks. Compare the default path, unconditional reuse and reuse after checking applicability. Count independently accepted tasks completed without intervention. Report wrong deliveries, timeouts, human intervention and actual cost separately. For transfer between agents, isolate sessions, hold out projects and keep reference answers out of the handoff. Pause rollout and investigate missed cases if wrong deliveries increase.
+
+[Share a Windows case](https://github.com/xgbtxy/ap/issues/new/choose) with a task, the step that went wrong, an independent check and a similar case where the method should stay off. Use invented inputs and keep private material local.

@@ -4904,6 +4904,113 @@ fn test_v290_ast_read_symbol_outline_batch_doctor_json_stats_window_and_query_re
 }
 
 #[test]
+fn compat_mcp_never_combines_a_probe_and_a_command() {
+    use serde_json::json;
+    let tmp = TempDir::new().unwrap();
+    let mut input = String::new();
+    for args in [
+        json!({"compat":"powershell-json","command":"echo wrong"}),
+        json!({"compat":null,"command":"echo wrong"}),
+        json!({"expect":true,"command":"echo wrong"}),
+        json!({"compat":"powershell-json","expect":null}),
+        json!({"compat":"unknown"}),
+    ] {
+        let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ap_exec","arguments":args}});
+        input.push_str(&format!("{req}\n"));
+    }
+    let r = run_ap(tmp.path(), &["mcp", "--profile", "core"], Some(&input), &[]);
+    assert!(r.status.success());
+    let data = String::from_utf8(r.stdout).unwrap();
+    assert_eq!(data.lines().count(), 5);
+    for row in data.lines() {
+        let reply: Value = serde_json::from_str(row).unwrap();
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert!(reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("powershell-json"));
+    }
+}
+
+#[test]
+fn compat_cli_never_emits_recipes_for_stale_evidence() {
+    let tmp = TempDir::new().unwrap();
+    let r = run_ap(
+        tmp.path(),
+        &["compat", "--json", "--expect", "previous"],
+        None,
+        &[],
+    );
+    assert_eq!(r.status.code(), Some(1));
+    let data: Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert_eq!(data["stale"], true);
+    assert_eq!(data["ok"], false);
+    assert_eq!(data["fingerprint"].as_str().unwrap().len(), 64);
+    for row in data["items"].as_array().unwrap() {
+        assert!(row.get("recipe").is_none());
+        assert!(row["selected"].is_null());
+    }
+}
+
+#[test]
+fn query_rejects_partial_results_before_exporting_to_cli_or_mcp() {
+    use serde_json::json;
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("data.csv"), "id\n1\n2\n").unwrap();
+    let out = root.join("result.csv");
+    fs::write(&out, "previous\n").unwrap();
+    let late = "SELECT CASE WHEN id=2 THEN abs(-9223372036854775808) ELSE id END FROM data";
+    for sql in ["SELECT abs(-9223372036854775808) FROM data", late] {
+        let r = run_ap(
+            root,
+            &[
+                "query",
+                "-f",
+                "data.csv",
+                "--json",
+                "--out",
+                "result.csv",
+                sql,
+            ],
+            None,
+            &[],
+        );
+        assert_eq!(r.status.code(), Some(1));
+        let v: Value = serde_json::from_slice(&r.stdout).unwrap();
+        assert_eq!(v["ok"], false);
+        assert!(v["error"].as_str().unwrap().contains("overflow"));
+        assert!(v.get("rows").is_none());
+        assert_eq!(fs::read_to_string(&out).unwrap(), "previous\n");
+    }
+    let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+        "name":"ap_query","arguments":{"files":["data.csv"],"sql":late,"format":"json"}
+    }});
+    let r = run_ap(root, &["mcp"], Some(&format!("{req}\n")), &[]);
+    let reply: Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(reply["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("overflow"));
+    let empty = run_ap(
+        root,
+        &[
+            "query",
+            "-f",
+            "data.csv",
+            "--json",
+            "SELECT id FROM data WHERE 0",
+        ],
+        None,
+        &[],
+    );
+    assert!(empty.status.success());
+    let result: Value = serde_json::from_slice(&empty.stdout).unwrap();
+    assert_eq!(result["row_count"], 0);
+}
+
+#[test]
 fn test_v210_pi_native_context_edit_masking_and_doctor_pi_audit() {
     use serde_json::json;
 

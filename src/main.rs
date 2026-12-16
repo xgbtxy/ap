@@ -5,10 +5,13 @@ pub mod batch;
 pub mod bench;
 pub mod binary;
 pub mod binary_ext;
+mod check;
+mod compat;
 pub mod dashboard;
 pub mod diff_bin;
 pub mod digest;
 pub mod exec;
+mod focus;
 pub mod inspect;
 pub mod install;
 pub mod ipc_graph;
@@ -46,6 +49,20 @@ struct TopCli {
 
 #[derive(Subcommand, Debug)]
 enum TopCmd {
+    /// Run a test command once, or recall its evidence with "check last"
+    Check(check::Args),
+    /// Test PowerShell JSON file output on this Windows PC using temporary samples
+    Compat {
+        /// Return per-shell evidence and verified recipes for agents
+        #[arg(long)]
+        json: bool,
+        /// Withhold recipes unless the fresh evidence matches this previous fingerprint
+        #[arg(long)]
+        expect: Option<String>,
+        /// Simplified Chinese text
+        #[arg(long)]
+        zh: bool,
+    },
     /// Replay a mixed test log offline without configuring an agent
     Demo {
         /// Print only the built-in UTF-8 log for a local pipeline, without archiving it
@@ -112,7 +129,7 @@ enum TopCmd {
         #[arg(long)]
         home: Option<String>,
     },
-    /// Sub-50ms Tree-sitter structural map, security surface, diff impact & call-chain tracer
+    /// Map a workspace. Use --task TEXT or --failure N for relevant code and tests
     #[command(alias = "orient")]
     Atlas {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -432,6 +449,20 @@ fn dispatch_primitive(name: &str, tail_args: &[String]) -> Option<i32> {
         }
         "recall" => Some(ap_recall::run_cli(&sub_argv)),
         "guard" => Some(ap_guard::run_cli(&sub_argv)),
+        "orient"
+            if tail_args
+                .iter()
+                .take_while(|a| a.as_str() != "--")
+                .any(|a| {
+                    matches!(
+                        a.split('=').next(),
+                        Some("--task" | "--failure" | "--if-id")
+                    )
+                }) =>
+        {
+            stats_sub = Some("task");
+            Some(focus::run(&sub_argv))
+        }
         "atlas" | "orient" => {
             if let Some(first) = sub_argv.first_mut() {
                 *first = "atlas".to_string();
@@ -559,6 +590,8 @@ fn main() {
     };
 
     let code = match cli.cmd {
+        TopCmd::Check(args) => check::run(args),
+        TopCmd::Compat { json, expect, zh } => compat::run(json, zh, expect.as_deref()),
         TopCmd::Demo { sample: true, .. } => replay::print_sample(),
         TopCmd::Demo {
             sample: false,

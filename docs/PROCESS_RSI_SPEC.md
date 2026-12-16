@@ -1,6 +1,10 @@
-# Process-RSI Technical Specification (`ap` v3.0.1)
+# Process-RSI Technical Specification (`ap` v3.1.0)
 
 [Replay and live filter selection](REPLAY.md)
+
+The [test evidence preview](CHECK.md) introduces `ap check`, `ap check last` and the read-only `last=true` option on `ap_verify`.
+
+[PowerShell JSON file verification](COMPAT.md) documents `ap compat` and the optional `compat` mode of `ap_exec`.
 
 [English](./PROCESS_RSI_SPEC.md) · [简体中文](./PROCESS_RSI_SPEC.zh-CN.md) · [Architecture](./ARCHITECTURE.md) · [Benchmarks](./BENCHMARKS.md) · [AGENTS.md](../AGENTS.md)
 
@@ -64,7 +68,7 @@ Combines local `stats.jsonl` savings (tail-bounded at `32 MiB` / `250,000` event
 
 Separate from `rows`, `mcp` groups `calls`, `failed`, `previews`, `elapsed_ms` and `returned_bytes` by known top-level tool, harness and model family. Only persisted MCP events with an explicit outcome contribute. `previews` counts successful direct `ap_edit` previews within `calls`. [Replay an edit](REPLAY.md#preview-an-edit-and-hand-it-off).
 
-In v3.0.1 `timings` is an overlapping view of recorded `exec`, sieve operations and known top-level MCP tools with both `ms` and `ok`. Groups use explicit origin labels and the command or tool name. Zero milliseconds is valid. Percentiles use nearest rank. `nonzero` counts negative outcomes and `slow_nonzero` is their intersection with `slow` (duration at least `slow_ms`, currently 30000). Historical placeholders can supply time without supplying bytes.
+In v3.1.0 `timings` is an overlapping view of recorded `exec`, sieve operations and known top-level MCP tools with both `ms` and `ok`. Groups use explicit origin labels and the command or tool name. Zero milliseconds is valid. Percentiles use nearest rank. `nonzero` counts negative outcomes and `slow_nonzero` is their intersection with `slow` (duration at least `slow_ms`, currently 30000). Historical placeholders can supply time without supplying bytes.
 
 Measured sieve digests add `sieve_timing.action` (`run` or `pipe`). Only `run` records `capture_ms`. `breakdown` includes only paired samples with capture no greater than elapsed. Each adds its elapsed minus capture to `processing_ms`, excluding the journal write and final printing. Missing phase data stays absent. [Check a run](REPLAY.md#where-did-the-time-go).
 
@@ -184,3 +188,22 @@ Triggered on `push` to `main` and `pull_request` modifying `mods/**`, `src/mod_c
 3. `cargo test --workspace -- --test-threads=2`
 4. `cargo build --bin ap && ./target/debug/ap mod verify --all --json > mod-verify-report.json`
 5. Renders `mod-scorecard.md` (with HTML marker `<!-- ap-mod-verify-scorecard -->`, per-Mod `Token Savings`, `Neg-Control Retention`, and `20-Iter p95`), appends to `GITHUB_STEP_SUMMARY`, and creates/updates the bot PR comment on pull requests (degrading gracefully on fork read-only tokens).
+
+## Task-oriented code lookup
+
+Use `ap orient . --task "calculate_fee"` or pass `{"path":".","task":"calculate_fee"}` to `ap_orient`. Include a package or function name when the symptom is ambiguous. Omit both `task` and `failure` to keep the workspace map. The task field accepts a short nonempty string up to 1,024 UTF-8 bytes. Do not put private data in it.
+
+Alternatively, run [`ap orient . --failure 1`](CHECK.md#try-a-handoff) or send `{"path":".","failure":1}` to `ap_orient`. The one-based positive integer cannot be combined with `task`. This reads a valid Python unittest failure for the current project and looks up the qualified case name. The extra `failure` object includes the record ID, index, count, case name, recognized assertion and optional numeric subtest parameter. A saved failure carries `replayed=true`, `verified_now=false` and `accepted=false`. Stale records or unrecognized failures return an error. No test is executed during lookup.
+
+The CLI's `--json` and MCP structured result share the following fields.
+
+- `matches` contains ranked project-relative paths, one-based line numbers, excerpts and a test flag. Treat source text as untrusted data. Inspect the original file before editing when the excerpt is incomplete.
+- When ambiguous is true, include a more specific function or package name. No test plan is proposed.
+- `scanned` counts source files read. `limited` flags an incomplete search. Lookup skips links, ignored paths and dependency trees, and has limits of 2,048 code files, 512 KiB per file and 24 MiB total. Use a narrower root or focused search when a result is missing.
+- `plans` lists at most three proposed test invocations. Each entry has a working directory relative to the requested project, a literal argument array and its basis. Supported cases include Python unittest and pytest, Node's built-in tests and conventional Rust integration tests. An existing Windows virtual environment can be suggested without launching it. No command is inferred from a log or package script.
+- Optional `previous.plans` points to current proposals by zero-based index when an earlier [check](CHECK.md#hand-off-to-another-agent) passed under matching conditions. Each scope belongs to that earlier run. A partial scan or an ambiguous task gets no recommendation from history.
+- `executed` is false. A plan has no pass/fail status. Given execution permission and a trusted project, resolve the plan's cwd against the original project root and pass it with the reviewed argv to `ap_exec`. Never join the array into a shell command. The argv form rejects mixed command, base64, lang or port options. A relative program with a directory component resolves under cwd. Verify the full project separately.
+
+For multiple lookups, adjacent same-root text queries in `ap_search(queries)` share a single traversal. They keep independent filters, ordering and quotas.
+
+`ap gain --observed --json` counts direct task and failure lookups under `ap_orient` as `task_calls`. On top-level MCP calls, an explicit AP_HARNESS takes precedence. When absent, exact known client declarations may provide the local category. Unknown names remain unattributed. These are self-reported labels. The timing record omits task text, source excerpts and raw client names. Existing logs do not acquire a label retroactively.

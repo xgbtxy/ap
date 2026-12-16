@@ -2,7 +2,7 @@
 
 [English](./HANDBOOK.md) | [简体中文](./HANDBOOK.zh-CN.md) · [Home](../README.md) · [Architecture](./DESIGN.md) · [Playbook](./PLAYBOOK.md) · [Contributing](../CONTRIBUTING.md) · [PR Template](../.github/PULL_REQUEST_TEMPLATE.md)
 
-> **Mission**: We do not build heavy multi-agent wrappers or preachy prompt checklists (AI Slop). Our engineering method is direct and empirical: **observe how real coding agents actually execute and think in the wild, deeply survey and synthesize battle-tested mechanisms from mature open-source projects, and ship ultra-lean Pure-Rust primitives that elevate core coding capability**—so even a complete beginner using a `$0` free coding agent gets measurable speed, token, and code-quality gains.
+> This v2.94 handbook records earlier engineering work. For current priorities, see [how ap improves agent execution across a Windows PC](./DESIGN.md). Use observable task results and synthetic examples when contributing.
 
 ---
 

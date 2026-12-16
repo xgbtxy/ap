@@ -2,19 +2,19 @@
 
 ## How to read the homepage numbers
 
-The Windows table below is a historical project record across several ap versions. The [project history](HANDBOOK.md) places the app, refactor and document examples in the v1.x series. The table gives individual outcomes without repeated-run distributions or raw agent transcripts. These numbers describe the listed tasks. They cannot establish an expected speedup for v3.0.1, a model ranking or a bill reduction.
+The Windows table below is a historical project record across several ap versions. The [project history](HANDBOOK.md) places the app, refactor and document examples in the v1.x series. The table gives individual outcomes without repeated-run distributions or raw agent transcripts. These numbers describe the listed tasks. They cannot establish an expected speedup for v3.1.0, a model ranking or a bill reduction.
 
 - **Time.** Fifteen of the 17 rows give both elapsed times. EventDesk and FlashVault lack a time pair and are excluded. For each remaining row compute `100 × (without − with) / without`. Sort the unrounded percentages and take the eighth. The median is **15.8%** (112.0 s → 94.3 s), with a range of **5.8% to 57.6%**. Each task has equal weight.
 - **Tool calls.** The homepage chart uses the Codex CLI app task. Elapsed time dropped by 100.7 s (345.3 → 244.6, 29.2%) and calls by 14 (23 → 9, 60.9%). Both runs passed six checks. The Codex full-stack upgrade saved 13 calls (24 → 11) and 39.3 s (333.6 → 294.3, 11.8%).
-- **Current build.** [Replay the v3.0.1 demo](REPLAY.md#two-local-experiments) to check digest size and retained diagnostics. The demo does not execute the historical agent tasks. The byte counts include archive footers. Token estimates and billable usage require separate measurement.
+- **Current build.** [Replay the v3.1.0 demo](REPLAY.md#two-local-experiments) to check digest size and retained diagnostics. The demo does not execute the historical agent tasks. The byte counts include archive footers. Token estimates and billable usage require separate measurement.
 
 ## 首页数字怎么算
 
-下面是项目历次 Windows 对照记录。[版本历史](HANDBOOK.zh-CN.md)把新建应用、重构和文档读取等案例记在 v1.x 阶段。表中没有多轮耗时分布和原始会话。这些单次结果不能用于预测 v3.0.1 在其他项目上的提速、给模型排名或估算账单。
+下面是项目历次 Windows 对照记录。[版本历史](HANDBOOK.zh-CN.md)把新建应用、重构和文档读取等案例记在 v1.x 阶段。表中没有多轮耗时分布和原始会话。这些单次结果不能用于预测 v3.1.0 在其他项目上的提速、给模型排名或估算账单。
 
 - **耗时。** 17 项里，EventDesk 和 FlashVault 没有成对的耗时。其余 15 项分别按 `100 ×（未用 ap 耗时 − 用 ap 耗时）/ 未用 ap 耗时` 计算。先按未舍入的百分比排序，再取第 8 项。中位数为 **15.8%**（112.0 秒 → 94.3 秒），范围为 **5.8% 到 57.6%**，每项等权。
 - **工具调用。** 首页图表取 Codex CLI 新建应用这一项，耗时从 345.3 秒降到 244.6 秒，减少 100.7 秒（29.2%）。调用从 23 次降到 9 次，减少 14 次（60.9%）。两边均通过 6 项验收。Codex 全栈升级是另一项，调用从 24 次降到 11 次，耗时从 333.6 秒降至 294.3 秒，减少 39.3 秒（11.8%）。
-- **当前版本。** [v3.0.1 本地演示](REPLAY.zh-CN.md#两个能重放的例子)复验摘要大小和关键诊断，字节数包含归档提示。演示不会重跑表中的历史任务，Token 和实际账单需要单独测量。
+- **当前版本。** [v3.1.0 本地演示](REPLAY.zh-CN.md#两个能重放的例子)复验摘要大小和关键诊断，字节数包含归档提示。演示不会重跑表中的历史任务，Token 和实际账单需要单独测量。
 
 ---
 

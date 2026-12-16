@@ -2,7 +2,7 @@
 
 [English](./PLAYBOOK.md) · [简体中文](./PLAYBOOK.zh-CN.md) · [首页](../README.zh-CN.md) · [回放手册](./REPLAY.zh-CN.md) · [架构](./ARCHITECTURE.zh-CN.md)
 
-**ap（Agent Primitives）是本地命令行工具，也能作为 MCP 服务。** Agent 可以用它查调用方、读文档、定位测试失败。[下载对应平台的 v3.0.1 压缩包](https://github.com/xgbtxy/ap/releases/tag/v3.0.1)，用 `SHA256SUMS` 核对文件。命令行和 MCP 共用同一个程序。
+**ap（Agent Primitives）是本地命令行工具，也能作为 MCP 服务。** Agent 可以用它查调用方、读文档、定位测试失败。[下载对应平台的 v3.1.0 压缩包](https://github.com/xgbtxy/ap/releases/tag/v3.1.0)，用 `SHA256SUMS` 核对文件。命令行和 MCP 共用同一个程序。
 
 ## 1. 先试一次，无需改配置
 
@@ -17,6 +17,66 @@ ap sieve run --compare builtin:cargo-pytest-sieve -- cargo test
 ```
 
 测试失败时，命令仍返回非零退出码。先看失败用例、报错和归档 ID。比如摘要里有 `L110`，可把实际 ID 代入 `ap sieve peek ID --lines 103:118` 查看前后几行。这里的 `L110` 指原始日志的第 110 行，和源码行号分开看。请按实际行号调整范围。短日志可能原样返回。真实测试会执行，原始输出会在本地归档。请把 `SIEVE_HOME` 设在版本库之外。
+
+### 分开传递参数和输入
+
+先检查 `ap_exec` 的输入定义是否同时列出 `argv` 和 `stdin`。
+
+假设脚本要接收一个空参数、一个带引号的标签，以及中间有空行的输入。在装有 Python 3 的电脑上，给 `ap_exec` 传入以下参数。
+
+```json
+{
+  "argv": ["python", "-c", "import sys; print(repr(sys.argv[1:]), sys.stdin.buffer.read().hex())", "", "a \"b\""],
+  "stdin": "A\n\nB"
+}
+```
+
+预期在 `structuredContent.output` 中看到 `['', 'a "b"'] 410a0a42`。程序直接收到参数列表，UTF-8 数据末尾不会多出换行。第一项填原生可执行程序，不使用 Shell 运算符。可选项还有 `cwd`、`timeout` 和 `scrub`。同一次调用不能混用 `command`、`base64`、`lang` 或 `free_port`。
+
+核对 `isError`、`structuredContent.exit_code` 和 `timed_out`。程序主动退出 124 时，`timed_out=false`。触发 ap 的时限时，`timed_out=true`。缺少状态时，执行结果仍未确认。长输出可能会被摘要或保存在本机。交付物本身要另行验收。
+
+在终端管道中，`ap exec --stdin -- python report.py` 把收到的字节直接传给程序。不加 `--stdin` 时，直接启动的程序仍读到 EOF。`--run-stdin` 读取命令或脚本本身。外层 Shell 如果已经改过参数或字节，ap 无法还原。
+
+### 让下一个客户端用上已验证的 Windows Python
+
+已知可用的解释器时，直接把完整路径放进 `argv`。普通脚本用 `--lang py` 即可，现在也支持 Windows 的 PATH 里只有 `python3.exe` 的情况。这两条路径都不额外启动探测进程。
+
+如果同机几个 Python 有的能跑、有的不能跑，先在装有 Python 3 的电脑上用 PowerShell 试一次。
+
+```powershell
+"print(6 * 7)" | ap exec --lang py-auto --run-stdin --json
+```
+
+换一个项目，保持相同的 ap 数据目录和解释器环境，用 Codex、Antigravity 或 Pi + DeepSeek 调用 `ap_exec`，传入下面的参数。
+
+```json
+{"lang":"py-auto","command":"print('second task', 7 * 8)"}
+```
+
+核对两次 `output` 分别是 `42` 和 `second task 56`。首次运行显示 `interpreter.source=probe`。若同时显示 `stored=true` 且条件没变，下一进程应看到 `source=recall` 和 `probes=0`。第二个任务仍会实际执行，需要单独验退出码和产物。
+
+* 在 Windows 上，`py-auto` 按 PATH 目录顺序查找 `python.exe` 和 `python3.exe`，每个名字只取首个本地绝对路径，跳过 WindowsApps。已设置 `VIRTUAL_ENV` 或 `CONDA_PREFIX` 时只选该环境。不会安装 Python 或自行激活项目内的环境。
+* 启动检查使用固定的 UTF-8 输入和隔离模式。所有候选合用最多十秒，计入命令总时限。只有选中的解释器会执行用户脚本，最多一次。这里只检查 Python 3 能否读取标准输入，项目依赖仍要单独验证。启动检查超时返回 124，未找到兼容解释器返回 127。
+* 脚本成功后，独立的本机 recall 库 `python-stdin.sqlite3` 最多保留一条选择，有效期一小时。文件放在 `AP_HOME` 下，默认目录为 `~/.agent-primitives`。证据只含方法名、指纹和时间。指纹涵盖解释器文件、邻近的 `pyvenv.cfg` 和相关环境变量。规则不存脚本、输出或路径。运行失败会申请让下次重新验证。存储不可用时以本次回执为准。选择 `py` 或直接指定程序即可跳过复用。
+
+### 为当前任务挑一个装有所需模块的 Python
+
+在 Windows 上，两个环境都可能启动 Python 3，只有一个装了表格库。先看当前版本的 `ap exec --help` 是否列出 `--py-modules`，再在空工作目录里用 PowerShell 试一次。
+
+```powershell
+"from openpyxl import Workbook; print(Workbook().active.title)" | ap exec --lang py-auto --py-modules openpyxl --run-stdin --json
+```
+
+用 MCP 前先确认服务端的 `ap_exec` 输入定义包含 `py_modules`。旧服务端可能忽略陌生字段。
+
+```json
+{"lang":"py-auto","py_modules":"openpyxl","command":"from openpyxl import Workbook; print(Workbook().active.title)"}
+```
+
+* 传入 1 到 8 个顶层导入名，例如 `openpyxl,xlsxwriter`。每个名称须为不超过 64 个字符的 ASCII 标识符。全部模块要在同一个解释器中可找到。没有匹配时，在执行用户脚本前返回 127。清单格式错误返回 2。不会安装依赖或重跑用户脚本。
+* 开启此选项后，按 PATH 顺序最多检查四个本地候选，允许不同目录中的同名程序。激活环境的范围限制仍然生效。检查时使用隔离的 Python，跳过 site 启动流程，查找标准库和常规 Windows `Lib/site-packages`。查找时不导入目标包，不采用项目目录、用户级安装、`PYTHONPATH` 或启动钩子注入的路径。
+* 业务脚本使用 `-I -X utf8`，正常加载该环境的 site 启动配置。相对文件路径仍按 `cwd` 处理。需要项目本地导入、自定义启动路径或固定版本，或者已知正确程序时，直接用 `argv` 指定。包可以被找到，实际导入仍可能失败，最终要验产物或测试结果。
+* 看 `interpreter.candidate`（从 1 起计）、`modules_checked` 和 `probes`。成功的选择在同一库里单独保留一条记录，有效期一小时。排序后的模块名参与条件指纹计算。即使命中也会先复查一次，因为卸载 Python 包不一定改变解释器。复查不通过会先尝试其余候选，选定后才发送业务代码。
 
 ## 选一个客户端接入 MCP
 
@@ -50,7 +110,7 @@ agy mcp list
 
 > 用一次 ap_read 同时读 brief.docx 和 quote.xlsx，列出预算上限、报价和差额，标出各自的文件来源。
 
-本地示例中，`targets` 传入这两个文件名后，工具一次返回 Word 中的 5000 元和 Excel 中的 5200 元。报价超出 200 元，可据此核对 Agent 的回答。v3.0.0 读部分表格时会把中文显示成数字字符引用，v3.0.1 已修复。断开时用 `agy mcp remove ap`，手动配置的只删除新加的条目。
+本地示例中，`targets` 传入这两个文件名后，工具一次返回 Word 中的 5000 元和 Excel 中的 5200 元。报价超出 200 元，可据此核对 Agent 的回答。v3.0.0 读部分表格时会把中文显示成数字字符引用，v3.1.0 已修复。断开时用 `agy mcp remove ap`，手动配置的只删除新加的条目。
 
 ### Pi + DeepSeek
 
@@ -73,7 +133,7 @@ pi mcp list
 
 ### 怎么确认接上了
 
-1. **配置写对了吗？** 用 v3.0.1 的 `ap doctor` 看 `MCP configured` 一行。接哪端就找哪端的 `codex=core`、`antigravity=core` 或 `pi=core`。v3.0.0 可能漏报叫 `ap` 的服务，先去客户端确认，避免重复添加。
+1. **配置写对了吗？** 用 v3.1.0 的 `ap doctor` 看 `MCP configured` 一行。接哪端就找哪端的 `codex=core`、`antigravity=core` 或 `pi=core`。v3.0.0 可能漏报叫 `ap` 的服务，先去客户端确认，避免重复添加。
 2. **客户端连上了吗？** 看客户端里的服务状态。如果只显示 `enabled`，开新会话，检查能否看到 `ap_read`。终端里的 `ap mcp --profile core --list-tools --json` 只能检查程序本身。
 3. **Agent 真用了吗？** 在临时项目里新建 `ap-check.txt`，写一个只有你知道的随机码。请 Agent **调用 ap_read 读取 ap-check.txt，只返回里面的随机码**。核对工具记录里确实用了 `ap_read`，再比对原文。单靠猜对或用 Shell 读出来不能证明接入成功。试完删除样本。
 
@@ -91,7 +151,7 @@ pi mcp add ap --env AP_HARNESS=pi --env AP_MODEL_FAMILY=deepseek -- ap mcp --pro
 
 重启服务，调用一次真实工具，然后[查看耗时](REPLAY.zh-CN.md#时间花在哪了)。这些变量只传给 MCP 服务。另行启动的 ap 命令需要在各自的启动器里设置。要撤销，移除变量并重启服务。
 
-用 v3.0.1 的 `core` 接入 Codex app-server，可列出 11 个工具、3 个固定资源和 0 个模板。`resourceTemplates` 为空是正常结果。如果 `resources/templates/list` 返回 `-32601`，先检查客户端启动的是哪份 ap。资源发现请求不计入工具调用。
+用 v3.1.0 的 `core` 接入 Codex app-server，可列出 11 个工具、3 个固定资源和 0 个模板。`resourceTemplates` 为空是正常结果。如果 `resources/templates/list` 返回 `-32601`，先检查客户端启动的是哪份 ap。资源发现请求不计入工具调用。
 
 ### DeepSeek Harness
 
@@ -126,7 +186,7 @@ pi mcp add ap --env AP_HARNESS=pi --env AP_MODEL_FAMILY=deepseek -- ap mcp --pro
 }
 ```
 
-将条目合并进已有设置。重启客户端，确认能看到 `ap_read`，然后请它读一个你熟悉的项目文件。本地可以用 `ap mcp --profile core --list-tools --json` 核对。v3.0.1 的 `core` 列出 11 个工具，`full` 列出 39 个。另见[其他模式](ARCHITECTURE.zh-CN.md)。
+将条目合并进已有设置。重启客户端，确认能看到 `ap_read`，然后请它读一个你熟悉的项目文件。本地可以用 `ap mcp --profile core --list-tools --json` 核对。v3.1.0 的 `core` 列出 11 个工具，`full` 列出 39 个。另见[其他模式](ARCHITECTURE.zh-CN.md)。
 
 ### 可选的初始化会写入文件
 

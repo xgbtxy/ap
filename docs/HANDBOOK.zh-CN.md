@@ -2,7 +2,7 @@
 
 [English](./HANDBOOK.md) | [简体中文](./HANDBOOK.zh-CN.md) · [首页](../README.zh-CN.md) · [架构深潜](./DESIGN.zh-CN.md) · [实战手册](./PLAYBOOK.zh-CN.md) · [共同维护](../CONTRIBUTING.zh-CN.md) · [PR 模板](../.github/PULL_REQUEST_TEMPLATE.md)
 
-> **项目定位**：本仓库不做花哨的多智能体外壳，也不写冗长易被忽略的提示词套路（AI Slop）。我们坚持一条朴素而硬核的工程路线——**持续观察真实 Coding Agent 的运行过程与思考链，深度调研并吸收各个成熟开源项目的实战经验，用高性能单文件纯 Rust 夯实大模型的底层 Coding 基础能力**，让哪怕是零基础小白使用免费 Coding Agent 也能获得实打实的效率与代码质量提升。
+> 本手册记录 v2.94 时期的研发背景。当前产品方向见 [ap 如何改进大模型在整台 Windows 电脑上的执行过程](./DESIGN.zh-CN.md)。贡献样例请使用可观察的任务结果与虚构输入。
 
 ---
 
